@@ -40,6 +40,13 @@ pub fn bytes_y_format() -> YFormat {
     Arc::new(|v: f64| fmt_bytes(v))
 }
 
+/// Y-axis formatter for whole-count charts (throughput ops/min, pool
+/// connection counts) — plain rounded integers.
+#[must_use]
+pub fn count_y_format() -> YFormat {
+    Arc::new(|v: f64| format!("{}", v.round() as i64))
+}
+
 /// Format a byte count with a binary unit (`1.5 GB`). Sub-KB stays whole.
 #[must_use]
 pub fn fmt_bytes(v: f64) -> String {

@@ -135,10 +135,11 @@ pub use runtime::{
     CmdExecPayload, CronTickReport, DEFAULT_QUEUE_WORKERS, DEFAULT_RATE_LIMIT_SCOPES,
     DEFAULT_SHUTDOWN_TIMEOUT, DefaultRouter, HandlerRegistry, JobCtx, JobHandler, JobOutcome,
     KindPrefixRouter, METRICS_BUCKET_SECS, METRICS_TICK, NOOP_ECHO_KIND, NoopEcho, QUEUES_ENV,
-    QueueHandle, QueueRuntime, REAPER_TICK, REBALANCE_TICK, RateLimiter, Router, WORKER_NAME_ENV,
-    WorkerPoolConfig, WorkerPoolHandler, cleanup_once, cron_tick_once, ensure_default_rate_limits,
-    ensure_schedules, metrics_roll_once, queues_from_env, reap_stale_jobs, rebalance_once,
-    worker_name_from_env,
+    QueueHandle, QueueRuntime, REAPER_TICK, REBALANCE_TICK, RateLimiter, Router, WORKER_ID_ENV,
+    WORKER_PREFIX_ENV, WORKER_VERSION_ENV, WorkerPoolConfig, WorkerPoolHandler, cleanup_once,
+    cron_tick_once, ensure_default_rate_limits, ensure_schedules, metrics_roll_once,
+    queues_from_env, reap_stale_jobs, rebalance_once, worker_id_from_env, worker_prefix_from_env,
+    worker_version_from_env,
 };
 #[cfg(feature = "postgres")]
 pub use storage::PostgresStorage;

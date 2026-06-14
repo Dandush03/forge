@@ -22,7 +22,9 @@ use tokio_util::sync::CancellationToken;
 use super::cron::CRON_LEASE_TTL;
 use crate::storage::Storage;
 use crate::storage::error::Result;
-use crate::storage::types::{JobLatency, MetricBucket, TimelineEvent, TimelineEventType, metric};
+use crate::storage::types::{
+    JobLatency, MetricBucket, PROCESS_WIDE_QUEUE, TimelineEvent, TimelineEventType, metric,
+};
 
 /// Base rollup granularity in seconds — one row per `(queue, metric)`
 /// per minute. See the ADR for why 60s.
@@ -38,9 +40,17 @@ const ROLL_LOOKBACK_BUCKETS: i64 = 3;
 /// Cap on latency rows scanned per queue per roll window.
 const LATENCY_CAP: usize = 50_000;
 
-/// Coordinator loop. Only the cron-lease holder rolls, so exactly one
-/// pod scans per tick (upserts are idempotent regardless). `SQLite` is
-/// single-process, so its lease always grants.
+/// Metrics loop. Two kinds of work run here per tick:
+///
+/// * **Per-pod gauges + DB-health** — this process's own CPU/RAM/disk
+///   sample and DB-op latency, keyed by *this* `host_id`. Written by
+///   **every** pod, unconditionally: each pod is its own series, so
+///   gating these behind the lease would drop every non-leader pod from
+///   the resource/DB charts (the original "only one worker shows up" bug).
+/// * **Queue-level rollup** (`metrics_roll_once`) — counts + latency
+///   percentiles scanned from the *shared* jobs/event tables. Lease-gated
+///   so exactly one pod scans per tick (upserts are idempotent
+///   regardless). `SQLite` is single-process, so its lease always grants.
 pub(super) async fn metrics_loop(storage: Storage, host_id: String, shutdown: CancellationToken) {
     let mut sampler = MetricsSampler::new();
     let mut tick = tokio::time::interval(METRICS_TICK);
@@ -72,11 +82,56 @@ pub(super) async fn metrics_loop(storage: Storage, host_id: String, shutdown: Ca
                 // bytes, Postgres returns server-side connection counts
                 // + DB size. The backend only emits what it can query
                 // truthfully; nothing here is derived from sqlx
-                // bookkeeping. The query is awaited pre-lease for the
-                // same reason as `drain_op_samples`: every pod needs
-                // its own data flowing even when not leader.
-                let db_health = storage.jobs.db_health_snapshot().await;
+                // bookkeeping. Split into per-pod gauges (this process's
+                // own pool counts) and process-wide ones (DB file/WAL
+                // size — a property of the *shared* database, not the
+                // worker): the per-pod set is written by every pod, the
+                // process-wide set leader-only (see below) so the shared
+                // quantity stays a single series instead of N copies.
+                let (process_wide, per_pod_health): (Vec<_>, Vec<_>) = storage
+                    .jobs
+                    .db_health_snapshot()
+                    .await
+                    .into_iter()
+                    .partition(|(name, _)| is_process_wide_metric(name));
 
+                // ── Per-pod gauges + DB-health (every pod, no lease) ──
+                // These rows are this process's own resource/DB samples,
+                // keyed by *this* host_id (the queue column). Each pod is
+                // its own series, so they MUST run before the lease gate
+                // below — otherwise only the lease holder ever records a
+                // resource/DB row and a multi-worker cluster shows just one
+                // line. CPU is normalized to % of all cores. See ADR 0009.
+                if let Some(s) = sample {
+                    let rows = gauge_rows(&host_id, Utc::now(), &s);
+                    if let Err(e) = storage.jobs.upsert_metric_buckets(&rows).await {
+                        tracing::warn!(?e, "metrics: gauge upsert failed");
+                    }
+                }
+                // DB health: latency percentiles (from this pod's drained
+                // op samples) + this pod's own pool gauges. Process-wide
+                // gauges (DB/WAL size) are excluded here and written once
+                // by the leader below.
+                let db_rows = db_health_rows(
+                    &host_id,
+                    Utc::now(),
+                    &drained.read,
+                    &drained.write,
+                    &per_pod_health,
+                );
+                if !db_rows.is_empty()
+                    && let Err(e) = storage.jobs.upsert_metric_buckets(&db_rows).await
+                {
+                    tracing::warn!(?e, "metrics: db-health upsert failed");
+                }
+
+                // ── Queue-level rollup + process-wide gauges (leader only) ──
+                // Counts + latency percentiles scan the shared jobs/event
+                // tables, so exactly one pod does it per tick. The DB/WAL
+                // size gauges are the *same* shared quantity regardless of
+                // who reports them, so the leader is the single writer —
+                // keyed under PROCESS_WIDE_QUEUE, not a host_id, so they're
+                // never mistaken for a per-worker series.
                 match storage.cron.try_cron_lease(&host_id, CRON_LEASE_TTL).await {
                     Ok(true) => {}
                     Ok(false) => continue,
@@ -85,34 +140,15 @@ pub(super) async fn metrics_loop(storage: Storage, host_id: String, shutdown: Ca
                         continue;
                     }
                 }
+                if !process_wide.is_empty() {
+                    let rows = process_wide_rows(Utc::now(), &process_wide);
+                    if let Err(e) = storage.jobs.upsert_metric_buckets(&rows).await {
+                        tracing::warn!(?e, "metrics: process-wide gauge upsert failed");
+                    }
+                }
                 match metrics_roll_once(&storage, Utc::now()).await {
                     Ok(n) => tracing::debug!(rows = n, "metrics rolled"),
                     Err(e) => tracing::warn!(?e, "metrics: roll failed"),
-                }
-                // Per-pod resource gauges, keyed by host_id (queue column).
-                // Each pod samples *itself* and the leader writes; in a
-                // cluster every pod is its own row → one line per pod. CPU
-                // is normalized to % of all cores. See ADR 0009.
-                if let Some(s) = sample {
-                    let rows = gauge_rows(&host_id, Utc::now(), &s);
-                    if let Err(e) = storage.jobs.upsert_metric_buckets(&rows).await {
-                        tracing::warn!(?e, "metrics: gauge upsert failed");
-                    }
-                }
-                // DB health: latency percentiles + whatever DB-sourced
-                // gauges the backend produced (file/WAL bytes on SQLite,
-                // server connection counts on Postgres).
-                let db_rows = db_health_rows(
-                    &host_id,
-                    Utc::now(),
-                    &drained.read,
-                    &drained.write,
-                    &db_health,
-                );
-                if !db_rows.is_empty()
-                    && let Err(e) = storage.jobs.upsert_metric_buckets(&db_rows).await
-                {
-                    tracing::warn!(?e, "metrics: db-health upsert failed");
                 }
             }
         }
@@ -463,6 +499,26 @@ fn db_health_rows(
     rows
 }
 
+/// Whether a DB-health gauge describes the *shared* database rather than
+/// the reporting process — DB file size + WAL size are one quantity for
+/// the whole cluster, so they're written once by the leader under
+/// [`PROCESS_WIDE_QUEUE`], not per-pod. Pool counts/latency are per-process
+/// and stay with the pod's `host_id`.
+fn is_process_wide_metric(name: &str) -> bool {
+    matches!(name, metric::DB_SIZE_BYTES | metric::DB_WAL_BYTES)
+}
+
+/// Gauge rows for the process-wide DB metrics, keyed under
+/// [`PROCESS_WIDE_QUEUE`] so they read as one cluster-level series, not a
+/// per-worker one. Written only by the metrics leader.
+fn process_wide_rows(now: DateTime<Utc>, gauges: &[(&'static str, f64)]) -> Vec<MetricBucket> {
+    let at = floor_to_bucket(now, METRICS_BUCKET_SECS);
+    gauges
+        .iter()
+        .map(|(name, value)| gauge_bucket(PROCESS_WIDE_QUEUE, name, at, *value))
+        .collect()
+}
+
 fn gauge_bucket(host: &str, name: &str, bucket_start: DateTime<Utc>, value: f64) -> MetricBucket {
     MetricBucket {
         queue: host.to_owned(),
@@ -685,5 +741,36 @@ mod tests {
         assert_eq!(proc.p99, Some(200.0));
         let total = out.iter().find(|r| r.metric == metric::TOTAL_MS).unwrap();
         assert_eq!(total.max, 400.0);
+    }
+
+    #[test]
+    fn process_wide_split_separates_shared_db_gauges_from_per_pod() {
+        // DB/WAL size are the shared database's — pool counts are this
+        // pod's. Only the former are process-wide (leader-only, M2).
+        assert!(is_process_wide_metric(metric::DB_SIZE_BYTES));
+        assert!(is_process_wide_metric(metric::DB_WAL_BYTES));
+        assert!(!is_process_wide_metric(metric::DB_POOL_ACTIVE));
+        assert!(!is_process_wide_metric(metric::CPU_PCT));
+    }
+
+    #[test]
+    fn process_wide_rows_keyed_under_process_wide_queue_not_a_host() {
+        let now = DateTime::from_timestamp(1_000_037, 0).unwrap();
+        let gauges: Vec<(&'static str, f64)> = vec![
+            (metric::DB_SIZE_BYTES, 65_536.0),
+            (metric::DB_WAL_BYTES, 4_096.0),
+        ];
+        let rows = process_wide_rows(now, &gauges);
+        assert_eq!(rows.len(), 2);
+        assert!(
+            rows.iter().all(|r| r.queue == PROCESS_WIDE_QUEUE),
+            "shared DB gauges are not attributed to any worker's host_id",
+        );
+        assert!(rows.iter().all(|r| r.bucket_start.timestamp() == 1_000_020));
+        let size = rows
+            .iter()
+            .find(|r| r.metric == metric::DB_SIZE_BYTES)
+            .unwrap();
+        assert_eq!(size.sum, 65_536.0);
     }
 }

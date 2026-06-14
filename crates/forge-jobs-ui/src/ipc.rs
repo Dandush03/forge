@@ -264,8 +264,20 @@ pub struct ResourceBucket {
 pub struct ResourceHostSeries {
     #[serde(default)]
     pub host: String,
+    /// Composed worker label, when the pod set a prefix; else `None` and
+    /// [`display_name`](Self::display_name) falls back to `host`.
+    #[serde(default)]
+    pub name: Option<String>,
     #[serde(default)]
     pub buckets: Vec<ResourceBucket>,
+}
+
+impl ResourceHostSeries {
+    /// Worker label if set, else the raw host id.
+    #[must_use]
+    pub fn display_name(&self) -> &str {
+        self.name.as_deref().unwrap_or(&self.host)
+    }
 }
 
 /// One bucket of a single pod's DB-health series (mirror of the
@@ -311,8 +323,20 @@ pub struct DbHealthBucket {
 pub struct DbHealthHostSeries {
     #[serde(default)]
     pub host: String,
+    /// Composed worker label, when the pod set a prefix; else `None` and
+    /// [`display_name`](Self::display_name) falls back to `host`.
+    #[serde(default)]
+    pub name: Option<String>,
     #[serde(default)]
     pub buckets: Vec<DbHealthBucket>,
+}
+
+impl DbHealthHostSeries {
+    /// Worker label if set, else the raw host id.
+    #[must_use]
+    pub fn display_name(&self) -> &str {
+        self.name.as_deref().unwrap_or(&self.host)
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
