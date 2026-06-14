@@ -874,7 +874,7 @@ checksum = "d9c4f5dac5e15c24eb999c26181a6ca40b39fe946cbe4c263c7209467bc83af2"
 
 [[package]]
 name = "forge-charts"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "chrono",
  "leptos",
@@ -885,7 +885,7 @@ dependencies = [
 
 [[package]]
 name = "forge-jobs"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "async-trait",
  "chrono",
@@ -910,7 +910,7 @@ dependencies = [
 
 [[package]]
 name = "forge-jobs-api"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -928,7 +928,7 @@ dependencies = [
 
 [[package]]
 name = "forge-jobs-ui"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "async-trait",
  "chrono",
