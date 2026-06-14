@@ -1,28 +1,50 @@
-//! Collapsible "Resources" panel — this process's CPU/RAM/disk read
-//! from the `metric_bucket` rollup (per-pod, keyed by `host_id`).
+//! Collapsible "Resources" panel — per-worker CPU/RAM/disk read from the
+//! `metric_bucket` rollup (keyed by `host_id`, labeled by the worker's
+//! composed name).
 //!
 //! Lives in its own section (separate from per-queue metrics) because
-//! resources are per-process, not per-queue. On the Tauri app there's
-//! one process / one host series; the data layer is per-pod-ready, so
-//! when a cluster UI ships, the same `queue_resource_series` command
-//! returns one series per pod.
+//! resources are per-process, not per-queue. Every live worker is its own
+//! line, overlaid on each chart with a legend keyed by worker name (falls
+//! back to `host_id` when a worker set no prefix). On a single-process
+//! Tauri app that's one line; against a shared cluster backend it's one
+//! per worker. The overlay machinery is shared with the DB-health panel —
+//! see [`crate::overlay`].
 
 use std::time::Duration;
 
 use chrono::{Duration as ChronoDuration, Utc};
-use forge_charts::{AreaChart, Series};
 use leptos::leptos_dom::helpers::set_interval_with_handle;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 
-use crate::chart_fmt::{
-    BUCKET_SECS, TipRows, bytes_y_format, cpu_cores, fmt_bytes, pct_y_format, tooltip_for,
-};
+use crate::chart_fmt::{BUCKET_SECS, bytes_y_format, cpu_cores, fmt_bytes, pct_y_format};
 use crate::ipc::{IpcCtx, ResourceBucket, ResourceHostSeries};
-use crate::timeline::bucket_label;
+use crate::overlay::{OverlayBucket, OverlayCard, WorkerMeta, merge_overlay, pct_value};
 
 const WINDOW_SECS: i64 = 60 * 60;
 const POLL_MS: u64 = 5_000;
+
+/// Build the per-metric merged-row signal for one chart, picking `pick`
+/// out of each [`ResourceBucket`]. The bucket-alignment rule lives in
+/// [`merge_overlay`]; this only supplies the resource-typed accessors.
+fn metric_data(
+    resources: RwSignal<Vec<ResourceHostSeries>>,
+    order: Vec<WorkerMeta>,
+    pick: fn(&ResourceBucket) -> f64,
+) -> Signal<Vec<OverlayBucket>> {
+    Signal::derive(move || {
+        resources.with(|r| {
+            merge_overlay(
+                r,
+                &order,
+                |s: &ResourceHostSeries| s.host.as_str(),
+                |s: &ResourceHostSeries| s.buckets.as_slice(),
+                |b: &ResourceBucket| b.at,
+                pick,
+            )
+        })
+    })
+}
 
 #[component]
 pub fn ResourcesPanel() -> impl IntoView {
@@ -33,15 +55,22 @@ pub fn ResourcesPanel() -> impl IntoView {
     // bucket count, so a hovered/pinned index maps to the same instant.
     let crosshair = RwSignal::new(Option::<usize>::None);
     let pinned = RwSignal::new(Option::<usize>::None);
-    // This process's resource buckets. The data layer is keyed per-
-    // pod by `host_id` (ULID, fresh per process start). After a
-    // restart the rollup carries rows for both the old and new
-    // ULIDs; the aggregator sorts ascending so `first()` returns the
-    // *previous* run's data — making the chart look dead. ULIDs are
-    // time-sortable, so `last()` is the most recent restart and the
-    // right pick for a single-process desktop app.
-    let res_data = Signal::derive(move || {
-        resources.with(|r| r.last().map(|s| s.buckets.clone()).unwrap_or_default())
+    // The set of workers (host + label), sorted for stable colors. A Memo
+    // so the charts only rebuild when the *set* changes — a poll that
+    // leaves the roster unchanged just updates the data signals feeding
+    // the existing charts.
+    let workers = Memo::new(move |_| {
+        resources.with(|r| {
+            let mut ws: Vec<WorkerMeta> = r
+                .iter()
+                .map(|s| WorkerMeta {
+                    host: s.host.clone(),
+                    name: s.display_name().to_owned(),
+                })
+                .collect();
+            ws.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.host.cmp(&b.host)));
+            ws
+        })
     });
     let ipc_ctx = expect_context::<IpcCtx>();
 
@@ -87,7 +116,7 @@ pub fn ResourcesPanel() -> impl IntoView {
                 <button class="queue-perqueue-toggle" type="button">{ chevron }</button>
                 <h3>"Resources"</h3>
                 <span class="queue-metrics-sub">
-                    { format!("this process · CPU normalized to % of {} cores · click to expand", cpu_cores()) }
+                    { format!("per worker · CPU normalized to % of {} cores · click to expand", cpu_cores()) }
                 </span>
             </header>
 
@@ -96,104 +125,19 @@ pub fn ResourcesPanel() -> impl IntoView {
             }) }
 
             <Show when=move || expanded.get() fallback=|| ()>
-                <div class="queue-perqueue-body queue-section-grid queue-section-grid-4">
-                    <section class="queue-metrics-card">
-                        <div class="queue-metrics-label">"CPU %"</div>
-                        <AreaChart
-                            data=res_data
-                            x_label=|b: &ResourceBucket| bucket_label(b.at, BUCKET_SECS)
-                            y_values=|b: &ResourceBucket| vec![b.cpu_pct]
-                            series=vec![Series::area("CPU %", "queue-p95")]
-                            height=180
-                            legend=false
-                            class="queue-perqueue-chart"
-                            y_format=pct_y_format()
-                            tooltip=res_tooltip(res_data, cpu_rows)
-                            crosshair=crosshair
-                            pinned=pinned
-                        />
-                    </section>
-                    <section class="queue-metrics-card">
-                        <div class="queue-metrics-label">"Memory (RSS)"</div>
-                        <AreaChart
-                            data=res_data
-                            x_label=|b: &ResourceBucket| bucket_label(b.at, BUCKET_SECS)
-                            y_values=|b: &ResourceBucket| vec![b.rss_bytes as f64]
-                            series=vec![Series::area("RSS", "queue-completed")]
-                            height=180
-                            legend=false
-                            class="queue-perqueue-chart"
-                            y_format=bytes_y_format()
-                            tooltip=res_tooltip(res_data, rss_rows)
-                            crosshair=crosshair
-                            pinned=pinned
-                        />
-                    </section>
-                    <section class="queue-metrics-card">
-                        <div class="queue-metrics-label">"Disk I/O (per min)"</div>
-                        <AreaChart
-                            data=res_data
-                            x_label=|b: &ResourceBucket| bucket_label(b.at, BUCKET_SECS)
-                            y_values=|b: &ResourceBucket| vec![
-                                b.disk_read_bytes as f64,
-                                b.disk_write_bytes as f64,
-                            ]
-                            series=vec![
-                                Series::area("Read", "queue-completed"),
-                                Series::area("Write", "queue-enqueued"),
-                            ]
-                            height=180
-                            class="queue-perqueue-chart"
-                            y_format=bytes_y_format()
-                            tooltip=res_tooltip(res_data, disk_io_rows)
-                            crosshair=crosshair
-                            pinned=pinned
-                        />
-                    </section>
-                    <section class="queue-metrics-card">
-                        <div class="queue-metrics-label">"Disk space used"</div>
-                        <AreaChart
-                            data=res_data
-                            x_label=|b: &ResourceBucket| bucket_label(b.at, BUCKET_SECS)
-                            y_values=|b: &ResourceBucket| vec![b.disk_used_pct]
-                            series=vec![Series::area("Used %", "queue-p99")]
-                            height=180
-                            legend=false
-                            class="queue-perqueue-chart"
-                            y_format=pct_y_format()
-                            tooltip=res_tooltip(res_data, disk_used_rows)
-                            crosshair=crosshair
-                            pinned=pinned
-                        />
-                    </section>
-                </div>
+                { move || {
+                    let ws = workers.get();
+                    view! {
+                        <div class="queue-perqueue-body queue-section-grid queue-section-grid-3">
+                            <OverlayCard label="CPU %" ws=ws.clone() data=metric_data(resources, ws.clone(), |b| b.cpu_pct) y_format=pct_y_format() value_fmt=pct_value crosshair=crosshair pinned=pinned/>
+                            <OverlayCard label="Memory (RSS)" ws=ws.clone() data=metric_data(resources, ws.clone(), |b| b.rss_bytes as f64) y_format=bytes_y_format() value_fmt=fmt_bytes crosshair=crosshair pinned=pinned/>
+                            <OverlayCard label="Disk read (per min)" ws=ws.clone() data=metric_data(resources, ws.clone(), |b| b.disk_read_bytes as f64) y_format=bytes_y_format() value_fmt=fmt_bytes crosshair=crosshair pinned=pinned/>
+                            <OverlayCard label="Disk write (per min)" ws=ws.clone() data=metric_data(resources, ws.clone(), |b| b.disk_write_bytes as f64) y_format=bytes_y_format() value_fmt=fmt_bytes crosshair=crosshair pinned=pinned/>
+                            <OverlayCard label="Disk space used" ws=ws.clone() data=metric_data(resources, ws, |b| b.disk_used_pct) y_format=pct_y_format() value_fmt=pct_value crosshair=crosshair pinned=pinned/>
+                        </div>
+                    }
+                }}
             </Show>
         </section>
     }
-}
-
-fn res_tooltip(
-    data: Signal<Vec<ResourceBucket>>,
-    rows: TipRows<ResourceBucket>,
-) -> forge_charts::TooltipSlot {
-    tooltip_for(data, |b| b.at, rows)
-}
-
-fn cpu_rows(b: &ResourceBucket) -> Vec<(&'static str, &'static str, String)> {
-    vec![("CPU", "p95", format!("{:.1}%", b.cpu_pct))]
-}
-
-fn rss_rows(b: &ResourceBucket) -> Vec<(&'static str, &'static str, String)> {
-    vec![("RSS", "completed", fmt_bytes(b.rss_bytes as f64))]
-}
-
-fn disk_io_rows(b: &ResourceBucket) -> Vec<(&'static str, &'static str, String)> {
-    vec![
-        ("Read", "completed", fmt_bytes(b.disk_read_bytes as f64)),
-        ("Write", "enqueued", fmt_bytes(b.disk_write_bytes as f64)),
-    ]
-}
-
-fn disk_used_rows(b: &ResourceBucket) -> Vec<(&'static str, &'static str, String)> {
-    vec![("Used", "p99", format!("{:.1}%", b.disk_used_pct))]
 }

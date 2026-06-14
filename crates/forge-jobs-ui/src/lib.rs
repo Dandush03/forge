@@ -59,6 +59,8 @@ mod http;
 #[allow(unreachable_pub)]
 pub(crate) mod bulk_actions;
 #[allow(unreachable_pub)]
+pub(crate) mod chart_card;
+#[allow(unreachable_pub)]
 pub(crate) mod chart_fmt;
 #[allow(unreachable_pub)]
 pub(crate) mod confirm;
@@ -72,6 +74,8 @@ pub(crate) mod failed;
 pub(crate) mod inspector;
 #[allow(unreachable_pub)]
 pub(crate) mod job_table;
+#[allow(unreachable_pub)]
+pub(crate) mod overlay;
 #[allow(unreachable_pub)]
 pub(crate) mod overview;
 #[allow(unreachable_pub)]
@@ -101,3 +105,9 @@ pub use http::HttpQueueIpc;
 /// Default stylesheet bundled with the crate. Inject once at the app
 /// root via Leptos `<Stylesheet text=PANEL_CSS />`.
 pub const PANEL_CSS: &str = include_str!("panel.css");
+
+/// The Forge mark as inline SVG (monochrome, `fill="currentColor"` so it
+/// inherits the surrounding text color). Rendered in the panel header and
+/// available to hosts that want it in their own nav/menu — e.g.
+/// `view! { <span inner_html=forge_jobs_ui::FORGE_MARK_SVG /> }`.
+pub const FORGE_MARK_SVG: &str = include_str!("forge-mark.svg");

@@ -13,6 +13,7 @@ use leptos::leptos_dom::helpers::set_interval_with_handle;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 
+use crate::chart_card::ExpandableChart;
 use crate::chart_fmt::{BUCKET_SECS, TipRows, tooltip_for};
 use crate::ipc::{IpcCtx, MetricSeriesBucket, QueueOverview};
 use crate::timeline::{bucket_label, fmt_ms, latency_y_format};
@@ -139,75 +140,78 @@ fn queue_row(
             </header>
             <div class="queue-perqueue-charts">
                 <div>
-                    <div class="queue-metrics-label">"Processing latency"</div>
-                    <AreaChart
-                        data=data
-                        x_label=|b: &MetricSeriesBucket| bucket_label(b.at, BUCKET_SECS)
-                        y_values=|b: &MetricSeriesBucket| vec![
-                            b.proc_p99_ms as f64,
-                            b.proc_p95_ms as f64,
-                            b.proc_p50_ms as f64,
-                        ]
-                        series=vec![
-                            Series::area("p99", "queue-p99"),
-                            Series::area("p95", "queue-p95"),
-                            Series::area("p50", "queue-p50"),
-                        ]
-                        height=180
-                        legend=false
-                        class="queue-perqueue-chart"
-                        y_format=latency_y_format()
-                        tooltip=metric_tooltip(data, proc_rows)
-                        crosshair=crosshair
-                        pinned=pinned
-                    />
+                    <ExpandableChart label="Processing latency" render=move |height| view! {
+                        <AreaChart
+                            data=data
+                            x_label=|b: &MetricSeriesBucket| bucket_label(b.at, BUCKET_SECS)
+                            y_values=|b: &MetricSeriesBucket| vec![
+                                b.proc_p99_ms as f64,
+                                b.proc_p95_ms as f64,
+                                b.proc_p50_ms as f64,
+                            ]
+                            series=vec![
+                                Series::area("p99", "queue-p99"),
+                                Series::area("p95", "queue-p95"),
+                                Series::area("p50", "queue-p50"),
+                            ]
+                            height=height
+                            legend=false
+                            class="queue-perqueue-chart"
+                            y_format=latency_y_format()
+                            tooltip=metric_tooltip(data, proc_rows)
+                            crosshair=crosshair
+                            pinned=pinned
+                        />
+                    } />
                 </div>
                 <div>
-                    <div class="queue-metrics-label">"Total latency"</div>
-                    <AreaChart
-                        data=data
-                        x_label=|b: &MetricSeriesBucket| bucket_label(b.at, BUCKET_SECS)
-                        y_values=|b: &MetricSeriesBucket| vec![
-                            b.total_p99_ms as f64,
-                            b.total_p95_ms as f64,
-                            b.total_p50_ms as f64,
-                        ]
-                        series=vec![
-                            Series::area("p99", "queue-p99"),
-                            Series::area("p95", "queue-p95"),
-                            Series::area("p50", "queue-p50"),
-                        ]
-                        height=180
-                        legend=false
-                        class="queue-perqueue-chart"
-                        y_format=latency_y_format()
-                        tooltip=metric_tooltip(data, total_rows)
-                        crosshair=crosshair
-                        pinned=pinned
-                    />
+                    <ExpandableChart label="Total latency" render=move |height| view! {
+                        <AreaChart
+                            data=data
+                            x_label=|b: &MetricSeriesBucket| bucket_label(b.at, BUCKET_SECS)
+                            y_values=|b: &MetricSeriesBucket| vec![
+                                b.total_p99_ms as f64,
+                                b.total_p95_ms as f64,
+                                b.total_p50_ms as f64,
+                            ]
+                            series=vec![
+                                Series::area("p99", "queue-p99"),
+                                Series::area("p95", "queue-p95"),
+                                Series::area("p50", "queue-p50"),
+                            ]
+                            height=height
+                            legend=false
+                            class="queue-perqueue-chart"
+                            y_format=latency_y_format()
+                            tooltip=metric_tooltip(data, total_rows)
+                            crosshair=crosshair
+                            pinned=pinned
+                        />
+                    } />
                 </div>
                 <div>
-                    <div class="queue-metrics-label">"Throughput"</div>
-                    <AreaChart
-                        data=data
-                        x_label=|b: &MetricSeriesBucket| bucket_label(b.at, BUCKET_SECS)
-                        y_values=|b: &MetricSeriesBucket| vec![
-                            b.enqueued as f64,
-                            b.completed as f64,
-                            b.failed as f64,
-                        ]
-                        series=vec![
-                            Series::area("Enqueued", "queue-enqueued"),
-                            Series::area("Completed", "queue-completed"),
-                            Series::area("Failed", "queue-failed"),
-                        ]
-                        height=180
-                        legend=false
-                        class="queue-perqueue-chart"
-                        tooltip=metric_tooltip(data, throughput_rows)
-                        crosshair=crosshair
-                        pinned=pinned
-                    />
+                    <ExpandableChart label="Throughput" render=move |height| view! {
+                        <AreaChart
+                            data=data
+                            x_label=|b: &MetricSeriesBucket| bucket_label(b.at, BUCKET_SECS)
+                            y_values=|b: &MetricSeriesBucket| vec![
+                                b.enqueued as f64,
+                                b.completed as f64,
+                                b.failed as f64,
+                            ]
+                            series=vec![
+                                Series::area("Enqueued", "queue-enqueued"),
+                                Series::area("Completed", "queue-completed"),
+                                Series::area("Failed", "queue-failed"),
+                            ]
+                            height=height
+                            legend=false
+                            class="queue-perqueue-chart"
+                            tooltip=metric_tooltip(data, throughput_rows)
+                            crosshair=crosshair
+                            pinned=pinned
+                        />
+                    } />
                 </div>
             </div>
         </section>

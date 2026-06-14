@@ -392,6 +392,11 @@ pub struct ResourceBucket {
 #[non_exhaustive]
 pub struct ResourceHostSeries {
     pub host: String,
+    /// Composed worker label (`{prefix}-worker-{version}-{id}`) joined
+    /// from the live `pod` table by `host`; `None` when the pod set no
+    /// prefix or has aged out of the live set — the UI then labels by
+    /// `host`.
+    pub name: Option<String>,
     pub buckets: Vec<ResourceBucket>,
 }
 
@@ -421,6 +426,9 @@ pub struct DbHealthBucket {
 #[non_exhaustive]
 pub struct DbHealthHostSeries {
     pub host: String,
+    /// Composed worker label joined from the live `pod` table by `host`;
+    /// `None` → the UI labels by `host`. See [`ResourceHostSeries::name`].
+    pub name: Option<String>,
     pub buckets: Vec<DbHealthBucket>,
 }
 

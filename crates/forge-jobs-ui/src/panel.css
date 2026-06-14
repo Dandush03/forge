@@ -26,6 +26,21 @@
   font-size: 18px;
   grid-column: 1;
 }
+/* Brand mark + title share row 1, column 1. */
+.queue-panel-title {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  grid-column: 1;
+}
+.queue-brand-mark {
+  display: inline-flex;
+  width: 22px;
+  height: 22px;
+  flex: none;
+  color: var(--fg);
+}
+.queue-brand-mark svg { width: 100%; height: 100%; display: block; }
 .queue-panel-sub {
   margin: 0;
   color: var(--fg-muted);
@@ -370,6 +385,21 @@
   --charts-series-queue-p50-soft: rgba(34, 197, 94, 0.35);
   --charts-series-queue-p95-soft: rgba(245, 158, 11, 0.35);
   --charts-series-queue-p99-soft: rgba(239, 68, 68, 0.35);
+  /* Per-worker palette: the Resources panel overlays one line per worker,
+   * cycling these (see WORKER_SERIES_CLASSES in resources.rs). Picked for
+   * distinct adjacent hues on a busy overlay, not semantic meaning. */
+  --charts-series-worker-0: #4262ff;
+  --charts-series-worker-1: #22c55e;
+  --charts-series-worker-2: #f59e0b;
+  --charts-series-worker-3: #a855f7;
+  --charts-series-worker-4: #ec4899;
+  --charts-series-worker-5: #14b8a6;
+  --charts-series-worker-0-soft: rgba(66, 98, 255, 0.30);
+  --charts-series-worker-1-soft: rgba(34, 197, 94, 0.30);
+  --charts-series-worker-2-soft: rgba(245, 158, 11, 0.30);
+  --charts-series-worker-3-soft: rgba(168, 85, 247, 0.30);
+  --charts-series-worker-4-soft: rgba(236, 72, 153, 0.30);
+  --charts-series-worker-5-soft: rgba(20, 184, 166, 0.30);
 }
 .queue-series-enqueued { color: var(--accent); }
 .queue-series-retried { color: var(--charts-series-queue-retried); }
@@ -421,6 +451,57 @@
 .charts-gradient.charts-series-queue-p95 .charts-gradient-bottom { stop-color: var(--charts-series-queue-p95-soft); stop-opacity: 0.05; }
 .charts-gradient.charts-series-queue-p99 .charts-gradient-top    { stop-color: var(--charts-series-queue-p99-soft); stop-opacity: 0.85; }
 .charts-gradient.charts-series-queue-p99 .charts-gradient-bottom { stop-color: var(--charts-series-queue-p99-soft); stop-opacity: 0.05; }
+
+/* Per-worker overlay palette (Resources panel). One stroke + tooltip/
+ * legend dot + gradient block per palette slot; the worker count cycles
+ * through them. */
+.queue-series-worker-0 { color: var(--charts-series-worker-0); }
+.queue-series-worker-1 { color: var(--charts-series-worker-1); }
+.queue-series-worker-2 { color: var(--charts-series-worker-2); }
+.queue-series-worker-3 { color: var(--charts-series-worker-3); }
+.queue-series-worker-4 { color: var(--charts-series-worker-4); }
+.queue-series-worker-5 { color: var(--charts-series-worker-5); }
+
+.charts-line.charts-series-worker-0 { stroke: var(--charts-series-worker-0); }
+.charts-line.charts-series-worker-1 { stroke: var(--charts-series-worker-1); }
+.charts-line.charts-series-worker-2 { stroke: var(--charts-series-worker-2); }
+.charts-line.charts-series-worker-3 { stroke: var(--charts-series-worker-3); }
+.charts-line.charts-series-worker-4 { stroke: var(--charts-series-worker-4); }
+.charts-line.charts-series-worker-5 { stroke: var(--charts-series-worker-5); }
+
+.charts-dot.charts-series-worker-0 { background: var(--charts-series-worker-0); }
+.charts-dot.charts-series-worker-1 { background: var(--charts-series-worker-1); }
+.charts-dot.charts-series-worker-2 { background: var(--charts-series-worker-2); }
+.charts-dot.charts-series-worker-3 { background: var(--charts-series-worker-3); }
+.charts-dot.charts-series-worker-4 { background: var(--charts-series-worker-4); }
+.charts-dot.charts-series-worker-5 { background: var(--charts-series-worker-5); }
+
+.charts-tooltip-dot.charts-series-worker-0 { color: var(--charts-series-worker-0); }
+.charts-tooltip-dot.charts-series-worker-1 { color: var(--charts-series-worker-1); }
+.charts-tooltip-dot.charts-series-worker-2 { color: var(--charts-series-worker-2); }
+.charts-tooltip-dot.charts-series-worker-3 { color: var(--charts-series-worker-3); }
+.charts-tooltip-dot.charts-series-worker-4 { color: var(--charts-series-worker-4); }
+.charts-tooltip-dot.charts-series-worker-5 { color: var(--charts-series-worker-5); }
+
+.charts-legend-item:has(.charts-series-worker-0) .charts-legend-dot { color: var(--charts-series-worker-0); }
+.charts-legend-item:has(.charts-series-worker-1) .charts-legend-dot { color: var(--charts-series-worker-1); }
+.charts-legend-item:has(.charts-series-worker-2) .charts-legend-dot { color: var(--charts-series-worker-2); }
+.charts-legend-item:has(.charts-series-worker-3) .charts-legend-dot { color: var(--charts-series-worker-3); }
+.charts-legend-item:has(.charts-series-worker-4) .charts-legend-dot { color: var(--charts-series-worker-4); }
+.charts-legend-item:has(.charts-series-worker-5) .charts-legend-dot { color: var(--charts-series-worker-5); }
+
+.charts-gradient.charts-series-worker-0 .charts-gradient-top    { stop-color: var(--charts-series-worker-0-soft); stop-opacity: 0.85; }
+.charts-gradient.charts-series-worker-0 .charts-gradient-bottom { stop-color: var(--charts-series-worker-0-soft); stop-opacity: 0.05; }
+.charts-gradient.charts-series-worker-1 .charts-gradient-top    { stop-color: var(--charts-series-worker-1-soft); stop-opacity: 0.85; }
+.charts-gradient.charts-series-worker-1 .charts-gradient-bottom { stop-color: var(--charts-series-worker-1-soft); stop-opacity: 0.05; }
+.charts-gradient.charts-series-worker-2 .charts-gradient-top    { stop-color: var(--charts-series-worker-2-soft); stop-opacity: 0.85; }
+.charts-gradient.charts-series-worker-2 .charts-gradient-bottom { stop-color: var(--charts-series-worker-2-soft); stop-opacity: 0.05; }
+.charts-gradient.charts-series-worker-3 .charts-gradient-top    { stop-color: var(--charts-series-worker-3-soft); stop-opacity: 0.85; }
+.charts-gradient.charts-series-worker-3 .charts-gradient-bottom { stop-color: var(--charts-series-worker-3-soft); stop-opacity: 0.05; }
+.charts-gradient.charts-series-worker-4 .charts-gradient-top    { stop-color: var(--charts-series-worker-4-soft); stop-opacity: 0.85; }
+.charts-gradient.charts-series-worker-4 .charts-gradient-bottom { stop-color: var(--charts-series-worker-4-soft); stop-opacity: 0.05; }
+.charts-gradient.charts-series-worker-5 .charts-gradient-top    { stop-color: var(--charts-series-worker-5-soft); stop-opacity: 0.85; }
+.charts-gradient.charts-series-worker-5 .charts-gradient-bottom { stop-color: var(--charts-series-worker-5-soft); stop-opacity: 0.05; }
 
 /* ── latency charts (p50/p95/p99) — two independent cards ──────── */
 /* The row is a transparent grid; the gray page background shows
@@ -492,6 +573,78 @@
 .queue-section-grid-4 { grid-template-columns: repeat(4, 1fr); }
 @media (max-width: 1200px) { .queue-section-grid-4 { grid-template-columns: repeat(2, 1fr); } }
 @media (max-width: 700px)  { .queue-section-grid, .queue-section-grid-4 { grid-template-columns: 1fr; } }
+/* 3-up for the per-worker overlay panels (Resources, DB health): wider
+ * than 4-up so the overlaid lines + legend + time axis stay legible. */
+.queue-section-grid-3 { grid-template-columns: repeat(3, 1fr); }
+@media (max-width: 1200px) { .queue-section-grid-3 { grid-template-columns: repeat(2, 1fr); } }
+@media (max-width: 700px)  { .queue-section-grid-3 { grid-template-columns: 1fr; } }
+/* Label + expand button on one row — shared by the per-chart cards
+ * (Resources/DB health) and the per-queue mini-charts. */
+.queue-chart-headrow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.queue-chart-headrow .queue-metrics-label { margin: 0; }
+.queue-chart-expand {
+  background: none;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  color: var(--fg-muted);
+  cursor: pointer;
+  font-size: 18px;
+  line-height: 1;
+  padding: 3px 7px;
+}
+.queue-chart-expand:hover {
+  color: var(--fg);
+  border-color: var(--border);
+  background: var(--bg-elev);
+}
+
+/* ── Chart popup modal (per-chart "expand") ──────────────────────── */
+/* High z-index so the popup clears the host app shell's nav/sidebar.
+ * Rendered inline (not portaled) so it keeps the panel's theme vars. */
+.queue-chart-scrim {
+  position: fixed;
+  inset: 0;
+  background: rgba(15, 18, 30, 0.55);
+  z-index: 1000;
+}
+.queue-chart-modal {
+  position: fixed;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  width: 90vw;
+  max-height: 92vh;
+  overflow: hidden;
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md, 10px);
+  box-shadow: var(--shadow-md);
+  padding: 14px 18px 18px;
+  z-index: 1001;
+}
+.queue-chart-modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+.queue-chart-modal-head .queue-metrics-label { font-size: 14px; }
+.queue-chart-modal-close {
+  background: none;
+  border: none;
+  color: var(--fg-muted);
+  cursor: pointer;
+  font-size: 22px;
+  line-height: 1;
+  padding: 0 4px;
+}
+.queue-chart-modal-close:hover { color: var(--fg); }
 /* 3 mini-charts per card row; min-width:0 lets each shrink to its
  * track instead of overflowing. */
 .queue-perqueue-charts {

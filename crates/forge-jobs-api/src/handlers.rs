@@ -605,12 +605,42 @@ pub async fn queue_resource_series(
         .jobs
         .metric_buckets(None, series::RESOURCE_METRICS, from, usable_to)
         .await?;
-    Ok(series::aggregate_resources(
-        &rows,
-        from,
-        bucket_seconds,
-        n_buckets,
-    ))
+    let mut series = series::aggregate_resources(&rows, from, bucket_seconds, n_buckets);
+    let live = live_worker_index(storage).await?;
+    restrict_to_live(&mut series, |s| &s.host, |s, n| s.name = n, &live);
+    Ok(series)
+}
+
+/// Index every live pod's `host_id` → its composed worker label (`None`
+/// when the pod set no prefix), for the resource/DB series join. `host_id`
+/// is minted fresh per process boot, so the rollup accumulates a distinct
+/// series for every restart inside the chart window; restricting to the
+/// live set drops those phantom rows and labels the survivors.
+async fn live_worker_index(
+    storage: &Storage,
+) -> Result<std::collections::HashMap<String, Option<String>>, Error> {
+    let stale_before = Utc::now() - chrono::Duration::seconds(WORKER_LIVENESS_SECS);
+    let pods = storage.procs.list_live_pods(stale_before).await?;
+    Ok(pods
+        .into_iter()
+        .map(|p| (p.host_id, p.worker_name))
+        .collect())
+}
+
+/// Drop series whose host isn't currently live (restarted/dead pods leave
+/// stale `host_id` series in the window), and stamp each survivor's label
+/// from the live index.
+fn restrict_to_live<S>(
+    series: &mut Vec<S>,
+    host_of: impl Fn(&S) -> &str,
+    set_name: impl Fn(&mut S, Option<String>),
+    live: &std::collections::HashMap<String, Option<String>>,
+) {
+    series.retain(|s| live.contains_key(host_of(s)));
+    for s in series.iter_mut() {
+        let name = live.get(host_of(s)).cloned().flatten();
+        set_name(s, name);
+    }
 }
 
 /// `GET /queue/db-series` — per-pod DB-health (op-latency percentiles +
@@ -629,12 +659,10 @@ pub async fn queue_db_series(
         .jobs
         .metric_buckets(None, series::DB_METRICS, from, usable_to)
         .await?;
-    Ok(series::aggregate_db_health(
-        &rows,
-        from,
-        bucket_seconds,
-        n_buckets,
-    ))
+    let mut series = series::aggregate_db_health(&rows, from, bucket_seconds, n_buckets);
+    let live = live_worker_index(storage).await?;
+    restrict_to_live(&mut series, |s| &s.host, |s, n| s.name = n, &live);
+    Ok(series)
 }
 
 // ── cron ─────────────────────────────────────────────────────────────

@@ -70,8 +70,8 @@ async fn workers_only_run_their_declared_queues() {
 
     // tom owns gh; jerry owns default. Distinct names so the process_id
     // host segments differ.
-    let tom = runtime(&storage, &["gh"]).with_worker_name("tom");
-    let jerry = runtime(&storage, &["default"]).with_worker_name("jerry");
+    let tom = runtime(&storage, &["gh"]).with_worker_prefix("tom");
+    let jerry = runtime(&storage, &["default"]).with_worker_prefix("jerry");
     let tom = tom.start().await.expect("tom start");
     let jerry = jerry.start().await.expect("jerry start");
 

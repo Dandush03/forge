@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/forge-logo.png" alt="Forge" width="360" height="360">
+</p>
+
 # forge
 ### Forge is a Kubernetes-ready control plane for Rust background work — queues, task engines, workers, metrics, and UI, from embedded apps to multi-replica services.
 
@@ -52,7 +56,8 @@ effect on the next tick — no worker restart.
 ![Queues tab](docs/screenshots/queues_tab.png)
 
 **Workers** — worker-centric health, one card per live process. Shows each
-worker's name (`FORGE_WORKER_NAME`, else its host id), the queues it
+worker's name (`{prefix}-worker-{version}-{id}` from `FORGE_WORKER_PREFIX`,
+else its host id), the queues it
 declared responsibility for, the rebalancer-assigned slots per queue, its
 live / in-flight worker counts, and a heartbeat-health dot. A red banner
 flags any configured queue that no live worker is consuming.
@@ -260,9 +265,9 @@ is the source of truth and the UI/API read the whole cluster from it.
 
 ```
    FORGE_QUEUES=images          FORGE_QUEUES=email
-   FORGE_WORKER_NAME=tom        FORGE_WORKER_NAME=jerry
+   FORGE_WORKER_PREFIX=image    FORGE_WORKER_PREFIX=email
    ┌──────────────────┐         ┌──────────────────┐
-   │ worker: tom      │         │ worker: jerry    │      ┌─────────────────┐
+   │ image-worker-…   │         │ email-worker-…   │      ┌─────────────────┐
    │ (image binary)   │         │ (email binary)   │      │ Mission Control │
    │ handlers: image_*│         │ handlers: email_*│      │  Workers / Jobs │
    └────────┬─────────┘         └────────┬─────────┘      │  Overview / Cron│
@@ -277,9 +282,11 @@ is the source of truth and the UI/API read the whole cluster from it.
 A worker declares the queues it consumes via `FORGE_QUEUES=images` (or
 `.with_queues([...])`). The cluster honors it end-to-end — a worker only
 spawns supervisors for its queues, and the coordinator's rebalancer splits
-each queue's `max_workers` across only the workers that declared it. Name
-workers with `FORGE_WORKER_NAME` and watch their health on the **Workers**
-tab; a queue no live worker declared is flagged as **unassigned**.
+each queue's `max_workers` across only the workers that declared it. Give
+workers a `FORGE_WORKER_PREFIX` (composed into `{prefix}-worker-{version}-{id}`,
+k8s-style, so replicas sharing a prefix stay distinct) and watch their
+health on the **Workers** tab; a queue no live worker declared is flagged
+as **unassigned**.
 
 **The one rule:** a worker can only run a job kind it registered a handler
 for, so its `FORGE_QUEUES` must line up with the handlers compiled into that

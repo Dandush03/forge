@@ -271,7 +271,14 @@ pub fn aggregate_resources(
                     disk_used_pct: avg(a.used_sum, a.used_n),
                 })
                 .collect();
-            ResourceHostSeries { host, buckets }
+            // `name` is left None here — the aggregator only sees rollup
+            // rows (keyed by host_id). The handler enriches it from the
+            // live pod table. See `queue_resource_series`.
+            ResourceHostSeries {
+                host,
+                name: None,
+                buckets,
+            }
         })
         .collect()
 }
@@ -306,6 +313,10 @@ struct DbAccum {
     clippy::cast_sign_loss,
     clippy::cast_possible_truncation,
     reason = "rollup counts/latency-ms/pool gauges are small non-negative values; rounding for display is exact enough"
+)]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one linear per-bucket gauge/percentile accumulation pass; splitting it would scatter tightly-coupled bucket math"
 )]
 pub fn aggregate_db_health(
     rows: &[MetricBucket],
@@ -410,7 +421,13 @@ pub fn aggregate_db_health(
                     }
                 })
                 .collect();
-            DbHealthHostSeries { host, buckets }
+            // `name` filled by the handler from the live pod table; the
+            // aggregator only sees host_id-keyed rollup rows.
+            DbHealthHostSeries {
+                host,
+                name: None,
+                buckets,
+            }
         })
         .collect()
 }

@@ -246,7 +246,10 @@ pub fn QueueRoot() -> impl IntoView {
     view! {
         <div class="queue-panel">
             <header class="queue-panel-head">
-                <h2>"Jobs"</h2>
+                <div class="queue-panel-title">
+                    <span class="queue-brand-mark" inner_html=crate::FORGE_MARK_SVG></span>
+                    <h2>"Jobs"</h2>
+                </div>
                 <p class="queue-panel-sub">
                     "Queue worker pool, per-queue control, retry / dead surfaces, \
                      cron schedules, and a filterable job table. Click any row to inspect."
