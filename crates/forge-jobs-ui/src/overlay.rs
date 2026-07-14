@@ -188,3 +188,95 @@ fn overlay_tooltip(
 pub fn pct_value(v: f64) -> String {
     format!("{v:.1}%")
 }
+
+#[cfg(test)]
+mod tests {
+    #![allow(
+        clippy::unwrap_used,
+        clippy::float_cmp,
+        reason = "unit test: unwrap crashes loudly on setup failure; the f64 values compared are exact"
+    )]
+    use super::{WorkerMeta, merge_overlay};
+    use chrono::{DateTime, Utc};
+
+    struct Series {
+        host: String,
+        buckets: Vec<Bucket>,
+    }
+    struct Bucket {
+        at: DateTime<Utc>,
+        v: f64,
+    }
+
+    fn at(secs: i64) -> DateTime<Utc> {
+        DateTime::from_timestamp(secs, 0).unwrap()
+    }
+
+    #[test]
+    fn merge_overlay_orders_by_worker_and_zero_fills_missing_buckets() {
+        let series = vec![
+            Series {
+                host: "h1".into(),
+                buckets: vec![
+                    Bucket { at: at(60), v: 1.0 },
+                    Bucket {
+                        at: at(120),
+                        v: 2.0,
+                    },
+                ],
+            },
+            // h2 is missing the second bucket.
+            Series {
+                host: "h2".into(),
+                buckets: vec![Bucket {
+                    at: at(60),
+                    v: 10.0,
+                }],
+            },
+        ];
+        // Deliberately order h2 before h1 (opposite of series order) to
+        // prove `vals` follows `order`, not the series slice.
+        let order = vec![
+            WorkerMeta {
+                host: "h2".into(),
+                name: "b".into(),
+            },
+            WorkerMeta {
+                host: "h1".into(),
+                name: "a".into(),
+            },
+        ];
+        let rows = merge_overlay(
+            &series,
+            &order,
+            |s: &Series| s.host.as_str(),
+            |s: &Series| s.buckets.as_slice(),
+            |b: &Bucket| b.at,
+            |b: &Bucket| b.v,
+        );
+        assert_eq!(rows.len(), 2, "spine = longest series");
+        assert_eq!(rows[0].at, at(60));
+        assert_eq!(rows[0].vals, vec![10.0, 1.0], "order = [h2, h1]");
+        assert_eq!(rows[1].at, at(120));
+        assert_eq!(
+            rows[1].vals,
+            vec![0.0, 2.0],
+            "h2 missing this bucket → 0.0, index-aligned",
+        );
+    }
+
+    #[test]
+    fn merge_overlay_no_series_is_empty() {
+        let series: Vec<Series> = vec![];
+        let order: Vec<WorkerMeta> = vec![];
+        let rows = merge_overlay(
+            &series,
+            &order,
+            |s: &Series| s.host.as_str(),
+            |s: &Series| s.buckets.as_slice(),
+            |b: &Bucket| b.at,
+            |b: &Bucket| b.v,
+        );
+        assert!(rows.is_empty());
+    }
+}

@@ -734,3 +734,48 @@ pub async fn cron_trigger_now(storage: &Storage, name: &str) -> Result<String, E
     }
     Ok(outcome.id().as_str().to_owned())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::restrict_to_live;
+
+    struct Row {
+        host: String,
+        name: Option<String>,
+    }
+
+    #[test]
+    fn restrict_to_live_drops_dead_hosts_and_labels_survivors() {
+        let mut rows = vec![
+            Row {
+                host: "live1".into(),
+                name: None,
+            },
+            Row {
+                host: "dead".into(),
+                name: None,
+            },
+            Row {
+                host: "live2".into(),
+                name: None,
+            },
+        ];
+        let mut live = std::collections::HashMap::new();
+        live.insert("live1".to_owned(), Some("rates-worker-9f3a".to_owned()));
+        // live but no prefix → name stays None (UI falls back to host_id).
+        live.insert("live2".to_owned(), None);
+
+        restrict_to_live(
+            &mut rows,
+            |r: &Row| &r.host,
+            |r: &mut Row, n| r.name = n,
+            &live,
+        );
+
+        assert_eq!(rows.len(), 2, "the dead host's series is dropped");
+        assert_eq!(rows[0].host, "live1");
+        assert_eq!(rows[0].name.as_deref(), Some("rates-worker-9f3a"));
+        assert_eq!(rows[1].host, "live2");
+        assert_eq!(rows[1].name, None, "live-but-unlabeled keeps host fallback");
+    }
+}
