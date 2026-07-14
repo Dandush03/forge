@@ -115,7 +115,15 @@ pub struct RefreshTick(pub RwSignal<u32>);
 pub struct PollIntervalMs(pub RwSignal<u64>);
 
 #[component]
-pub fn QueueRoot() -> impl IntoView {
+pub fn QueueRoot(
+    /// Optional consumer-owned drawer selection. When provided, the host can
+    /// open a specific job's inspector drawer by setting it (deep-link) and
+    /// observe/clear it; when omitted, `QueueRoot` owns an internal signal as
+    /// before. The `Inspector` fetches the job by id, so setting this alone
+    /// opens the drawer regardless of the active tab.
+    #[prop(optional)]
+    selected: Option<RwSignal<Option<String>>>,
+) -> impl IntoView {
     let queues = RwSignal::new(Vec::<QueueOverview>::new());
     let load_err = RwSignal::new(Option::<String>::None);
     // True while a card input/select is focused. The poll skips
@@ -232,7 +240,8 @@ pub fn QueueRoot() -> impl IntoView {
         }
     };
 
-    let selected = RwSignal::new(Option::<String>::None);
+    // Consumer-controlled when provided (deep-link), else internally owned.
+    let selected = selected.unwrap_or_else(|| RwSignal::new(Option::<String>::None));
     let on_inspect = Callback::new(move |id: String| selected.set(Some(id)));
     // Bump the global RefreshTick so every panel that subscribes
     // refreshes immediately, then re-fetch the queue overview locally.
