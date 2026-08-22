@@ -22,6 +22,7 @@ crates/*/Cargo.lock
 
 # JS workspace (packages/*)
 node_modules/
+coverage/
 dist/
 .vite/
 test-results/
