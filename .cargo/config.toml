@@ -1,0 +1,12 @@
+
+# TypeScript binding generation (`cargo test --features ts`). See the `ts` feature
+# on forge-jobs / forge-jobs-api.
+#
+# `TS_RS_LARGE_INT = "number"` is not cosmetic. ts-rs maps `u64`/`i64` to `bigint`
+# by default, which is the honest *Rust* width — but these types cross the wire as
+# JSON, and `JSON.parse` produces a `number`. Typing them `bigint` would let
+# TypeScript accept `count > 10n` against a value that is a `number` at runtime.
+# Queue counts do not approach 2^53, so `number` is both true and usable.
+[env]
+TS_RS_EXPORT_DIR = { value = "packages/forge-jobs-vue/src/api/generated", relative = true }
+TS_RS_LARGE_INT = "number"

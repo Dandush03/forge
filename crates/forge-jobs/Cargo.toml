@@ -39,6 +39,12 @@ sqlx        = { version = "0.8", default-features = false, features = ["runtime-
 # Stable, sortable per-process identifier minted at boot; used to name
 # worker processes (`{queue}-{slot}-{ulid}`) and group them by host.
 ulid        = "1"
+# TypeScript bindings for the wire types, generated rather than hand-copied.
+# Optional and off by default: `cargo test --features ts` writes them, and a
+# consumer that never asks pays nothing. It exists because the contract was
+# already hand-duplicated between `forge-jobs-api::dto` and the Leptos panel's
+# `ipc.rs` — a third copy in TypeScript is how those quietly disagree.
+ts-rs       = { version = "12", optional = true, features = ["chrono-impl", "serde-json-impl"] }
 # Cross-platform per-process resource sampling for the metrics roller's
 # cpu_pct/rss_bytes/disk gauges (ADR 0009). `system` = CPU/memory/process
 # (incl. per-process disk I/O); `disk` = mounted-volume space. No
@@ -63,6 +69,8 @@ default = ["sqlite", "tls-rustls-ring"]
 # tree with it: that crate builds C, so a Postgres-only service stopped needing a
 # C toolchain and pkg-config on every image that builds it.
 sqlite = ["sqlx/sqlite"]
+# Emit TypeScript for every type that crosses the wire. Test-time only.
+ts = ["dep:ts-rs"]
 # Pick ONE. sqlx's TLS features are additive across the graph, so enabling both
 # links two crypto backends — which is the thing these exist to let you avoid.
 tls-rustls-ring = ["sqlx/tls-rustls-ring"]

@@ -19,3 +19,10 @@ crates/*/Cargo.lock
 # Claude Code: share team skills, keep per-machine local settings out
 # (machine-specific paths + session permission grants).
 .claude/settings.local.json
+
+# JS workspace (packages/*)
+node_modules/
+dist/
+.vite/
+test-results/
+playwright-report/

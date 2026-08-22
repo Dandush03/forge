@@ -14,6 +14,8 @@ use forge_jobs::{
 };
 use serde::{Deserialize, Serialize};
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export))]
 /// One queue's snapshot for the Mission Control overview card.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[non_exhaustive]
@@ -34,6 +36,8 @@ pub struct QueueOverviewDto {
     pub oldest_pending_age_seconds: u64,
 }
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export))]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct StatusCountsDto {
@@ -58,6 +62,8 @@ impl From<QueueCounts> for StatusCountsDto {
     }
 }
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct QueueProcessDto {
@@ -110,6 +116,8 @@ pub fn overview_dto(
 
 // ── workers (pods) ───────────────────────────────────────────────────
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export))]
 /// One worker process (pod) for the worker-centric health view.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[non_exhaustive]
@@ -130,6 +138,8 @@ pub struct WorkerDto {
     pub heartbeat_age_seconds: u64,
 }
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct WorkerSlotDto {
@@ -137,6 +147,8 @@ pub struct WorkerSlotDto {
     pub slots: i32,
 }
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export))]
 /// `GET /queue/workers` response — every live worker plus any queues no
 /// live worker is covering.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -227,6 +239,8 @@ pub fn workers_overview_dto(
     }
 }
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export))]
 /// `GET /storage/info` response — surfaces the backend's
 /// `describe()` output. Useful for ops checks.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -247,6 +261,8 @@ impl From<forge_jobs::StorageInfo> for StorageInfoDto {
 
 // ── job rows ─────────────────────────────────────────────────────────
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export))]
 /// One job row for the Jobs / Scheduled / Retries / Dead tables.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[non_exhaustive]
@@ -290,6 +306,8 @@ impl From<&JobRecord> for JobRowDto {
     }
 }
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export))]
 /// A single job plus its decoded payload and error history.
 #[derive(Debug, Serialize, Deserialize)]
 #[non_exhaustive]
@@ -299,6 +317,8 @@ pub struct JobInspectDto {
     pub error_history: Vec<serde_json::Value>,
 }
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export))]
 /// Filter for [`crate::handlers::jobs_list`]. All fields optional;
 /// queue / kind / payload-search are applied in Rust over the rows
 /// the status query returns (keeps the storage trait simple).
@@ -319,6 +339,8 @@ pub struct JobsFilterDto {
     pub payload_search: Option<String>,
 }
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export))]
 /// `POST /jobs/list` body — filter plus pagination window.
 #[derive(Debug, Default, Deserialize)]
 pub struct JobsListArgs {
@@ -328,6 +350,8 @@ pub struct JobsListArgs {
     pub offset: u32,
 }
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export))]
 /// One page of [`JobRowDto`] plus the total matched count.
 #[derive(Debug, Serialize, Deserialize)]
 #[non_exhaustive]
@@ -340,6 +364,8 @@ pub struct JobsPageDto {
 
 // ── timeline + series buckets ────────────────────────────────────────
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export))]
 /// One bucket of the workload timeline (counts + latency percentiles).
 #[derive(Debug, Serialize, Deserialize)]
 #[non_exhaustive]
@@ -358,6 +384,8 @@ pub struct TimelineBucket {
     pub total_p99_ms: u64,
 }
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export))]
 /// One bucket of a per-queue throughput + latency series.
 #[derive(Debug, Serialize, Deserialize)]
 #[non_exhaustive]
@@ -374,6 +402,8 @@ pub struct MetricSeriesBucket {
     pub total_p99_ms: u64,
 }
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export))]
 /// One bucket of a single pod's resource series.
 #[derive(Debug, Serialize, Deserialize)]
 #[non_exhaustive]
@@ -387,6 +417,8 @@ pub struct ResourceBucket {
     pub disk_used_pct: f64,
 }
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export))]
 /// Resource series for one pod (`host_id`).
 #[derive(Debug, Serialize, Deserialize)]
 #[non_exhaustive]
@@ -400,6 +432,8 @@ pub struct ResourceHostSeries {
     pub buckets: Vec<ResourceBucket>,
 }
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export))]
 /// One bucket of a single pod's DB-health series.
 #[derive(Debug, Serialize, Deserialize)]
 #[non_exhaustive]
@@ -421,6 +455,8 @@ pub struct DbHealthBucket {
     pub wal_bytes: u64,
 }
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export))]
 /// DB-health series for one pod (`host_id`).
 #[derive(Debug, Serialize, Deserialize)]
 #[non_exhaustive]
@@ -434,6 +470,8 @@ pub struct DbHealthHostSeries {
 
 // ── cron + cleanup ───────────────────────────────────────────────────
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export))]
 /// One cron schedule row for the Cron tab.
 #[derive(Debug, Serialize, Deserialize)]
 #[non_exhaustive]
@@ -476,6 +514,8 @@ impl From<forge_jobs::CronScheduleRecord> for CronScheduleDto {
     }
 }
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export))]
 /// Result of a manual `queue_cleanup_now`.
 #[derive(Debug, Serialize, Deserialize)]
 #[non_exhaustive]
@@ -490,6 +530,8 @@ pub const JOB_STATUSES: &[&str] = &["pending", "in_progress", "done", "failed", 
 
 // ── request bodies (HTTP transport) ──────────────────────────────────
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export))]
 /// Request body for `POST /queue/{name}/backoff`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SetBackoffRequest {
@@ -498,18 +540,24 @@ pub struct SetBackoffRequest {
     pub max_seconds: i32,
 }
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export))]
 /// Request body for `POST /queue/{name}/max-workers`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SetMaxWorkersRequest {
     pub n: i32,
 }
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export))]
 /// Request body for `POST /queue/{name}/paused`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SetPausedRequest {
     pub paused: bool,
 }
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export))]
 /// Request body for `POST /queue/{name}/retention`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SetRetentionRequest {
@@ -517,18 +565,24 @@ pub struct SetRetentionRequest {
     pub dead_days: i32,
 }
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export))]
 /// Request body for the bulk id ops (`retry` / `delete` / `requeue`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IdsRequest {
     pub ids: Vec<String>,
 }
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export))]
 /// Request body for `retry-all-by-status` (queue-wide; no scope).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StatusRequest {
     pub status: String,
 }
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export))]
 /// Request body for `POST /jobs/delete-by-status` — optional queue scope.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeleteByStatusRequest {
@@ -537,6 +591,8 @@ pub struct DeleteByStatusRequest {
     pub queue_name: Option<String>,
 }
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export))]
 /// Request body for `POST /jobs/delete-done-older-than` — optional
 /// queue scope (`None` = every queue).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -546,18 +602,24 @@ pub struct DeleteDoneOlderThanRequest {
     pub queue_name: Option<String>,
 }
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export))]
 /// Request body for `POST /cron/{name}/enabled`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CronSetEnabledRequest {
     pub enabled: bool,
 }
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export))]
 /// Request body for `POST /cron/{name}/expr`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CronSetExprRequest {
     pub expr: String,
 }
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export))]
 /// Request body for `POST /cron/{name}/dedupe`. A boolean toggle: `true`
 /// sets the schedule's dedupe key to its name (skip-if-in-flight), `false`
 /// clears it.
@@ -566,6 +628,8 @@ pub struct CronSetDedupeRequest {
     pub dedupe: bool,
 }
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export))]
 /// Request body for `POST /jobs/enqueue` — the generic typed enqueue.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JobsEnqueueRequest {
@@ -583,6 +647,8 @@ pub struct JobsEnqueueRequest {
     pub max_attempts: Option<i32>,
 }
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export))]
 /// Request body for `POST /jobs/enqueue-demo`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct EnqueueDemoRequest {
@@ -592,6 +658,8 @@ pub struct EnqueueDemoRequest {
 
 // ── query strings (HTTP GET transport) ───────────────────────────────
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export))]
 /// Query for `GET /queue/processes`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ProcessesQuery {
@@ -599,6 +667,8 @@ pub struct ProcessesQuery {
     pub queue_name: Option<String>,
 }
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export))]
 /// Query for `GET /jobs/kinds` — optional queue scope.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct KindsQuery {
@@ -606,12 +676,16 @@ pub struct KindsQuery {
     pub queue_name: Option<String>,
 }
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export))]
 /// Query for `GET /jobs/failed`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct FailedQuery {
     pub limit: u32,
 }
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export))]
 /// Query for `GET /jobs/scheduled`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ScheduledQuery {
@@ -619,6 +693,8 @@ pub struct ScheduledQuery {
     pub queue_name: Option<String>,
 }
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export))]
 /// Query for `GET /queue/timeline`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct TimelineQuery {
@@ -627,6 +703,8 @@ pub struct TimelineQuery {
     pub bucket_secs: u32,
 }
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export))]
 /// Query for `GET /queue/metric-series`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct MetricSeriesQuery {
@@ -636,6 +714,8 @@ pub struct MetricSeriesQuery {
     pub bucket_secs: u32,
 }
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export))]
 /// Query for the per-pod series (`GET /queue/resource-series`,
 /// `GET /queue/db-series`).
 #[derive(Debug, Clone, Deserialize)]

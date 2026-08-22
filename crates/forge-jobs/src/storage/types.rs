@@ -15,6 +15,8 @@ use serde::{Deserialize, Serialize};
 // Job identity + status
 // ────────────────────────────────────────────────────────────────────
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export))]
 /// Opaque identifier for a job. Backed by a string for backend
 /// portability — `SQLite` uses ULIDs, Redis would use the same, Postgres
 /// could use UUIDs. The runtime never inspects the inner string.
@@ -46,6 +48,8 @@ impl From<String> for JobId {
     }
 }
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export))]
 /// Job lifecycle state. Backend impls map this to whatever string /
 /// enum encoding they prefer; this is the canonical Rust-side value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -95,6 +99,8 @@ impl JobStatus {
 // JobRecord — what the queue stores per job
 // ────────────────────────────────────────────────────────────────────
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export))]
 /// One row in the queue. Returned by `JobQueue::get` /
 /// `list_by_status` / `claim_next`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -146,6 +152,8 @@ pub struct JobRecord {
     pub dedupe_key: Option<String>,
 }
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export))]
 /// One entry in a job's append-only error log. Capped at 10 entries
 /// by the runtime; older entries fall off when the cap is hit.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -360,6 +368,8 @@ pub enum FinalizeOutcome {
 // ProcessRecord — live worker row
 // ────────────────────────────────────────────────────────────────────
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProcessRecord {
     pub process_id: String,
@@ -375,6 +385,8 @@ pub struct ProcessRecord {
 // PodRecord — one live worker process (pod) in the cluster
 // ────────────────────────────────────────────────────────────────────
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export))]
 /// A worker process's cluster-level identity, published on every pod
 /// heartbeat. Distinct from [`ProcessRecord`] (one row per worker *slot*):
 /// a pod has one `PodRecord` and N `ProcessRecord`s.
@@ -461,6 +473,8 @@ pub fn validate_queue_name(name: &str) -> super::error::Result<()> {
 // SlotAssignment — one (queue, pod) worker-count allocation
 // ────────────────────────────────────────────────────────────────────
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export))]
 /// The rebalancer's per-(queue, pod) worker-count allocation. Read by the
 /// monitoring view to show how many slots each worker runs per queue.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -474,6 +488,8 @@ pub struct SlotAssignment {
 // QueueConfigRow — one row in the per-queue config table
 // ────────────────────────────────────────────────────────────────────
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QueueConfigRow {
     pub name: String,
@@ -625,6 +641,8 @@ pub struct MetricBucket {
 // QueueCounts — per-status totals for one queue
 // ────────────────────────────────────────────────────────────────────
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export))]
 #[derive(Debug, Default, Clone, Copy, Serialize, Deserialize)]
 pub struct QueueCounts {
     /// `status = 'pending' AND scheduled_at <= now` — eligible for
@@ -654,6 +672,8 @@ pub struct TimelineEvent {
     pub event_type: TimelineEventType,
 }
 
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]

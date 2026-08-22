@@ -52,9 +52,15 @@ tower-http  = { version = "0.6", features = ["trace"] }
 tracing-subscriber = { workspace = true }
 
 forge-jobs = { path = "../forge-jobs", version = "0.3" }
+# TypeScript bindings for the wire DTOs — see the `ts` feature. Optional and off
+# by default; `cargo test --features ts` writes them and a consumer pays nothing.
+ts-rs      = { version = "12", optional = true, features = ["chrono-impl", "serde-json-impl"] }
 
 [features]
 default = []
+# Emit TypeScript for every DTO that crosses the wire. Test-time only, and it
+# needs the same feature on forge-jobs so the types it embeds come with it.
+ts = ["dep:ts-rs", "forge-jobs/ts"]
 # Pulls in the Postgres adapter under the hood so `jobs-server` can
 # select between SQLite and Postgres at runtime via `QUEUE_BACKEND`.
 # When off, the binary only supports SQLite — the typical local
