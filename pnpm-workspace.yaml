@@ -1,2 +1,15 @@
 packages:
   - packages/*
+
+# Packages allowed to run install-time scripts.
+#
+# pnpm blocks postinstall scripts by default, which is the right default: any
+# transitive package would otherwise run arbitrary code on a developer's machine and
+# on CI. esbuild is named explicitly rather than allowing all builds — its
+# postinstall places the platform-specific binary, without which vite cannot bundle
+# and vitest cannot transform.
+#
+# The setting lives here, not in package.json or .npmrc: pnpm 11 reads `allowBuilds`
+# from pnpm-workspace.yaml only, and silently ignores the other two spellings.
+allowBuilds:
+  esbuild: true
