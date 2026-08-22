@@ -24,12 +24,18 @@ serde_json  = { workspace = true }
 # 6-field cron expressions (sec min hour dom mon dow). Validated +
 # evaluated server-side via `cron::Schedule::from_str(...)`.
 cron        = "0.16"
-# SQL queue backend. `runtime-tokio-rustls` keeps us on rustls (matches
+# SQL queue backend. Tokio runtime; TLS is chosen by feature (matches
 # the rest of the workspace via the host's TLS install in main.rs).
 # `chrono` + `json` give us DateTime<Utc> and serde_json::Value column
 # mappings; `migrate` powers the embedded schema migrations under
 # `storage/sqlite/migrations/`.
-sqlx        = { version = "0.8", default-features = false, features = ["runtime-tokio-rustls", "sqlite", "chrono", "json", "migrate", "macros"] }
+# TLS is a FEATURE, not baked in. `runtime-tokio-rustls` is the compound
+# `runtime-tokio + tls-rustls-ring`, so every consumer inherited ring whether or
+# not it wanted it — and one already on rustls/aws-lc-rs ended up with two crypto
+# backends linked into the same binary, because sqlx's TLS features are additive
+# across the dependency graph. `default` keeps ring, so nothing changes for an
+# existing consumer; a consumer on aws-lc-rs turns defaults off and picks.
+sqlx        = { version = "0.8", default-features = false, features = ["runtime-tokio", "chrono", "json", "migrate", "macros"] }
 # Stable, sortable per-process identifier minted at boot; used to name
 # worker processes (`{queue}-{slot}-{ulid}`) and group them by host.
 ulid        = "1"
@@ -49,7 +55,18 @@ toml        = "1"
 tracing-subscriber = { workspace = true }
 
 [features]
-default = []
+# `tls-rustls-ring` by default so this is not a breaking change: it is exactly what
+# `runtime-tokio-rustls` gave every consumer before.
+default = ["sqlite", "tls-rustls-ring"]
+# The embedded backend. On by default — it is what the Tauri host pins, and what
+# every consumer had before this was a feature. Off, `libsqlite3-sys` leaves the
+# tree with it: that crate builds C, so a Postgres-only service stopped needing a
+# C toolchain and pkg-config on every image that builds it.
+sqlite = ["sqlx/sqlite"]
+# Pick ONE. sqlx's TLS features are additive across the graph, so enabling both
+# links two crypto backends — which is the thing these exist to let you avoid.
+tls-rustls-ring = ["sqlx/tls-rustls-ring"]
+tls-rustls-aws-lc-rs = ["sqlx/tls-rustls-aws-lc-rs"]
 # Enables the optional Postgres storage adapter at
 # `storage/postgres/`. Off by default — the Tauri host pins
 # SQLite; service / k8s deploys flip `--features postgres` on

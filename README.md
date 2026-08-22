@@ -244,6 +244,28 @@ Reading it honestly:
   (Per-job CPU is comparable across all three — the measurable
   compiled-language win here is memory, not CPU.)
 
+## Features
+
+`forge-jobs` ships both backends and lets a consumer take only the one it runs.
+
+| Feature | Default | What it does |
+|---|---|---|
+| `sqlite` | ✅ | The embedded backend. Off, `libsqlite3-sys` leaves the dependency tree — that crate builds C, so a Postgres-only service stops needing a C toolchain and `pkg-config` on every image that builds it. |
+| `postgres` | — | The pluggable backend, for a cluster-shared queue. |
+| `tls-rustls-ring` | ✅ | sqlx over rustls with the ring backend. |
+| `tls-rustls-aws-lc-rs` | — | sqlx over rustls with aws-lc-rs instead. |
+
+**Pick exactly one TLS feature.** sqlx's TLS features are additive across the
+dependency graph, so enabling both links two crypto backends into one binary. A
+service already on aws-lc-rs turns the defaults off:
+
+```toml
+forge-jobs = { version = "0.3.3", default-features = false, features = ["postgres", "tls-rustls-aws-lc-rs"] }
+```
+
+Defaults are unchanged from 0.3.2: `sqlite` + `tls-rustls-ring` is exactly what
+every consumer had when both were baked in.
+
 ## Running on Postgres at scale
 
 The embedded SQLite defaults are tuned for the single-process /
@@ -323,6 +345,8 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo clippy -p forge-jobs --features postgres --all-targets -- -D warnings
 cargo test --workspace
+# Both backends build on their own — the combination a consumer of one of them gets:
+cargo check -p forge-jobs --no-default-features --features postgres,tls-rustls-aws-lc-rs
 ```
 
 The frontend crates (`forge-jobs-ui`, `forge-charts`) are WASM-only;

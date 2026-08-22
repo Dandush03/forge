@@ -148,9 +148,10 @@ pub use storage::{
     FinalizeOutcome, HeartbeatStatus, JobId, JobLatency, JobQueue, JobRecord, JobStatus,
     MetricBucket, NewCronSchedule, NewJob, PROCESS_WIDE_QUEUE, PodRecord, ProcessRecord,
     ProcessRegistry, QueueConfig, QueueConfigRow, QueueCounts, RateLimitOutcome, RateLimitStorage,
-    SlotAssignment, SqliteStorage, Storage, StorageError, StorageInfo, TimelineEvent,
-    TimelineEventType, metric,
+    SlotAssignment, Storage, StorageError, StorageInfo, TimelineEvent, TimelineEventType, metric,
 };
+#[cfg(feature = "sqlite")]
+pub use storage::{SqliteConfig, SqliteStorage};
 
 /// Format an error with its full `Error::source()` chain as
 /// `"top: middle: root"`.

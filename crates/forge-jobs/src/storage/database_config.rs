@@ -37,6 +37,7 @@ use serde::Deserialize;
 use super::Storage;
 use super::error::{Result, StorageError};
 use super::paths::QueuePaths;
+#[cfg(feature = "sqlite")]
 use super::sqlite::SqliteStorage;
 
 /// Adapter-tagged config; `adapter = "sqlite"` / `"postgres"` selects
@@ -45,16 +46,24 @@ use super::sqlite::SqliteStorage;
 #[serde(tag = "adapter", rename_all = "lowercase")]
 #[non_exhaustive]
 pub enum DatabaseConfig {
+    #[cfg(feature = "sqlite")]
     Sqlite(SqliteConfig),
     Postgres(PostgresConfig),
 }
 
+/// The embedded backend, which is the point of the default.
+///
+/// Only with the `sqlite` feature: without it there is nothing sensible to default
+/// **to**. A Postgres config needs a URL, and inventing one would turn a missing
+/// setting into a connection attempt against somebody else's database.
+#[cfg(feature = "sqlite")]
 impl Default for DatabaseConfig {
     fn default() -> Self {
         Self::Sqlite(SqliteConfig::default())
     }
 }
 
+#[cfg(feature = "sqlite")]
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct SqliteConfig {
     /// On-disk path to the queue `SQLite` file. `None` → standard
@@ -176,7 +185,20 @@ impl DatabaseConfig {
                     path.display()
                 ))
             }),
+            // A missing file means "use the embedded default", which only exists when there IS
+            // an embedded backend. Built for Postgres alone there is nothing to fall back to, and
+            // inventing a URL would turn a missing setting into a connection attempt against
+            // somebody else's database — so it says what is missing instead.
+            #[cfg(feature = "sqlite")]
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            #[cfg(not(feature = "sqlite"))]
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                Err(StorageError::InvalidInput(format!(
+                    "no database config at {} and this build has no embedded backend: \
+                     write one selecting postgres, or build with the `sqlite` feature",
+                    path.display()
+                )))
+            }
             Err(e) => Err(StorageError::InvalidInput(format!(
                 "reading database config {}: {e}",
                 path.display()
@@ -194,6 +216,7 @@ impl DatabaseConfig {
     /// without the `postgres` feature.
     pub async fn open_storage(&self, paths: &dyn QueuePaths) -> Result<Storage> {
         match self {
+            #[cfg(feature = "sqlite")]
             Self::Sqlite(cfg) => open_sqlite(cfg, paths).await,
             Self::Postgres(cfg) => open_postgres(cfg).await,
         }
@@ -203,6 +226,7 @@ impl DatabaseConfig {
     #[must_use]
     pub const fn adapter_name(&self) -> &'static str {
         match self {
+            #[cfg(feature = "sqlite")]
             Self::Sqlite(_) => "sqlite",
             Self::Postgres(_) => "postgres",
         }
@@ -229,6 +253,7 @@ impl DatabaseConfig {
     /// it's safe to interpolate into DDL (which can't parameterize).
     pub async fn create_database(&self, paths: &dyn QueuePaths) -> Result<()> {
         match self {
+            #[cfg(feature = "sqlite")]
             Self::Sqlite(cfg) => create_sqlite(cfg, paths).await,
             Self::Postgres(cfg) => create_postgres(cfg).await,
         }
@@ -249,6 +274,7 @@ impl DatabaseConfig {
     /// session connected" on Postgres.
     pub async fn drop_database(&self, paths: &dyn QueuePaths) -> Result<()> {
         match self {
+            #[cfg(feature = "sqlite")]
             Self::Sqlite(cfg) => drop_sqlite(cfg, paths).await,
             Self::Postgres(cfg) => drop_postgres(cfg).await,
         }
@@ -291,6 +317,7 @@ fn default_sqlite_path(paths: &dyn QueuePaths) -> Result<PathBuf> {
     Ok(paths.data_dir()?.join("queue.sqlite"))
 }
 
+#[cfg(feature = "sqlite")]
 async fn create_sqlite(cfg: &SqliteConfig, paths: &dyn QueuePaths) -> Result<()> {
     let path = match cfg.path.clone() {
         Some(p) => p,
@@ -312,6 +339,7 @@ async fn create_sqlite(cfg: &SqliteConfig, paths: &dyn QueuePaths) -> Result<()>
     clippy::unused_async,
     reason = "matches the postgres twin's signature so `drop_database` can `.await` both arms uniformly"
 )]
+#[cfg(feature = "sqlite")]
 async fn drop_sqlite(cfg: &SqliteConfig, paths: &dyn QueuePaths) -> Result<()> {
     let path = match cfg.path.clone() {
         Some(p) => p,
@@ -437,6 +465,7 @@ fn validate_pg_identifier(name: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "sqlite")]
 async fn open_sqlite(cfg: &SqliteConfig, paths: &dyn QueuePaths) -> Result<Storage> {
     let inner = if let Some(p) = cfg.path.as_deref() {
         SqliteStorage::open_file(p).await?

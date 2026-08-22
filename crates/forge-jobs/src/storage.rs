@@ -44,6 +44,7 @@ pub(crate) mod paths;
 #[allow(unreachable_pub)]
 pub(crate) mod postgres;
 mod retry;
+#[cfg(feature = "sqlite")]
 #[allow(unreachable_pub)]
 pub(crate) mod sqlite;
 #[allow(unreachable_pub)]
@@ -52,11 +53,14 @@ pub(crate) mod types;
 pub use paths::{PathsError, QueuePaths};
 pub(crate) use retry::with_transient_retry;
 
-pub use database_config::{DatabaseConfig, PostgresConfig, SqliteConfig};
+#[cfg(feature = "sqlite")]
+pub use database_config::SqliteConfig;
+pub use database_config::{DatabaseConfig, PostgresConfig};
 pub use db_timing::DrainedSamples;
 pub use error::{Result, StorageError};
 #[cfg(feature = "postgres")]
 pub use postgres::PostgresStorage;
+#[cfg(feature = "sqlite")]
 pub use sqlite::SqliteStorage;
 pub use types::{
     CronScheduleRecord, EnqueueOutcome, EnqueueRequest, FinalizeOutcome, JobId, JobLatency,
