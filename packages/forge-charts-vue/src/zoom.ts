@@ -59,3 +59,66 @@ export function commitDrag(a: number, b: number, nPoints: number): ZoomRange | n
   }
   return { fromIndex: lo, toIndex: hi }
 }
+
+/** Which way to move a window. */
+export type PanDirection = 'earlier' | 'later'
+
+/**
+ * Slide a committed window along the data, keeping its width.
+ *
+ * A chart you can zoom into but never move is half a control: having narrowed to five minutes,
+ * the only way to see the next five was to reset and start again.
+ *
+ * It moves by **most of a window, not all of it** — {@link PAN_OVERLAP} points stay on screen, so
+ * the step keeps a shared edge with what you were just looking at and a spike straddling the
+ * boundary is not lost between two views.
+ *
+ * Returns `null` when the window is already against that end, which is what lets a caller disable
+ * the control rather than offer a press that does nothing.
+ */
+export function panZoom(
+  range: ZoomRange,
+  nPoints: number,
+  direction: PanDirection,
+): ZoomRange | null {
+  const last = nPoints - 1
+  const width = zoomLength(range)
+  const step = Math.max(width - PAN_OVERLAP, 1)
+  if (direction === 'later') {
+    if (range.toIndex >= last) {
+      return null
+    }
+    const to = Math.min(range.toIndex + step, last)
+    return { fromIndex: to - width + 1, toIndex: to }
+  }
+  if (range.fromIndex <= 0) {
+    return null
+  }
+  const from = Math.max(range.fromIndex - step, 0)
+  return { fromIndex: from, toIndex: from + width - 1 }
+}
+
+/**
+ * How many points two neighbouring windows share.
+ *
+ * One point would be enough to guarantee continuity; two means a peak sitting exactly on the
+ * boundary is fully visible in both views rather than clipped in each.
+ */
+export const PAN_OVERLAP = 2
+
+/**
+ * Put a window at a chosen start, keeping its width.
+ *
+ * Stepping is for the next stretch; this is for *that* stretch. Without it, reaching a point an
+ * hour away means pressing the arrow eight times or resetting and re-dragging — which is what a
+ * scrubber under the chart is for.
+ *
+ * The start is clamped so the window always stays inside the data, so a caller can hand this a
+ * raw slider value without checking it first.
+ */
+export function seekZoom(range: ZoomRange, nPoints: number, fromIndex: number): ZoomRange {
+  const width = zoomLength(range)
+  const furthest = Math.max(nPoints - width, 0)
+  const from = Math.min(Math.max(Math.round(fromIndex), 0), furthest)
+  return { fromIndex: from, toIndex: Math.min(from + width - 1, Math.max(nPoints - 1, 0)) }
+}

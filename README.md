@@ -97,6 +97,35 @@ Mini chart per queue expands to the same `AreaChart` the overview uses.
 | [`forge-jobs-ui`](crates/forge-jobs-ui/) | [![crates.io](https://img.shields.io/crates/v/forge-jobs-ui.svg)](https://crates.io/crates/forge-jobs-ui) | [![docs.rs](https://img.shields.io/docsrs/forge-jobs-ui)](https://docs.rs/forge-jobs-ui) | Reusable Leptos panel for the queue — overview, timeline, per-queue charts, cron, scheduled jobs, dead-letter inspector. Host-agnostic via a `QueueIpc` trait. |
 | [`forge-charts`](crates/forge-charts/) | [![crates.io](https://img.shields.io/crates/v/forge-charts.svg)](https://crates.io/crates/forge-charts) | [![docs.rs](https://img.shields.io/docsrs/forge-charts)](https://docs.rs/forge-charts) | Pure-Rust + SVG interactive charts for Leptos CSR. No JS, no canvas, no Tailwind. Used by `forge-jobs-ui` but independent. |
 
+
+### npm packages — the Vue side
+
+The panel exists on two stacks. Same maths, same class names, same stylesheet; a
+project picks the one its frontend already speaks and gets the same picture.
+
+| Package | Description |
+|---|---|
+| [`@dandush03/charts-vue`](packages/forge-charts-vue/) | The Vue 3 port of `forge-charts`. Pure SVG, no charting library. `AreaChart` with legend, crosshair, shared hover and pin, drag-to-zoom, and a tooltip slot. |
+| [`@dandush03/jobs-vue`](packages/forge-jobs-vue/) | The Vue 3 port of `forge-jobs-ui` — all eight tabs — plus a typed client for every route `forge-jobs-api` serves, generated from the Rust that defines it. |
+
+```ts
+import { createQueueClient, httpTransport, provideQueuePanel, QueuePanel } from '@dandush03/jobs-vue'
+import '@dandush03/jobs-vue/panel.css'
+import '@dandush03/charts-vue/charts.css'
+
+provideQueuePanel(app, createQueueClient(httpTransport('/api/jobs')))
+// then render <QueuePanel /> wherever the panel should live
+```
+
+The TypeScript DTOs are **generated from the Rust**, not hand-written:
+`./scripts/generate-ts.sh` regenerates them and `--check` fails on drift, so a
+renamed field cannot reach a Vue app as a silent `undefined`. Each stylesheet is one
+file shipped by both stacks, and a test asserts the two copies are byte-identical.
+
+To look at any of it: `pnpm preview` and open <http://127.0.0.1:5180/forge/>. The
+gallery runs the whole panel over an in-memory queue, so every tab is live with no
+backend at all — and it is what the Playwright suite drives.
+
 ## Design goals
 
 - **Local-first, then deployable.** The same code path runs single-process on
@@ -218,6 +247,17 @@ reproducibility during this window.
 - **Just want the chart library?** `forge-charts` is independent. No
   jobs/queue dependency.
 
+There are **two independent choices** to make, and neither constrains the other:
+
+|  | Options | How you pick |
+|---|---|---|
+| **Storage** | SQLite (default) or Postgres | Cargo features on `forge-jobs`: `sqlite` is on by default; turn it off and enable `postgres` for a multi-replica deployment. Both can be on. |
+| **UI stack** | Leptos or Vue | A crate (`forge-jobs-ui`, `forge-charts`) or an npm package (`@dandush03/jobs-vue`, `@dandush03/charts-vue`). Both ship the same eight tabs against the same stylesheet; nothing in the queue or the HTTP API knows which you chose. |
+
+A Rust-only desktop app takes SQLite + Leptos. A clustered service behind an
+existing Vue console takes Postgres + `@dandush03/charts-vue` over
+`forge-jobs-api`. Every other combination works too.
+
 ## How it compares
 
 A like-for-like benchmark against Sidekiq (Ruby/Redis) and solid_queue
@@ -324,11 +364,18 @@ forge/
 ├── README.md               (this file)
 ├── LICENSE-MIT
 ├── LICENSE-APACHE
-└── crates/
-    ├── forge-jobs/         the queue
-    ├── forge-jobs-api/     Axum HTTP transport
-    ├── forge-jobs-ui/      Leptos panel
-    └── forge-charts/       SVG charts
+├── crates/
+│   ├── forge-jobs/         the queue
+│   ├── forge-jobs-api/     Axum HTTP transport
+│   ├── forge-jobs-ui/      Leptos panel
+│   └── forge-charts/       SVG charts
+├── packages/
+│   ├── forge-charts-vue/   the charts, for Vue 3
+│   ├── forge-jobs-vue/     generated API client, for Vue 3
+│   └── preview/            component gallery (not published)
+├── e2e/                    Playwright, driven against the gallery
+└── scripts/
+    └── generate-ts.sh      regenerates the TS contract from the Rust
 ```
 
 ## Contributing

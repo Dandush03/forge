@@ -1,0 +1,10 @@
+{
+  "extends": "../forge-charts-vue/tsconfig.json",
+  "compilerOptions": {
+    // `vite/client`, for `import.meta.env`. The empty list this replaced was deliberate —
+    // it keeps ambient `@types/*` from leaking in — so this names the one that is wanted
+    // rather than dropping the option.
+    "types": ["vite/client"]
+  },
+  "include": ["src/**/*.ts", "src/**/*.vue", "vite.config.ts"]
+}

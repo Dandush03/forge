@@ -7,6 +7,14 @@
     "strict": true,
     "noUncheckedIndexedAccess": true,
     "noImplicitOverride": true,
+    // Dead imports and unused locals are errors here, not in the consumer.
+    //
+    // Four of them shipped: `BUCKET_SECS` in three panels and `PAGE_SIZE` in a fourth, all found by
+    // agendia's stricter config the first time it imported this package. A library whose consumer
+    // discovers its dead code is a library that exports its cleanup as somebody else's build
+    // failure — and the consumer cannot fix it without editing a dependency.
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
     "exactOptionalPropertyTypes": false,
     "verbatimModuleSyntax": true,
     "skipLibCheck": true,
