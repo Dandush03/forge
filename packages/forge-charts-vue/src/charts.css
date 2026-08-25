@@ -3,7 +3,7 @@
  * Inject it once at the app root. Leptos:
  *     <Stylesheet text=forge_charts::CHART_CSS />
  * Vue:
- *     import '@forge/charts-vue/charts.css'
+ *     import '@dandush03/charts-vue/charts.css'
  *
  * Both stacks ship this file and a test asserts the two copies are byte-identical.
  * The class names below are the contract each port renders against, so a rule that
@@ -64,7 +64,6 @@
   --charts-series-default-soft: var(--charts-series-1-soft);
 
   /* Legacy names, kept so hosts already using them are not broken. New code takes a slot. */
-   * in the consumer app to extend. */
   --charts-series-opened: rgb(43, 127, 255);
   --charts-series-opened-soft: rgba(142, 197, 255, 0.55);
   --charts-series-closed: rgb(34, 197, 94);
