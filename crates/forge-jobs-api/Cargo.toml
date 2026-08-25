@@ -51,7 +51,7 @@ tower       = "0.5"
 tower-http  = { version = "0.6", features = ["trace"] }
 tracing-subscriber = { workspace = true }
 
-forge-jobs = { path = "../forge-jobs", version = "0.3" }
+forge-jobs = { path = "../forge-jobs", version = "0.3.4" }
 # TypeScript bindings for the wire DTOs — see the `ts` feature. Optional and off
 # by default; `cargo test --features ts` writes them and a consumer pays nothing.
 ts-rs      = { version = "12", optional = true, features = ["chrono-impl", "serde-json-impl"] }
