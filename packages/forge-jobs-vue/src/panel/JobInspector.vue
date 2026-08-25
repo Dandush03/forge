@@ -6,10 +6,11 @@
  * host can deep-link straight to a job it has the id of, whichever tab is showing.
  */
 import { ChartIcon } from '@dandush03/charts-vue'
-import { ref, shallowRef, watch } from 'vue'
+import { computed, ref, shallowRef, watch } from 'vue'
 
 import type { JobInspectDto } from '../api/generated'
 import { useQueueClient } from './context'
+import { useOverlay } from './focus'
 import JobDetail from './JobDetail.vue'
 
 const props = defineProps<{
@@ -30,6 +31,15 @@ const client = useQueueClient()
 const detail = shallowRef<JobInspectDto | null>(null)
 const error = ref<string | null>(null)
 const loading = ref(false)
+const drawer = ref<HTMLElement | null>(null)
+
+function close(): void {
+  emit('close')
+}
+
+// No `initial`: focus starts on the drawer itself, so the job being inspected is
+// announced before its controls are.
+useOverlay({ open: computed(() => props.selected !== null), root: drawer, close })
 
 watch(
   () => props.selected,
@@ -76,11 +86,11 @@ async function act(id: string, what: 'retry' | 'requeue' | 'delete'): Promise<vo
 
 <template>
   <template v-if="selected !== null">
-    <div class="queue-drawer-scrim" @click="emit('close')" />
-    <aside class="queue-drawer">
+    <button class="queue-drawer-scrim" type="button" aria-label="Close job inspector" @click="close" />
+    <aside ref="drawer" class="queue-drawer" role="dialog" aria-modal="true" aria-labelledby="forge-job-title" tabindex="-1">
       <header class="queue-drawer-head">
-        <h3>Job</h3>
-        <button class="queue-drawer-close" type="button" title="Close" @click="emit('close')">
+        <h3 id="forge-job-title">Job</h3>
+        <button class="queue-drawer-close" type="button" title="Close" aria-label="Close job inspector" @click="close">
           <ChartIcon name="close" :size="18" />
         </button>
       </header>

@@ -3,7 +3,7 @@
  * Inject it once at the app root. Leptos:
  *   <Stylesheet text=forge_jobs_ui::PANEL_CSS />
  * Vue:
- *   import '@forge/jobs-vue/panel.css'
+ *   import '@dandush03/jobs-vue/panel.css'
  *
  * Both stacks ship this file and a test asserts the two copies are
  * byte-identical. The class names below are the contract each port
@@ -892,11 +892,31 @@
 /* ── Queue: confirmation modal ───────────────────────────────── */
 /* In-DOM replacement for native confirm()/prompt(), which no-op in the
    Tauri webview. */
+/* Set on <html> for as long as one of the panel's overlays is open.
+ *
+ * The Vue port sets it; the Leptos port does not yet, so over there the rule is
+ * inert rather than wrong — its overlays are the ones still to gain the keyboard
+ * and scroll behaviour the Vue ones have.
+ *
+ * The scroll it locks is the HOST's: a fixed drawer that pins only its own
+ * overflow still leaves the page behind it scrolling under the operator's
+ * finger, and on a touch device that is how you lose your place in a job table
+ * you have paged eight screens into. Both the element and the body are named
+ * because which one scrolls depends on the host's own layout.
+ */
+html.overlay-open,
+html.overlay-open body {
+  overflow: hidden;
+}
 .queue-confirm-scrim {
   position: fixed;
   inset: 0;
+  width: 100%;
+  border: 0;
+  padding: 0;
   background: rgba(15, 18, 30, 0.45);
   z-index: 60;
+  animation: forge-fade-in 180ms ease-out both;
 }
 .queue-confirm {
   position: fixed;
@@ -908,6 +928,7 @@
   background: var(--bg-elev, #ffffff);
   border: 1px solid var(--border, #e5e7eb);
   border-radius: var(--radius-md, 10px);
+  animation: forge-modal-in 180ms ease-out both;
   box-shadow: var(--shadow-md, 0 8px 24px rgb(0 0 0 / 0.14));
   padding: 18px 18px 14px;
   z-index: 61;
@@ -1046,8 +1067,12 @@
 .queue-drawer-scrim {
   position: fixed;
   inset: 0;
+  width: 100%;
+  border: 0;
+  padding: 0;
   background: rgba(15, 18, 30, 0.35);
   z-index: 50;
+  animation: forge-fade-in 180ms ease-out both;
 }
 .queue-drawer {
   position: fixed;
@@ -1058,11 +1083,16 @@
   max-width: 90vw;
   background: var(--bg-elev, #ffffff);
   border-left: 1px solid var(--border, #e5e7eb);
+  animation: forge-drawer-in 220ms cubic-bezier(.2,.75,.25,1) both;
   box-shadow: var(--shadow-md, 0 8px 24px rgb(0 0 0 / 0.14));
   display: flex;
   flex-direction: column;
   z-index: 51;
 }
+
+@keyframes forge-fade-in { from { opacity: 0; } }
+@keyframes forge-drawer-in { from { opacity: .75; transform: translateX(100%); } }
+@keyframes forge-modal-in { from { opacity: 0; transform: translate(-50%, -47%) scale(.97); } }
 .queue-drawer-head {
   display: flex;
   align-items: center;
