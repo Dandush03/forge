@@ -108,12 +108,11 @@ pub fn ResourcesPanel() -> impl IntoView {
     });
 
     let toggle = move |_| expanded.update(|e| *e = !*e);
-    let chevron = move || if expanded.get() { "▾" } else { "▸" };
 
     view! {
         <section class="queue-perqueue">
             <header class="queue-perqueue-head" on:click=toggle>
-                <button class="queue-perqueue-toggle" type="button">{ chevron }</button>
+                <button class="queue-perqueue-toggle" type="button">"▾"</button>
                 <h3>"Resources"</h3>
                 <span class="queue-metrics-sub">
                     { format!("per worker · CPU normalized to % of {} cores · click to expand", cpu_cores()) }

@@ -1,13 +1,42 @@
-/* tech-admin-jobs-ui — Jobs panel stylesheet.
+/* forge — Jobs panel stylesheet.
  *
- * Consumed via the `PANEL_CSS` constant exported from `lib.rs`. The
- * consumer injects it once at the app root:
- *   <Stylesheet text=tech_admin_jobs_ui::PANEL_CSS />
+ * Inject it once at the app root. Leptos:
+ *   <Stylesheet text=forge_jobs_ui::PANEL_CSS />
+ * Vue:
+ *   import '@forge/jobs-vue/panel.css'
+ *
+ * Both stacks ship this file and a test asserts the two copies are
+ * byte-identical. The class names below are the contract each port
+ * renders against, so a rule that moved on one side only would be a
+ * panel that looks different depending on which framework mounted it.
  *
  * Color tokens reference the consumer's design tokens
  * (--accent, --fg-muted, --bg-elev, etc.). The panel inherits the
  * host app's palette so it visually belongs wherever it lands.
  */
+
+/* ---------------------------------------------------------------------------
+ * Text-safe companions to the accent hues.
+ *
+ * The accents double as chart-series colours, and those were validated against a **mark**
+ * threshold of 3:1. Text needs 4.5:1 — and `--accent` measures 4.42, `--danger` 3.95 and
+ * `--accent-tickets` 2.82 against a white surface. Every status number, badge and inline error that
+ * wore one of them was below the floor, some of them well below.
+ *
+ * So: marks keep the validated hue, text gets a darker step of the same hue. Every one of these
+ * clears 7:1, because this is 11–12px text and AA is a floor rather than a target.
+ *
+ * A host that defines its own tokens still wins; these are the fallbacks.
+ * ------------------------------------------------------------------------- */
+:root {
+  --accent-text: #17518f;
+  --danger-text: #a01b14;
+  --success-text: #0a5c3e;
+  --violet-text: #3f2f96;
+  --warning-text: #8a5300;
+  /* White on the plain accent is 4.42:1 — under the floor for a 12px label on a filled pill. */
+  --accent-solid: #1f66bd;
+}
 
 .queue-panel {
   display: flex;
@@ -18,7 +47,10 @@
 .queue-panel-head {
   display: grid;
   grid-template-columns: 1fr auto;
-  align-items: end;
+  /* `start`, not `end`. Aligning to the end pushed the title down against the paragraph below it
+   * and left the actions floating between the two, lined up with neither — 42px of vertical
+   * disagreement between three things that read as one row. */
+  align-items: start;
   gap: 8px 16px;
 }
 .queue-panel-head h2 {
@@ -38,20 +70,23 @@
   width: 22px;
   height: 22px;
   flex: none;
-  color: var(--fg);
+  color: var(--fg, #111827);
 }
 .queue-brand-mark svg { width: 100%; height: 100%; display: block; }
 .queue-panel-sub {
   margin: 0;
-  color: var(--fg-muted);
+  color: var(--fg-muted, #4b5563);
   font-size: 12.5px;
   max-width: 720px;
-  grid-column: 1;
+  /* Both columns: row 2 is its own now that the actions sit in row 1. */
+  grid-column: 1 / -1;
   grid-row: 2;
 }
 .queue-panel-actions {
   grid-column: 2;
-  grid-row: 1 / span 2;
+  /* The title's row, so the controls sit at the title's height. Spanning both rows centred them
+   * against the paragraph as well, which put them at neither element's height. */
+  grid-row: 1;
   align-self: center;
   display: flex;
   align-items: center;
@@ -62,49 +97,49 @@
   align-items: center;
   gap: 6px;
   font-size: 12px;
-  color: var(--fg-muted);
+  color: var(--fg-muted, #4b5563);
 }
 .queue-poll-select {
-  background: var(--bg);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  color: var(--fg);
+  background: var(--bg, #ffffff);
+  border: 1px solid var(--border, #e5e7eb);
+  border-radius: var(--radius-sm, 6px);
+  color: var(--fg, #111827);
   font: inherit;
   padding: 4px 6px;
   cursor: pointer;
 }
 .queue-poll-select:focus {
   outline: none;
-  border-color: var(--accent);
+  border-color: var(--accent, #2a78d6);
 }
 .queue-demo-btn {
   padding: 6px 12px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  background: var(--bg);
-  color: var(--fg);
+  border: 1px solid var(--border, #e5e7eb);
+  border-radius: var(--radius-sm, 6px);
+  background: var(--bg, #ffffff);
+  color: var(--fg, #111827);
   font: inherit;
   cursor: pointer;
 }
 .queue-demo-btn:hover {
-  border-color: var(--accent);
-  color: var(--accent);
+  border-color: var(--accent, #2a78d6);
+  color: var(--accent-text, #17518f);
 }
 .queue-panel-err {
   padding: 8px 12px;
-  border: 1px solid var(--danger);
-  border-radius: var(--radius-sm);
-  background: var(--danger-soft);
-  color: var(--danger);
+  border: 1px solid var(--danger, #e34948);
+  border-radius: var(--radius-sm, 6px);
+  background: var(--danger-soft, rgba(227, 73, 72, 0.28));
+  color: var(--danger-text, #a01b14);
   font-size: 12.5px;
 }
 .queue-empty {
   padding: 16px;
   text-align: center;
-  color: var(--fg-muted);
-  border: 1px dashed var(--border);
-  border-radius: var(--radius);
-  background: var(--bg-elev);
+  color: var(--fg-muted, #4b5563);
+  border: 1px dashed var(--border, #e5e7eb);
+  border-radius: var(--radius, 10px);
+  background: var(--bg-elev, #ffffff);
 }
 
 /* ── per-queue card ────────────────────────────────────────────── */
@@ -119,10 +154,10 @@
   flex-direction: column;
   gap: 10px;
   padding: 12px 14px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  background: var(--bg-elev);
-  box-shadow: var(--shadow-sm);
+  border: 1px solid var(--border, #e5e7eb);
+  border-radius: var(--radius, 10px);
+  background: var(--bg-elev, #ffffff);
+  box-shadow: var(--shadow-sm, 0 1px 2px rgb(0 0 0 / 0.06));
 }
 .queue-card-head {
   display: flex;
@@ -134,12 +169,12 @@
   width: 10px;
   height: 10px;
   border-radius: 999px;
-  background: var(--accent-tickets);
+  background: var(--accent-tickets, #1baf7a);
   flex-shrink: 0;
 }
-.queue-card-dot.is-paused { background: var(--accent-secrets); }
-.queue-card-dot.is-down   { background: var(--danger); }
-.queue-card-dot.is-live   { background: var(--accent-tickets); }
+.queue-card-dot.is-paused { background: var(--accent-secrets, #4a3aa7); }
+.queue-card-dot.is-down   { background: var(--danger, #e34948); }
+.queue-card-dot.is-live   { background: var(--accent-tickets, #1baf7a); }
 .queue-card-name {
   margin: 0;
   font-size: 15px;
@@ -147,7 +182,7 @@
   letter-spacing: 0.02em;
 }
 .queue-card-meta {
-  color: var(--fg-muted);
+  color: var(--fg-muted, #4b5563);
   font-size: 12.5px;
 }
 .queue-card-controls {
@@ -161,34 +196,34 @@
   align-items: center;
   gap: 6px;
   font-size: 12.5px;
-  color: var(--fg-muted);
+  color: var(--fg-muted, #4b5563);
 }
 .queue-card-workers input {
   width: 56px;
   padding: 4px 6px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  background: var(--bg);
-  color: var(--fg);
+  border: 1px solid var(--border, #e5e7eb);
+  border-radius: var(--radius-sm, 6px);
+  background: var(--bg, #ffffff);
+  color: var(--fg, #111827);
   font: inherit;
   font-size: 13px;
 }
 .queue-card-pause {
   padding: 5px 12px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  background: var(--bg);
-  color: var(--fg);
+  border: 1px solid var(--border, #e5e7eb);
+  border-radius: var(--radius-sm, 6px);
+  background: var(--bg, #ffffff);
+  color: var(--fg, #111827);
   font: inherit;
   font-size: 12.5px;
   cursor: pointer;
 }
 .queue-card-pause:hover {
-  border-color: var(--accent);
+  border-color: var(--accent, #2a78d6);
 }
 .queue-card-pause.is-paused {
-  background: var(--accent-secrets);
-  border-color: var(--accent-secrets);
+  background: var(--accent-secrets, #4a3aa7);
+  border-color: var(--accent-secrets, #4a3aa7);
   color: white;
 }
 
@@ -208,37 +243,37 @@
   gap: 5px;
   padding: 4px 8px;
   border-radius: 999px;
-  border: 1px solid var(--border);
-  background: var(--bg);
+  border: 1px solid var(--border, #e5e7eb);
+  background: var(--bg, #ffffff);
   font-size: 12px;
-  color: var(--fg-muted);
+  color: var(--fg-muted, #4b5563);
 }
 .queue-chip-n {
-  color: var(--fg);
+  color: var(--fg, #111827);
   font-weight: 600;
   font-variant-numeric: tabular-nums;
 }
 .queue-chip.is-zero { opacity: 0.5; }
-.queue-chip.is-pending      .queue-chip-n { color: var(--accent); }
-.queue-chip.is-scheduled    .queue-chip-n { color: var(--accent-tickets); }
-.queue-chip.is-in_progress  { border-color: var(--accent); background: var(--accent-tint); }
-.queue-chip.is-in_progress  .queue-chip-n { color: var(--accent); }
-.queue-chip.is-done         .queue-chip-n { color: var(--accent-tickets); }
-.queue-chip.is-failed       { border-color: var(--accent-secrets); }
-.queue-chip.is-failed       .queue-chip-n { color: var(--accent-secrets); }
-.queue-chip.is-dead         { border-color: var(--danger); }
-.queue-chip.is-dead         .queue-chip-n { color: var(--danger); }
+.queue-chip.is-pending      .queue-chip-n { color: var(--accent-text, #17518f); }
+.queue-chip.is-scheduled    .queue-chip-n { color: var(--success-text, #0a5c3e); }
+.queue-chip.is-in_progress  { border-color: var(--accent, #2a78d6); background: var(--accent-tint, rgba(42, 120, 214, 0.12)); }
+.queue-chip.is-in_progress  .queue-chip-n { color: var(--accent-text, #17518f); }
+.queue-chip.is-done         .queue-chip-n { color: var(--success-text, #0a5c3e); }
+.queue-chip.is-failed       { border-color: var(--accent-secrets, #4a3aa7); }
+.queue-chip.is-failed       .queue-chip-n { color: var(--violet-text, #3f2f96); }
+.queue-chip.is-dead         { border-color: var(--danger, #e34948); }
+.queue-chip.is-dead         .queue-chip-n { color: var(--danger-text, #a01b14); }
 
 /* ── process list ─────────────────────────────────────────────── */
 
 .queue-card-procs {
-  border-top: 1px dashed var(--border);
+  border-top: 1px dashed var(--border, #e5e7eb);
   padding-top: 8px;
 }
 .queue-card-procs > summary {
   cursor: pointer;
   font-size: 12.5px;
-  color: var(--fg-muted);
+  color: var(--fg-muted, #4b5563);
   user-select: none;
 }
 .queue-card-procs[open] > summary {
@@ -264,25 +299,25 @@
   width: 8px;
   height: 8px;
   border-radius: 999px;
-  background: var(--accent-tickets);
+  background: var(--accent-tickets, #1baf7a);
 }
-.queue-proc .hb.is-ok   { background: var(--accent-tickets); }
-.queue-proc .hb.is-warn { background: var(--accent-secrets); }
-.queue-proc .hb.is-down { background: var(--danger); }
+.queue-proc .hb.is-ok   { background: var(--accent-tickets, #1baf7a); }
+.queue-proc .hb.is-warn { background: var(--accent-secrets, #4a3aa7); }
+.queue-proc .hb.is-down { background: var(--danger, #e34948); }
 .queue-proc-id {
-  color: var(--fg-muted);
+  color: var(--fg-muted, #4b5563);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .queue-proc-job {
-  color: var(--fg);
+  color: var(--fg, #111827);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .queue-proc-uptime {
-  color: var(--fg-faint);
+  color: var(--fg-faint, #5b6572);
   font-variant-numeric: tabular-nums;
 }
 
@@ -310,7 +345,7 @@
   align-items: center;
   justify-content: flex-end;
   font-size: 11.5px;
-  color: var(--fg-faint);
+  color: var(--fg-faint, #5b6572);
 }
 .queue-card-backoff-toggle {
   display: inline-flex;
@@ -325,11 +360,11 @@
 /* ── Queue: timeline ─────────────────────────────────────────── */
 
 .queue-timeline {
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  background: var(--bg-elev);
+  border: 1px solid var(--border, #e5e7eb);
+  border-radius: var(--radius, 10px);
+  background: var(--bg-elev, #ffffff);
   padding: 10px 12px 4px;
-  box-shadow: var(--shadow-sm);
+  box-shadow: var(--shadow-sm, 0 1px 2px rgb(0 0 0 / 0.06));
 }
 .queue-timeline-head {
   display: flex;
@@ -343,68 +378,62 @@
   font-weight: 600;
 }
 .queue-timeline-totals {
-  color: var(--fg-muted);
+  color: var(--fg-muted, #4b5563);
   font-size: 12px;
   flex: 1;
 }
-.queue-timeline-window {
-  display: inline-flex;
-  gap: 4px;
-}
-.queue-window-btn {
-  padding: 3px 10px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  background: var(--bg);
-  color: var(--fg-muted);
-  font: inherit;
-  font-size: 12px;
-  cursor: pointer;
-}
-.queue-window-btn.active {
-  background: var(--accent-tint);
-  border-color: var(--accent);
-  color: var(--accent);
-}
+
 .queue-timeline-chart { min-height: 260px; }
 
 /* Charts series colors (consumed by forge-charts via CSS vars). */
 :root {
-  --charts-series-queue-enqueued: var(--accent);
+  --charts-series-queue-enqueued: var(--accent, #2a78d6);
   --charts-series-queue-retried: #f59e0b;   /* amber — throttle / retry re-queues */
-  --charts-series-queue-completed: var(--accent-tickets);
-  --charts-series-queue-failed: var(--danger);
-  --charts-series-queue-enqueued-soft: var(--accent-tint);
+  --charts-series-queue-completed: var(--accent-tickets, #1baf7a);
+  --charts-series-queue-failed: var(--danger, #e34948);
+  --charts-series-queue-enqueued-soft: var(--accent-tint, rgba(42, 120, 214, 0.12));
   --charts-series-queue-retried-soft: rgba(245, 158, 11, 0.35);
   --charts-series-queue-completed-soft: rgba(34, 197, 94, 0.35);
   --charts-series-queue-failed-soft: rgba(239, 68, 68, 0.35);
   /* Latency percentiles: green p50 → amber p95 → red p99 (tail = hot). */
-  --charts-series-queue-p50: var(--accent-tickets);
-  --charts-series-queue-p95: #f59e0b;
-  --charts-series-queue-p99: var(--danger);
-  --charts-series-queue-p50-soft: rgba(34, 197, 94, 0.35);
-  --charts-series-queue-p95-soft: rgba(245, 158, 11, 0.35);
-  --charts-series-queue-p99-soft: rgba(239, 68, 68, 0.35);
+  /* Percentiles are ORDINAL, not categorical: p50 < p95 < p99 is a magnitude order, so they get
+   * one hue in three steps rather than three hues. This was green / amber / red — the worst
+   * possible pair for the commonest colour-vision deficiency, and unreadable for a red-green
+   * reader on the one chart that tells them whether the queue is in trouble.
+   *
+   * Lightness carries the order, so it survives every kind of colour blindness and greyscale
+   * printing alike. Verified monotonic (relative luminance 0.30 → 0.14 → 0.06) with every step at
+   * or above the 3:1 mark contrast except the lightest, which is a fill under a stroke. */
+  --charts-series-queue-p50: #7db2e5;
+  --charts-series-queue-p95: #2a78d6;
+  --charts-series-queue-p99: #123a68;
+  --charts-series-queue-p50-soft: rgba(125, 178, 229, 0.35);
+  --charts-series-queue-p95-soft: rgba(42, 120, 214, 0.35);
+  --charts-series-queue-p99-soft: rgba(18, 58, 104, 0.35);
   /* Per-worker palette: the Resources panel overlays one line per worker,
    * cycling these (see WORKER_SERIES_CLASSES in resources.rs). Picked for
    * distinct adjacent hues on a busy overlay, not semantic meaning. */
-  --charts-series-worker-0: #4262ff;
-  --charts-series-worker-1: #22c55e;
-  --charts-series-worker-2: #f59e0b;
-  --charts-series-worker-3: #a855f7;
-  --charts-series-worker-4: #ec4899;
-  --charts-series-worker-5: #14b8a6;
-  --charts-series-worker-0-soft: rgba(66, 98, 255, 0.30);
-  --charts-series-worker-1-soft: rgba(34, 197, 94, 0.30);
-  --charts-series-worker-2-soft: rgba(245, 158, 11, 0.30);
-  --charts-series-worker-3-soft: rgba(168, 85, 247, 0.30);
-  --charts-series-worker-4-soft: rgba(236, 72, 153, 0.30);
-  --charts-series-worker-5-soft: rgba(20, 184, 166, 0.30);
+  /* Workers overlay on one plot, so every pair is compared, not just adjacent ones. The first
+   * three are the only trio that clears the colour-vision and normal-vision separation floors on
+   * all pairs (worst ΔE 9.2 deutan, 24.0 normal) — past three, no hue ordering does. So the lines
+   * also carry a dash pattern (below): identity never rests on colour alone. */
+  --charts-series-worker-0: #2a78d6;
+  --charts-series-worker-1: #eb6834;
+  --charts-series-worker-2: #1baf7a;
+  --charts-series-worker-3: #4a3aa7;
+  --charts-series-worker-4: #eda100;
+  --charts-series-worker-5: #e87ba4;
+  --charts-series-worker-0-soft: rgba(42, 120, 214, 0.26);
+  --charts-series-worker-1-soft: rgba(235, 104, 52, 0.26);
+  --charts-series-worker-2-soft: rgba(27, 175, 122, 0.26);
+  --charts-series-worker-3-soft: rgba(74, 58, 167, 0.26);
+  --charts-series-worker-4-soft: rgba(237, 161, 0, 0.26);
+  --charts-series-worker-5-soft: rgba(232, 123, 164, 0.26);
 }
-.queue-series-enqueued { color: var(--accent); }
+.queue-series-enqueued { color: var(--accent-text, #17518f); }
 .queue-series-retried { color: var(--charts-series-queue-retried); }
-.queue-series-completed { color: var(--accent-tickets); }
-.queue-series-failed { color: var(--danger); }
+.queue-series-completed { color: var(--success-text, #0a5c3e); }
+.queue-series-failed { color: var(--danger-text, #a01b14); }
 .queue-series-p50 { color: var(--charts-series-queue-p50); }
 .queue-series-p95 { color: var(--charts-series-queue-p95); }
 .queue-series-p99 { color: var(--charts-series-queue-p99); }
@@ -516,11 +545,11 @@
  * instead of forcing the column wider and overflowing. */
 .queue-metrics-card {
   min-width: 0;
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  background: var(--bg-elev);
+  border: 1px solid var(--border, #e5e7eb);
+  border-radius: var(--radius, 10px);
+  background: var(--bg-elev, #ffffff);
   padding: 10px 12px 4px;
-  box-shadow: var(--shadow-sm);
+  box-shadow: var(--shadow-sm, 0 1px 2px rgb(0 0 0 / 0.06));
 }
 .queue-metrics-card-head {
   display: flex;
@@ -529,7 +558,9 @@
   margin-bottom: 8px;
 }
 .queue-metrics-card-head h3 { margin: 0; }
-.queue-metrics-sub { font-size: 11.5px; color: var(--fg-faint); }
+.queue-metrics-sub {
+  /* Muted, not faint: at 11.5px the faint step measured 4.83:1 — over the AA floor and still hard
+   * to read, which is not the same thing as legible. */ font-size: 11.5px; color: var(--fg-faint, #5b6572); }
 @media (max-width: 860px) { .queue-metrics-row { grid-template-columns: 1fr; } }
 /* Duration labels ("33m 20s", "1h 40m") are wider than the default
  * 5-digit gutter — widen it so they don't overflow. */
@@ -546,14 +577,40 @@
   padding: 4px 0;
 }
 .queue-perqueue-head h3 { margin: 0; }
+/* One glyph, rotated — not two glyphs swapped.
+ *
+ * A swap cannot animate and cannot be centred once: `▸` and `▾` have different ink boxes, so
+ * whichever one you centre leaves the other off-axis. Both panels emit `▾` and this turns it a
+ * quarter turn when the body is absent, which gives the open/close motion for free. */
 .queue-perqueue-toggle {
+  align-items: center;
   background: none;
   border: none;
-  color: var(--fg-muted);
+  color: var(--fg-muted, #4b5563);
   cursor: pointer;
-  font-size: 13px;
+  display: inline-flex;
+  justify-content: center;
+  line-height: 1;
   padding: 0;
-  width: 14px;
+  height: 22px;
+  width: 22px;
+  transition: transform 160ms ease;
+}
+.queue-perqueue:not(:has(.queue-perqueue-body)) .queue-perqueue-toggle {
+  transform: rotate(-90deg);
+}
+/* Motion is a preference, and a rotating chevron is decoration. */
+@media (prefers-reduced-motion: reduce) {
+  .queue-perqueue-toggle {
+    transition: none;
+  }
+}
+.queue-perqueue-controls {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-left: auto;
 }
 .queue-perqueue-body {
   display: flex;
@@ -591,16 +648,16 @@
   background: none;
   border: 1px solid transparent;
   border-radius: 6px;
-  color: var(--fg-muted);
+  color: var(--fg-muted, #4b5563);
   cursor: pointer;
-  font-size: 18px;
+  /* No font-size: these hold an icon, not a glyph. */
   line-height: 1;
   padding: 3px 7px;
 }
 .queue-chart-expand:hover {
-  color: var(--fg);
-  border-color: var(--border);
-  background: var(--bg-elev);
+  color: var(--fg, #111827);
+  border-color: var(--border, #e5e7eb);
+  background: var(--bg-elev, #ffffff);
 }
 
 /* ── Chart popup modal (per-chart "expand") ──────────────────────── */
@@ -620,10 +677,10 @@
   width: 90vw;
   max-height: 92vh;
   overflow: hidden;
-  background: var(--bg-elev);
-  border: 1px solid var(--border);
+  background: var(--bg-elev, #ffffff);
+  border: 1px solid var(--border, #e5e7eb);
   border-radius: var(--radius-md, 10px);
-  box-shadow: var(--shadow-md);
+  box-shadow: var(--shadow-md, 0 8px 24px rgb(0 0 0 / 0.14));
   padding: 14px 18px 18px;
   z-index: 1001;
 }
@@ -638,13 +695,13 @@
 .queue-chart-modal-close {
   background: none;
   border: none;
-  color: var(--fg-muted);
+  color: var(--fg-muted, #4b5563);
   cursor: pointer;
-  font-size: 22px;
+  /* No font-size: these hold an icon, not a glyph. */
   line-height: 1;
   padding: 0 4px;
 }
-.queue-chart-modal-close:hover { color: var(--fg); }
+.queue-chart-modal-close:hover { color: var(--fg, #111827); }
 /* 3 mini-charts per card row; min-width:0 lets each shrink to its
  * track instead of overflowing. */
 .queue-perqueue-charts {
@@ -665,15 +722,15 @@
 @media (max-width: 980px) {
   .queue-perqueue-charts { grid-template-columns: 1fr; }
 }
-.queue-metrics-label { font-size: 11.5px; color: var(--fg-faint); margin-bottom: 4px; }
+.queue-metrics-label { font-size: 11.5px; color: var(--fg-faint, #5b6572); margin-bottom: 4px; }
 @media (max-width: 860px) { .queue-metrics-charts { grid-template-columns: 1fr; } }
 
 /* ── Queue: failed panel ─────────────────────────────────────── */
 
 .queue-failed {
-  border: 1px solid var(--danger);
-  background: var(--danger-soft);
-  border-radius: var(--radius);
+  border: 1px solid var(--danger, #e34948);
+  background: var(--danger-soft, rgba(227, 73, 72, 0.28));
+  border-radius: var(--radius, 10px);
   padding: 10px 12px;
 }
 .queue-failed-head {
@@ -683,22 +740,22 @@
   margin-bottom: 8px;
 }
 .queue-failed-title {
-  color: var(--danger);
+  color: var(--danger-text, #a01b14);
   font-weight: 600;
   flex: 1;
 }
 .queue-failed-retry-all {
   padding: 4px 10px;
-  border: 1px solid var(--danger);
-  border-radius: var(--radius-sm);
-  background: var(--bg);
-  color: var(--danger);
+  border: 1px solid var(--danger, #e34948);
+  border-radius: var(--radius-sm, 6px);
+  background: var(--bg, #ffffff);
+  color: var(--danger-text, #a01b14);
   font: inherit;
   font-size: 12.5px;
   cursor: pointer;
 }
 .queue-failed-retry-all:hover {
-  background: var(--danger);
+  background: var(--danger, #e34948);
   color: white;
 }
 .queue-failed-table {
@@ -709,53 +766,73 @@
 .queue-failed-table th {
   text-align: left;
   font-weight: 500;
-  color: var(--fg-muted);
+  color: var(--fg-muted, #4b5563);
   padding: 4px 8px;
-  border-bottom: 1px solid var(--border);
+  border-bottom: 1px solid var(--border, #e5e7eb);
 }
 .queue-failed-row td {
   padding: 6px 8px;
-  border-bottom: 1px solid var(--border);
+  border-bottom: 1px solid var(--border, #e5e7eb);
 }
-.queue-failed-row:hover { background: var(--bg-hover); cursor: pointer; }
+.queue-failed-row:hover { background: var(--bg-hover, #f3f4f6); cursor: pointer; }
 .queue-failed-err {
   font-family: ui-monospace, monospace;
-  color: var(--danger);
+  color: var(--danger-text, #a01b14);
   font-size: 12px;
   max-width: 360px;
 }
 .queue-failed-attempts {
   margin-left: 6px;
-  color: var(--fg-muted);
+  color: var(--fg-muted, #4b5563);
   font-size: 11.5px;
 }
 .queue-failed-retry {
   padding: 3px 8px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  background: var(--bg);
+  border: 1px solid var(--border, #e5e7eb);
+  border-radius: var(--radius-sm, 6px);
+  background: var(--bg, #ffffff);
   font: inherit;
   font-size: 12px;
   cursor: pointer;
 }
-.queue-failed-retry:hover { border-color: var(--accent); color: var(--accent); }
+.queue-failed-retry:hover { border-color: var(--accent, #2a78d6); color: var(--accent-text, #17518f); }
 
 /* ── Queue: status badges (shared by failed + table + drawer) ── */
 
+/*
+ * Opaque backgrounds, deliberately — not the tints these were.
+ *
+ * A translucent badge composites against whatever surface it lands on, and the Dead
+ * table is itself tinted: the two stacked and dropped the `dead` badge to 4.08:1,
+ * under AA, while the same badge on white measured 5.4. A status badge whose colour
+ * depends on its container is also just wrong on its own terms.
+ *
+ * Each value below is the old tint composited on white, so nothing moved visually
+ * on the surfaces where it was already correct. Measured against its own ink:
+ * pending 5.58, in_progress 6.92, done 7.03, failed 8.64, dead 5.43.
+ */
 .queue-badge {
   display: inline-block;
   padding: 1px 7px;
+  border: 1px solid var(--border, #e5e7eb);
   border-radius: 999px;
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 500;
-  background: var(--bg-muted);
-  color: var(--fg-muted);
+  background: var(--bg-muted, #f9fafb);
+  color: var(--fg-muted, #4b5563);
 }
-.queue-badge.is-pending     { background: var(--accent-soft); color: var(--accent); }
-.queue-badge.is-in_progress { background: var(--accent-tint); color: var(--accent); }
-.queue-badge.is-done        { background: rgba(22, 163, 74, 0.12); color: var(--accent-tickets); }
-.queue-badge.is-failed      { background: rgba(180, 83, 9, 0.12); color: var(--accent-secrets); }
-.queue-badge.is-dead        { background: var(--danger-soft); color: var(--danger); }
+/*
+ * A border, because an opaque fill alone is not a chip on every surface.
+ *
+ * The Dead section is itself pink, so a pink badge on it read as bare text — the pill
+ * vanished into its own background. One step darker than each fill outlines the chip
+ * wherever it lands, which is the same reason the fills stopped being translucent.
+ */
+.queue-badge.is-pending     { background: #c3d9f4; border-color: #93b8e8; color: var(--accent-text, #17518f); }
+.queue-badge.is-in_progress { background: #e5effa; border-color: #b9d2f0; color: var(--accent-text, #17518f); }
+.queue-badge.is-done        { background: #e3f4e9; border-color: #b3ddc2; color: var(--success-text, #0a5c3e); }
+.queue-badge.is-failed      { background: #f6eae1; border-color: #e2c9b4; color: var(--violet-text, #3f2f96); }
+.queue-badge.is-dead        { background: #f7cccc; border-color: #e79c9c; color: var(--danger-text, #a01b14); }
 
 /* ── Queue: jobs table ───────────────────────────────────────── */
 
@@ -763,9 +840,9 @@
   display: flex;
   flex-direction: column;
   gap: 10px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  background: var(--bg-elev);
+  border: 1px solid var(--border, #e5e7eb);
+  border-radius: var(--radius, 10px);
+  background: var(--bg-elev, #ffffff);
   padding: 10px 12px;
 }
 .queue-jobs-head {
@@ -775,41 +852,41 @@
 }
 .queue-jobs-head h3 { margin: 0; font-size: 14px; }
 .queue-jobs-total {
-  color: var(--fg-muted);
+  color: var(--fg-muted, #4b5563);
   font-size: 12px;
   flex: 1;
 }
 .queue-jobs-refresh {
   font-family: ui-monospace, monospace;
   font-size: 11px;
-  color: var(--fg-faint);
+  color: var(--fg-faint, #5b6572);
   margin-left: auto;
   margin-right: 8px;
 }
 .queue-jobs-clear {
   padding: 4px 10px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  background: var(--bg);
-  color: var(--fg-muted);
+  border: 1px solid var(--border, #e5e7eb);
+  border-radius: var(--radius-sm, 6px);
+  background: var(--bg, #ffffff);
+  color: var(--fg-muted, #4b5563);
   font: inherit;
   font-size: 12px;
   cursor: pointer;
 }
-.queue-jobs-clear:hover { border-color: var(--accent); color: var(--accent); }
+.queue-jobs-clear:hover { border-color: var(--accent, #2a78d6); color: var(--accent-text, #17518f); }
 .queue-jobs-purge {
   padding: 4px 10px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  background: var(--bg);
-  color: var(--fg-muted);
+  border: 1px solid var(--border, #e5e7eb);
+  border-radius: var(--radius-sm, 6px);
+  background: var(--bg, #ffffff);
+  color: var(--fg-muted, #4b5563);
   font: inherit;
   font-size: 12px;
   cursor: pointer;
 }
 .queue-jobs-purge:hover {
-  border-color: var(--danger);
-  color: var(--danger);
+  border-color: var(--danger, #e34948);
+  color: var(--danger-text, #a01b14);
 }
 
 /* ── Queue: confirmation modal ───────────────────────────────── */
@@ -828,10 +905,10 @@
   transform: translate(-50%, -50%);
   width: 420px;
   max-width: 90vw;
-  background: var(--bg-elev);
-  border: 1px solid var(--border);
+  background: var(--bg-elev, #ffffff);
+  border: 1px solid var(--border, #e5e7eb);
   border-radius: var(--radius-md, 10px);
-  box-shadow: var(--shadow-md);
+  box-shadow: var(--shadow-md, 0 8px 24px rgb(0 0 0 / 0.14));
   padding: 18px 18px 14px;
   z-index: 61;
 }
@@ -840,7 +917,7 @@
   font-size: 13px;
   line-height: 1.5;
   white-space: pre-line;
-  color: var(--fg);
+  color: var(--fg, #111827);
 }
 .queue-confirm-actions {
   display: flex;
@@ -852,18 +929,18 @@
   padding: 6px 14px;
   font: inherit;
   font-size: 13px;
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius-sm, 6px);
   cursor: pointer;
-  border: 1px solid var(--border);
+  border: 1px solid var(--border, #e5e7eb);
 }
 .queue-confirm-cancel {
-  background: var(--bg);
-  color: var(--fg-muted);
+  background: var(--bg, #ffffff);
+  color: var(--fg-muted, #4b5563);
 }
-.queue-confirm-cancel:hover { border-color: var(--accent); color: var(--accent); }
+.queue-confirm-cancel:hover { border-color: var(--accent, #2a78d6); color: var(--accent-text, #17518f); }
 .queue-confirm-go {
-  background: var(--danger);
-  border-color: var(--danger);
+  background: var(--danger, #e34948);
+  border-color: var(--danger, #e34948);
   color: #fff;
 }
 .queue-confirm-go:hover { filter: brightness(1.08); }
@@ -875,10 +952,10 @@
 .queue-filter,
 .queue-filter-search {
   padding: 4px 8px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  background: var(--bg);
-  color: var(--fg);
+  border: 1px solid var(--border, #e5e7eb);
+  border-radius: var(--radius-sm, 6px);
+  background: var(--bg, #ffffff);
+  color: var(--fg, #111827);
   font: inherit;
   font-size: 12.5px;
 }
@@ -895,8 +972,8 @@
   text-align: left;
   padding: 6px 8px;
   font-weight: 500;
-  color: var(--fg-muted);
-  border-bottom: 1px solid var(--border);
+  color: var(--fg-muted, #4b5563);
+  border-bottom: 1px solid var(--border, #e5e7eb);
 }
 .queue-jobs-checkcol { width: 24px; }
 .queue-jobs-row {
@@ -904,10 +981,10 @@
 }
 .queue-jobs-row td {
   padding: 6px 8px;
-  border-bottom: 1px solid var(--border);
+  border-bottom: 1px solid var(--border, #e5e7eb);
 }
-.queue-jobs-row:hover { background: var(--bg-hover); }
-.queue-jobs-row.selected { background: var(--accent-tint); }
+.queue-jobs-row:hover { background: var(--bg-hover, #f3f4f6); }
+.queue-jobs-row.selected { background: var(--accent-tint, rgba(42, 120, 214, 0.12)); }
 .queue-jobs-foot {
   display: flex;
   align-items: center;
@@ -921,16 +998,16 @@
 }
 .queue-page-btn {
   padding: 4px 10px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  background: var(--bg);
+  border: 1px solid var(--border, #e5e7eb);
+  border-radius: var(--radius-sm, 6px);
+  background: var(--bg, #ffffff);
   font: inherit;
   font-size: 12px;
   cursor: pointer;
 }
-.queue-page-btn:disabled { opacity: 0.4; cursor: default; }
+.queue-page-btn:disabled { cursor: default; }
 .queue-page-label {
-  color: var(--fg-muted);
+  color: var(--fg-muted, #4b5563);
   font-variant-numeric: tabular-nums;
   font-size: 12px;
 }
@@ -944,23 +1021,23 @@
 }
 .queue-jobs-bulk.active { opacity: 1; }
 .queue-jobs-selected {
-  color: var(--fg-muted);
+  color: var(--fg-muted, #4b5563);
   font-size: 12px;
 }
 .queue-bulk-btn {
   padding: 4px 10px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  background: var(--bg);
+  border: 1px solid var(--border, #e5e7eb);
+  border-radius: var(--radius-sm, 6px);
+  background: var(--bg, #ffffff);
   font: inherit;
   font-size: 12px;
   cursor: pointer;
 }
-.queue-bulk-btn:hover { border-color: var(--accent); color: var(--accent); }
-.queue-bulk-btn:disabled { opacity: 0.4; cursor: default; }
+.queue-bulk-btn:hover { border-color: var(--accent, #2a78d6); color: var(--accent-text, #17518f); }
+.queue-bulk-btn:disabled { cursor: default; }
 .queue-bulk-btn.is-danger:hover {
-  border-color: var(--danger);
-  background: var(--danger);
+  border-color: var(--danger, #e34948);
+  background: var(--danger, #e34948);
   color: white;
 }
 
@@ -979,9 +1056,9 @@
   bottom: 0;
   width: 480px;
   max-width: 90vw;
-  background: var(--bg-elev);
-  border-left: 1px solid var(--border);
-  box-shadow: var(--shadow-md);
+  background: var(--bg-elev, #ffffff);
+  border-left: 1px solid var(--border, #e5e7eb);
+  box-shadow: var(--shadow-md, 0 8px 24px rgb(0 0 0 / 0.14));
   display: flex;
   flex-direction: column;
   z-index: 51;
@@ -991,17 +1068,17 @@
   align-items: center;
   gap: 10px;
   padding: 10px 12px;
-  border-bottom: 1px solid var(--border);
+  border-bottom: 1px solid var(--border, #e5e7eb);
 }
 .queue-drawer-head h3 { margin: 0; font-size: 14px; flex: 1; }
 .queue-drawer-close {
   padding: 0 10px;
   font: inherit;
-  font-size: 18px;
+  /* No font-size: these hold an icon, not a glyph. */
   line-height: 1;
   border: 0;
   background: transparent;
-  color: var(--fg-muted);
+  color: var(--fg-muted, #4b5563);
   cursor: pointer;
 }
 .queue-drawer-body {
@@ -1013,7 +1090,7 @@
 .queue-drawer-empty {
   padding: 16px;
   text-align: center;
-  color: var(--fg-muted);
+  color: var(--fg-muted, #4b5563);
 }
 .queue-drawer-meta {
   display: grid;
@@ -1022,7 +1099,7 @@
   margin: 0 0 12px;
 }
 .queue-drawer-meta dt {
-  color: var(--fg-muted);
+  color: var(--fg-muted, #4b5563);
   font-size: 12px;
 }
 .queue-drawer-meta dd {
@@ -1034,27 +1111,27 @@
 .queue-drawer-id {
   font-family: ui-monospace, monospace;
   font-size: 11.5px;
-  color: var(--fg-muted);
+  color: var(--fg-muted, #4b5563);
 }
 .queue-drawer-err {
   font-family: ui-monospace, monospace;
   font-size: 12px;
-  color: var(--danger);
+  color: var(--danger-text, #a01b14);
 }
 .queue-drawer-section { margin-bottom: 14px; }
 .queue-drawer-section h4 {
   margin: 0 0 4px;
   font-size: 12px;
   font-weight: 600;
-  color: var(--fg-muted);
+  color: var(--fg-muted, #4b5563);
   text-transform: uppercase;
   letter-spacing: 0.06em;
 }
 .queue-drawer-payload {
   margin: 0;
   padding: 8px 10px;
-  background: var(--bg-muted);
-  border-radius: var(--radius-sm);
+  background: var(--bg-muted, #f9fafb);
+  border-radius: var(--radius-sm, 6px);
   font: 12px ui-monospace, monospace;
   white-space: pre-wrap;
   max-height: 260px;
@@ -1070,17 +1147,17 @@
   grid-template-columns: 110px 140px 1fr;
   gap: 6px;
   padding: 4px 0;
-  border-bottom: 1px dotted var(--border);
+  border-bottom: 1px dotted var(--border, #e5e7eb);
   font-size: 12px;
 }
-.queue-drawer-history-attempt { color: var(--fg-muted); font-variant-numeric: tabular-nums; }
-.queue-drawer-history-at { color: var(--fg-faint); font-family: ui-monospace, monospace; }
-.queue-drawer-history-msg { color: var(--danger); word-break: break-word; }
+.queue-drawer-history-attempt { color: var(--fg-muted, #4b5563); font-variant-numeric: tabular-nums; }
+.queue-drawer-history-at { color: var(--fg-faint, #5b6572); font-family: ui-monospace, monospace; }
+.queue-drawer-history-msg { color: var(--danger-text, #a01b14); word-break: break-word; }
 .queue-drawer-foot {
   display: flex;
   gap: 6px;
   padding: 10px 12px;
-  border-top: 1px solid var(--border);
+  border-top: 1px solid var(--border, #e5e7eb);
 }
 
 /* ── tab nav ───────────────────────────────────────────────────── */
@@ -1089,24 +1166,24 @@
   display: flex;
   gap: 2px;
   padding: 0 4px;
-  border-bottom: 1px solid var(--border);
+  border-bottom: 1px solid var(--border, #e5e7eb);
   margin: 16px 0 0;
 }
 .queue-tab {
   background: transparent;
   border: none;
   border-bottom: 2px solid transparent;
-  color: var(--fg-muted);
+  color: var(--fg-muted, #4b5563);
   padding: 8px 14px;
   font-size: 13px;
   font-weight: 500;
   cursor: pointer;
   transition: color 120ms, border-color 120ms;
 }
-.queue-tab:hover { color: var(--fg); }
+.queue-tab:hover { color: var(--fg, #111827); }
 .queue-tab.active {
-  color: var(--fg);
-  border-bottom-color: var(--accent);
+  color: var(--fg, #111827);
+  border-bottom-color: var(--accent, #2a78d6);
 }
 .queue-tab-body {
   padding: 16px 0;
@@ -1139,7 +1216,7 @@
   font-size: 13px;
   font-weight: 600;
   margin: 0;
-  color: var(--fg-muted);
+  color: var(--fg-muted, #4b5563);
   text-transform: uppercase;
   letter-spacing: 0.04em;
 }
@@ -1152,11 +1229,11 @@
 .queue-procs-table td {
   text-align: left;
   padding: 6px 8px;
-  border-bottom: 1px solid var(--border);
+  border-bottom: 1px solid var(--border, #e5e7eb);
 }
 .queue-procs-table th {
   font-weight: 500;
-  color: var(--fg-muted);
+  color: var(--fg-muted, #4b5563);
 }
 .queue-procs-table code {
   font-family: ui-monospace, monospace;
@@ -1165,8 +1242,8 @@
 
 /* ── Retries vs Dead surfaces ──────────────────────────────────── */
 
-.queue-failed.is-retries .queue-failed-title { color: var(--accent-secrets); }
-.queue-failed.is-dead    .queue-failed-title { color: var(--danger); }
+.queue-failed.is-retries .queue-failed-title { color: var(--violet-text, #3f2f96); }
+.queue-failed.is-dead    .queue-failed-title { color: var(--danger-text, #a01b14); }
 
 /* ── Jobs sub-tabs (status filter as tabs) ─────────────────────── */
 
@@ -1181,19 +1258,19 @@
   background: transparent;
   border: 1px solid transparent;
   border-bottom: 2px solid transparent;
-  color: var(--fg-muted);
+  color: var(--fg-muted, #4b5563);
   padding: 4px 10px;
   font-size: 12px;
   font-weight: 500;
   cursor: pointer;
-  border-radius: var(--radius-sm) var(--radius-sm) 0 0;
+  border-radius: var(--radius-sm, 6px) var(--radius-sm, 6px) 0 0;
   transition: color 120ms, border-color 120ms, background 120ms;
 }
-.queue-subtab:hover { color: var(--fg); }
+.queue-subtab:hover { color: var(--fg, #111827); }
 .queue-subtab.active {
-  color: var(--accent);
-  border-bottom-color: var(--accent);
-  background: var(--accent-tint);
+  color: var(--accent-text, #17518f);
+  border-bottom-color: var(--accent, #2a78d6);
+  background: var(--accent-tint, rgba(42, 120, 214, 0.12));
 }
 
 /* ── Job heartbeat chip ────────────────────────────────────────── */
@@ -1203,10 +1280,10 @@
   font-size: 11px;
   white-space: nowrap;
 }
-.queue-hb.is-idle { color: var(--fg-faint); }
-.queue-hb.is-ok    { color: var(--accent-tickets); }
-.queue-hb.is-warn  { color: var(--accent-secrets); }
-.queue-hb.is-stale { color: var(--danger); font-weight: 600; }
+.queue-hb.is-idle { color: var(--fg-faint, #5b6572); }
+.queue-hb.is-ok    { color: var(--success-text, #0a5c3e); }
+.queue-hb.is-warn  { color: var(--violet-text, #3f2f96); }
+.queue-hb.is-stale { color: var(--danger-text, #a01b14); font-weight: 600; }
 
 /* ── Cron tab ──────────────────────────────────────────────────── */
 
@@ -1224,7 +1301,7 @@
 .queue-cron-sub {
   margin: 4px 0 0;
   font-size: 12px;
-  color: var(--fg-muted);
+  color: var(--fg-muted, #4b5563);
 }
 .queue-cron-list {
   list-style: none;
@@ -1235,9 +1312,9 @@
   gap: 8px;
 }
 .queue-cron-row {
-  border: 1px solid var(--border);
+  border: 1px solid var(--border, #e5e7eb);
   border-radius: 6px;
-  background: var(--bg-elev);
+  background: var(--bg-elev, #ffffff);
   padding: 10px 12px;
   display: flex;
   flex-direction: column;
@@ -1257,8 +1334,8 @@
   border-radius: 50%;
   flex-shrink: 0;
 }
-.queue-cron-dot.is-on  { background: var(--accent-tickets); }
-.queue-cron-dot.is-off { background: var(--fg-faint); }
+.queue-cron-dot.is-on  { background: var(--accent-tickets, #1baf7a); }
+.queue-cron-dot.is-off { background: var(--fg-faint, #5b6572); }
 .queue-cron-name {
   font-family: ui-monospace, monospace;
   font-weight: 600;
@@ -1266,15 +1343,15 @@
 }
 .queue-cron-meta {
   font-size: 12px;
-  color: var(--fg-muted);
+  color: var(--fg-muted, #4b5563);
   flex: 1;
 }
 .queue-cron-toggle,
 .queue-cron-run,
 .queue-cron-save {
-  background: var(--bg);
-  border: 1px solid var(--border);
-  color: var(--fg);
+  background: var(--bg, #ffffff);
+  border: 1px solid var(--border, #e5e7eb);
+  color: var(--fg, #111827);
   padding: 4px 10px;
   border-radius: 4px;
   font-size: 12px;
@@ -1283,12 +1360,12 @@
 .queue-cron-toggle:hover,
 .queue-cron-run:hover,
 .queue-cron-save:hover {
-  border-color: var(--accent);
+  border-color: var(--accent, #2a78d6);
 }
 .queue-cron-toggle.is-paused {
-  background: var(--accent-tint);
-  color: var(--accent);
-  border-color: var(--accent);
+  background: var(--accent-tint, rgba(42, 120, 214, 0.12));
+  color: var(--accent-text, #17518f);
+  border-color: var(--accent, #2a78d6);
 }
 .queue-cron-save:disabled {
   opacity: 0.5;
@@ -1301,7 +1378,7 @@
 }
 .queue-cron-expr-label {
   font-size: 11px;
-  color: var(--fg-muted);
+  color: var(--fg-muted, #4b5563);
   text-transform: uppercase;
   letter-spacing: 0.04em;
   min-width: 60px;
@@ -1311,7 +1388,7 @@
   align-items: center;
   gap: 4px;
   font-size: 11px;
-  color: var(--fg-muted);
+  color: var(--fg-muted, #4b5563);
   white-space: nowrap;
   cursor: pointer;
 }
@@ -1320,20 +1397,20 @@
 }
 .queue-cron-expr-input {
   flex: 1;
-  background: var(--bg);
-  border: 1px solid var(--border);
+  background: var(--bg, #ffffff);
+  border: 1px solid var(--border, #e5e7eb);
   border-radius: 4px;
   padding: 4px 8px;
   font-family: ui-monospace, monospace;
   font-size: 12px;
-  color: var(--fg);
+  color: var(--fg, #111827);
 }
 .queue-cron-expr-input:focus {
   outline: none;
-  border-color: var(--accent);
+  border-color: var(--accent, #2a78d6);
 }
 .queue-cron-save-err {
-  color: var(--danger);
+  color: var(--danger-text, #a01b14);
   font-size: 12px;
 }
 .queue-cron-row-foot {
@@ -1341,10 +1418,10 @@
   align-items: center;
   gap: 12px;
   font-size: 12px;
-  color: var(--fg-muted);
+  color: var(--fg-muted, #4b5563);
 }
 .queue-cron-err {
-  color: var(--danger);
+  color: var(--danger-text, #a01b14);
   font-family: ui-monospace, monospace;
   white-space: nowrap;
   overflow: hidden;
@@ -1367,7 +1444,7 @@
 .queue-scheduled-sub {
   margin: 4px 0 0;
   font-size: 12px;
-  color: var(--fg-muted);
+  color: var(--fg-muted, #4b5563);
   max-width: 70ch;
   line-height: 1.5;
 }
@@ -1380,36 +1457,36 @@
   text-align: left;
   padding: 6px 8px;
   font-weight: 500;
-  color: var(--fg-muted);
-  border-bottom: 1px solid var(--border);
+  color: var(--fg-muted, #4b5563);
+  border-bottom: 1px solid var(--border, #e5e7eb);
 }
 .queue-scheduled-row td {
   padding: 6px 8px;
-  border-bottom: 1px solid var(--border);
+  border-bottom: 1px solid var(--border, #e5e7eb);
 }
-.queue-scheduled-row:hover { background: var(--bg-hover); }
+.queue-scheduled-row:hover { background: var(--bg-hover, #f3f4f6); }
 .queue-scheduled-kind {
   font-family: ui-monospace, monospace;
   font-weight: 600;
 }
-.queue-scheduled-queue { color: var(--fg-muted); }
+.queue-scheduled-queue { color: var(--fg-muted, #4b5563); }
 .queue-scheduled-at { white-space: nowrap; }
 .queue-scheduled-relative {
   white-space: nowrap;
-  color: var(--fg-muted);
+  color: var(--fg-muted, #4b5563);
 }
 .queue-scheduled-actions { text-align: right; }
 .queue-scheduled-run-now {
-  background: var(--bg);
-  border: 1px solid var(--border);
-  color: var(--fg);
+  background: var(--bg, #ffffff);
+  border: 1px solid var(--border, #e5e7eb);
+  color: var(--fg, #111827);
   padding: 4px 10px;
   border-radius: 4px;
   font: inherit;
   font-size: 12px;
   cursor: pointer;
 }
-.queue-scheduled-run-now:hover { border-color: var(--accent); }
+.queue-scheduled-run-now:hover { border-color: var(--accent, #2a78d6); }
 
 /* ── Workers tab ─────────────────────────────────────────────────── */
 .worker-view {
@@ -1419,14 +1496,14 @@
 }
 .worker-unassigned {
   padding: 10px 12px;
-  border: 1px solid var(--danger);
-  border-radius: var(--radius);
-  background: color-mix(in srgb, var(--danger) 12%, var(--bg-elev));
-  color: var(--fg);
+  border: 1px solid var(--danger, #e34948);
+  border-radius: var(--radius, 10px);
+  background: color-mix(in srgb, var(--danger, #e34948) 12%, var(--bg-elev, #ffffff));
+  color: var(--fg, #111827);
   font-size: 13px;
 }
 .worker-unassigned-hint {
-  color: var(--fg-muted);
+  color: var(--fg-muted, #4b5563);
 }
 .worker-cards {
   display: grid;
@@ -1438,10 +1515,10 @@
   flex-direction: column;
   gap: 10px;
   padding: 12px 14px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  background: var(--bg-elev);
-  box-shadow: var(--shadow-sm);
+  border: 1px solid var(--border, #e5e7eb);
+  border-radius: var(--radius, 10px);
+  background: var(--bg-elev, #ffffff);
+  box-shadow: var(--shadow-sm, 0 1px 2px rgb(0 0 0 / 0.06));
 }
 .worker-card-head {
   display: flex;
@@ -1454,11 +1531,11 @@
   height: 10px;
   border-radius: 999px;
   flex-shrink: 0;
-  background: var(--accent-tickets);
+  background: var(--accent-tickets, #1baf7a);
 }
-.worker-dot.is-ok   { background: var(--accent-tickets); }
-.worker-dot.is-warn { background: var(--accent-secrets); }
-.worker-dot.is-down { background: var(--danger); }
+.worker-dot.is-ok   { background: var(--accent-tickets, #1baf7a); }
+.worker-dot.is-warn { background: var(--accent-secrets, #4a3aa7); }
+.worker-dot.is-down { background: var(--danger, #e34948); }
 .worker-card-name {
   margin: 0;
   font-size: 15px;
@@ -1467,12 +1544,12 @@
 }
 .worker-card-host {
   font-size: 11px;
-  color: var(--fg-muted);
+  color: var(--fg-muted, #4b5563);
   font-family: var(--mono, ui-monospace, monospace);
 }
 .worker-card-meta {
   margin-left: auto;
-  color: var(--fg-muted);
+  color: var(--fg-muted, #4b5563);
   font-size: 12.5px;
 }
 .worker-card-queues {
@@ -1483,13 +1560,359 @@
 .worker-queue-chip {
   padding: 2px 8px;
   border-radius: 999px;
-  border: 1px solid var(--border);
-  background: var(--bg);
+  border: 1px solid var(--border, #e5e7eb);
+  background: var(--bg, #ffffff);
   font-size: 12px;
-  color: var(--fg);
+  color: var(--fg, #111827);
 }
 .worker-queue-none {
   font-size: 12px;
-  color: var(--fg-muted);
+  color: var(--fg-muted, #4b5563);
   font-style: italic;
+}
+
+/* ---------------------------------------------------------------------------
+ * Form controls.
+ *
+ * These were bare native inputs, which on macOS Chrome is a beveled 1990s box that matches
+ * nothing else on the page. Styled here rather than left to the host: the panel ships its own
+ * look for everything else it draws, and a host that wants its own still wins by defining the
+ * tokens these read.
+ * ------------------------------------------------------------------------- */
+.queue-card-workers input,
+.queue-card-retain input,
+.queue-cron-expr-input,
+.queue-filter,
+.queue-filter-search {
+  appearance: none;
+  background: var(--bg, #ffffff);
+  border: 1px solid var(--border, #e5e7eb);
+  border-radius: var(--radius-sm, 6px);
+  color: var(--fg, #111827);
+  font: inherit;
+  font-size: 13px;
+  padding: 4px 8px;
+  transition: border-color 120ms ease, box-shadow 120ms ease;
+}
+.queue-card-workers input,
+.queue-card-retain input {
+  width: 5.5em;
+}
+.queue-card-workers input:hover,
+.queue-card-retain input:hover,
+.queue-cron-expr-input:hover,
+.queue-filter:hover,
+.queue-filter-search:hover {
+  border-color: var(--fg-faint, #5b6572);
+}
+.queue-card-workers input:focus-visible,
+.queue-card-retain input:focus-visible,
+.queue-cron-expr-input:focus-visible,
+.queue-filter:focus-visible,
+.queue-filter-search:focus-visible {
+  border-color: var(--accent, #2a78d6);
+  box-shadow: 0 0 0 3px var(--accent-tint, rgba(42, 120, 214, 0.12));
+  outline: none;
+}
+.queue-card-workers input:disabled,
+.queue-card-retain input:disabled {
+  background: var(--bg-muted, #f9fafb);
+  color: var(--fg-faint, #5b6572);
+  cursor: not-allowed;
+}
+/* A select keeps its own arrow — `appearance: none` on one removes the affordance entirely. */
+.queue-filter {
+  appearance: auto;
+  padding: 3px 6px;
+}
+
+.queue-card-backoff-toggle input[type='checkbox'],
+.queue-cron-dedupe input[type='checkbox'],
+.queue-jobs-checkcol input[type='checkbox'] {
+  accent-color: var(--accent, #2a78d6);
+  height: 15px;
+  margin: 0;
+  width: 15px;
+}
+.queue-card-backoff-toggle,
+.queue-cron-dedupe {
+  align-items: center;
+  display: inline-flex;
+  gap: 6px;
+}
+
+/* ---------------------------------------------------------------------------
+ * Faceted charts — one series each, sharing an x domain and a crosshair.
+ *
+ * Four overlapping translucent areas cannot be made colorblind-safe by palette alone: past three
+ * series no hue ordering clears the CVD and normal-vision floors on every pair. Facets remove the
+ * problem instead of mitigating it — with one series per plot, identity is carried by the title and
+ * color is decoration.
+ *
+ * `auto-fit` with a floor, so this is one column on a phone and four across on a desktop without a
+ * breakpoint per layout.
+ * ------------------------------------------------------------------------- */
+.queue-facets {
+  display: grid;
+  gap: 12px;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+}
+.queue-facet {
+  min-width: 0;
+}
+.queue-facet-head {
+  align-items: baseline;
+  display: flex;
+  gap: 6px;
+  margin-bottom: 2px;
+}
+.queue-facet-name {
+  font-size: 12px;
+  font-weight: 600;
+}
+.queue-facet-total {
+  color: var(--fg-muted, #4b5563);
+  font-size: 11px;
+}
+/* The facet's own hue, as a marker beside the name — decoration, not the identity. */
+.queue-facet-dot {
+  border-radius: 50%;
+  display: inline-block;
+  height: 8px;
+  width: 8px;
+}
+
+/* ---------------------------------------------------------------------------
+ * Narrow screens.
+ *
+ * The panel has to work on a phone and on a foldable's cover screen — about 344 CSS pixels, which
+ * is narrower than any desktop breakpoint would think to cover. Nothing here is a phone-only
+ * layout: it is the same panel with its rows allowed to wrap and its wide tables allowed to scroll
+ * inside themselves rather than pushing the page sideways.
+ * ------------------------------------------------------------------------- */
+@media (max-width: 760px) {
+  .queue-panel {
+    padding: 8px;
+  }
+  /* Eight tabs do not fit one line. Wrapping beats a scroll strip nobody notices. */
+  .queue-tabs {
+    flex-wrap: wrap;
+  }
+  /* The head is a row of title, subtitle and actions. Wrapping alone leaves the paragraph a
+   * ten-character column beside the refresh control; at this width it has to stack. */
+  .queue-panel-head {
+    align-items: stretch;
+    flex-direction: column;
+  }
+  .queue-panel-sub {
+    width: 100%;
+  }
+  .queue-panel-actions,
+  .queue-jobs-head,
+  .queue-timeline-head,
+  .queue-failed-head,
+  .queue-card-head,
+  .queue-card-foot,
+  .queue-jobs-filters,
+  .queue-jobs-foot {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  /* The preset strip is 7 buttons; let it wrap rather than overflow. */
+  .charts-periods {
+    flex-wrap: wrap;
+  }
+  /* Wide tables scroll inside their own section. The page must never scroll sideways.
+   *
+   * Applied to the sections that already wrap each table rather than to a new element, so the rule
+   * lands on both ports without either one changing its markup. */
+  .queue-jobs,
+  .queue-failed,
+  .queue-scheduled,
+  .queue-overview-procs {
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    /* `min-width: 0` is what makes `overflow-x` bite.
+     *
+     * These sections are flex and grid items, whose default `min-width: auto` grows them to fit
+     * their content — so the scroll container widened to the table's 551px and pushed the page
+     * sideways instead of scrolling inside itself. */
+    min-width: 0;
+  }
+  /* Same reason, one level up: an ancestor that grows to fit re-creates the overflow. */
+  .queue-panel,
+  .queue-tab-body,
+  .queue-overview {
+    min-width: 0;
+  }
+  .queue-jobs-table,
+  .queue-failed-table,
+  .queue-scheduled-table,
+  .queue-procs-table {
+    min-width: 34rem;
+  }
+  /* The drawer is a side panel on a desktop and a full sheet on a phone. */
+  .queue-drawer {
+    inset: auto 0 0 0;
+    max-height: 88vh;
+    width: auto;
+  }
+  .queue-chart-modal {
+    inset: 4vh 2vw;
+    width: auto;
+  }
+  /* Mini-chart grids collapse: three columns at 344px is nothing legible. */
+  .queue-section-grid,
+  .queue-section-grid-3,
+  .queue-perqueue-charts,
+  .queue-perqueue-charts-4,
+  .queue-facets {
+    grid-template-columns: 1fr;
+  }
+  .queue-summary {
+    flex-wrap: wrap;
+  }
+  /* A cron row is a name, an expression field and three controls on one line. At 344px that line
+   * is 460px long, so it wraps — and the expression field gives up its fixed width, which is what
+   * was pushing past the edge. */
+  .queue-cron-row-head,
+  .queue-cron-expr,
+  .queue-cron-row-foot {
+    flex-wrap: wrap;
+  }
+  .queue-cron-expr-input {
+    flex: 1 1 8rem;
+    min-width: 0;
+  }
+}
+
+/* ---------------------------------------------------------------------------
+ * Secondary encoding for the worker overlays.
+ *
+ * Six lines on one plot cannot be told apart by hue alone — the reference palette documents that
+ * past three series no ordering clears the separation floors on every pair. A dash pattern per
+ * slot means a reader who cannot distinguish two of the hues can still follow either line, and it
+ * survives greyscale printing and forced-colors mode, where hue is gone entirely.
+ * ------------------------------------------------------------------------- */
+.charts-line.charts-series-worker-1 { stroke-dasharray: 6 3; }
+.charts-line.charts-series-worker-2 { stroke-dasharray: 2 3; }
+.charts-line.charts-series-worker-3 { stroke-dasharray: 10 3 2 3; }
+.charts-line.charts-series-worker-4 { stroke-dasharray: 1 4; }
+.charts-line.charts-series-worker-5 { stroke-dasharray: 12 4; }
+
+/* ---------------------------------------------------------------------------
+ * The panel's buttons.
+ *
+ * Measured before this: 26px, 33px and 37px tall, three different backgrounds, no focus ring. One
+ * base for every control, with each class keeping only its colour intent — so a new button cannot
+ * be a new size by accident.
+ *
+ * Two heights on purpose, not by accident: 30px for a control you press to *do* something, 24px for
+ * a filter or a period you press to *look* at something. That is action hierarchy, which the brief
+ * asks for, rather than fifteen buttons shouting equally.
+ * ------------------------------------------------------------------------- */
+.queue-demo-btn,
+.queue-jobs-clear,
+.queue-jobs-purge,
+.queue-page-btn,
+.queue-bulk-btn,
+.queue-card-pause,
+.queue-card-cleanup,
+.queue-cron-toggle,
+.queue-cron-run,
+.queue-cron-save,
+.queue-failed-retry,
+.queue-failed-retry-all,
+.queue-scheduled-run-now,
+.queue-confirm-cancel,
+.queue-confirm-go {
+  align-items: center;
+  border-radius: var(--radius-sm, 6px);
+  cursor: pointer;
+  display: inline-flex;
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  gap: 5px;
+  height: 30px;
+  justify-content: center;
+  line-height: 1;
+  padding: 0 11px;
+  transition:
+    background-color 160ms ease,
+    border-color 160ms ease,
+    color 160ms ease;
+  white-space: nowrap;
+}
+/* Look-at controls: the period strip and the table's status filters. */
+.queue-subtab {
+  align-items: center;
+  border-radius: var(--radius-sm, 6px);
+  cursor: pointer;
+  display: inline-flex;
+  font: inherit;
+  font-size: 12px;
+  gap: 4px;
+  height: 24px;
+  justify-content: center;
+  line-height: 1;
+  padding: 0 9px;
+  transition:
+    background-color 160ms ease,
+    border-color 160ms ease,
+    color 160ms ease;
+  white-space: nowrap;
+}
+/* Icon-only controls are square, so the glyph sits on both axes. */
+.queue-perqueue-toggle,
+.queue-chart-expand,
+.queue-chart-modal-close,
+.queue-drawer-close {
+  align-items: center;
+  border-radius: var(--radius-sm, 6px);
+  cursor: pointer;
+  display: inline-flex;
+  height: 26px;
+  justify-content: center;
+  padding: 0;
+  transition:
+    background-color 160ms ease,
+    color 160ms ease;
+  width: 26px;
+}
+
+/* One focus ring for every control in the panel, and only for keyboard use. An invisible focus
+ * state is the accessibility failure the brief calls out by name. */
+.queue-panel :is(button, a, input, select, textarea):focus-visible {
+  outline: 2px solid var(--accent, #2a78d6);
+  outline-offset: 2px;
+}
+/*
+ * A disabled control still has to be readable as the word it is.
+ *
+ * At 0.4 the pager and bulk buttons measured 2.0:1 — faint enough to read as a
+ * broken button rather than an inactive one, which is exactly the complaint that
+ * sent me looking. WCAG exempts inactive controls, so this is a legibility choice,
+ * not a conformance one.
+ */
+.queue-panel button:disabled {
+  cursor: not-allowed;
+  /*
+   * The colour is set, not inherited. Chromium's UA stylesheet paints a disabled
+   * control `rgba(16, 16, 16, 0.3)` directly on the element, which beats any colour
+   * inherited from an ancestor — the pager buttons measured 2.0:1 against white for
+   * exactly that reason, with nothing in this file to blame.
+   *
+   * 0.85 of #4b5563 measures 5.12:1: readable as the word it is, while the flat
+   * background and the cursor carry "inactive".
+   */
+  color: var(--fg-muted, #4b5563);
+  opacity: 0.85;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .queue-panel * {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
 }

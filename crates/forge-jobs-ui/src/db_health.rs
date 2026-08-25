@@ -114,12 +114,11 @@ pub fn DbHealthPanel() -> impl IntoView {
     });
 
     let toggle = move |_| expanded.update(|e| *e = !*e);
-    let chevron = move || if expanded.get() { "▾" } else { "▸" };
 
     view! {
         <section class="queue-perqueue">
             <header class="queue-perqueue-head" on:click=toggle>
-                <button class="queue-perqueue-toggle" type="button">{ chevron }</button>
+                <button class="queue-perqueue-toggle" type="button">"▾"</button>
                 <h3>"DB health"</h3>
                 <span class="queue-metrics-sub">
                     "storage backend · per worker · query latency + pool saturation · click to expand"

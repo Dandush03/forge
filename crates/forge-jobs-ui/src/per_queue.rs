@@ -74,7 +74,7 @@ pub fn PerQueueMetrics(queues: RwSignal<Vec<QueueOverview>>) -> impl IntoView {
     });
 
     let toggle = move |_| expanded.update(|e| *e = !*e);
-    let chevron = move || if expanded.get() { "▾" } else { "▸" };
+
     // Hoisted out of the view! macro — a `::<Vec<_>>` turbofish inside
     // the macro is misparsed (the `<` reads as a tag open).
     let queue_names = Signal::derive(move || {
@@ -88,7 +88,7 @@ pub fn PerQueueMetrics(queues: RwSignal<Vec<QueueOverview>>) -> impl IntoView {
     view! {
         <section class="queue-perqueue">
             <header class="queue-perqueue-head" on:click=toggle>
-                <button class="queue-perqueue-toggle" type="button">{ chevron }</button>
+                <button class="queue-perqueue-toggle" type="button">"▾"</button>
                 <h3>"Per-queue metrics"</h3>
                 <span class="queue-metrics-sub">
                     "latency + throughput per queue · last hour · click to expand"

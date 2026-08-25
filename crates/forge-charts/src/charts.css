@@ -1,7 +1,14 @@
 /* forge-charts — default stylesheet.
  *
- * Consumers inject this once at the app root via
+ * Inject it once at the app root. Leptos:
  *     <Stylesheet text=forge_charts::CHART_CSS />
+ * Vue:
+ *     import '@forge/charts-vue/charts.css'
+ *
+ * Both stacks ship this file and a test asserts the two copies are byte-identical.
+ * The class names below are the contract each port renders against, so a rule that
+ * moved on one side and not the other would be a chart that draws differently
+ * depending on which framework happened to mount it.
  *
  * Theme via CSS variables on `:root` or any parent of `.charts-root`.
  * Per-series colors come from `--charts-series-<color_class>` /
@@ -12,12 +19,51 @@
 
 :root {
   --charts-fg: rgb(17 24 39);
-  --charts-fg-muted: rgb(107 114 128);
-  --charts-fg-faint: rgb(156 163 175);
+  --charts-fg-muted: rgb(75 85 99);
+  --charts-fg-faint: rgb(107 114 128);
   --charts-grid-color: rgba(17, 24, 39, 0.06);
   --charts-bg: transparent;
 
-  /* Default series palette. Add more --charts-series-<name>* pairs
+  /* ---- The default series palette: eight numbered slots ----
+   *
+   * A consumer names a slot (`areaSeries("Completed", "1")`) or defines its own
+   * `--charts-series-<name>` pair. Numbered, because a chart library cannot know what a series
+   * *means* — and because the ORDER is the contract: these hues are validated as a sequence, and
+   * taking them out of order breaks the separation guarantee.
+   *
+   * Validated, not chosen by eye: adjacent pairs clear a colour-vision-deficiency separation of
+   * ΔE 8 and a normal-vision separation of ΔE 15 (OKLab ×100). The first three also clear those
+   * floors on *every* pair, which is what overlapping lines need — past three, no ordering of any
+   * eight hues does, so a chart with four or more overlaid series must also carry a non-colour
+   * encoding (a dash pattern) or be split into facets.
+   *
+   * Assign in order and never cycle: a ninth series folds into "Other" or becomes a facet. */
+  --charts-series-1: #2a78d6;
+  --charts-series-2: #eb6834;
+  --charts-series-3: #1baf7a;
+  --charts-series-4: #eda100;
+  --charts-series-5: #e87ba4;
+  --charts-series-6: #008300;
+  --charts-series-7: #4a3aa7;
+  --charts-series-8: #e34948;
+  --charts-series-1-soft: rgba(42, 120, 214, 0.38);
+  --charts-series-2-soft: rgba(235, 104, 52, 0.38);
+  --charts-series-3-soft: rgba(27, 175, 122, 0.38);
+  --charts-series-4-soft: rgba(237, 161, 0, 0.38);
+  --charts-series-5-soft: rgba(232, 123, 164, 0.38);
+  --charts-series-6-soft: rgba(0, 131, 0, 0.38);
+  --charts-series-7-soft: rgba(74, 58, 167, 0.38);
+  --charts-series-8-soft: rgba(227, 73, 72, 0.38);
+
+  /* What a series with no slot of its own gets.
+   *
+   * Slot 1, never black. A chart library whose default is `currentColor` renders a silhouette when
+   * a consumer names a class it has no token for — which is not a broken consumer, it is a broken
+   * default. */
+  --charts-series-default: var(--charts-series-1);
+  --charts-series-default-soft: var(--charts-series-1-soft);
+
+  /* Legacy names, kept so hosts already using them are not broken. New code takes a slot. */
    * in the consumer app to extend. */
   --charts-series-opened: rgb(43, 127, 255);
   --charts-series-opened-soft: rgba(142, 197, 255, 0.55);
@@ -31,6 +77,25 @@
     --charts-fg-muted: rgb(156 163 175);
     --charts-fg-faint: rgb(107 114 128);
     --charts-grid-color: rgba(229, 231, 235, 0.08);
+
+    /* The same eight hues, re-stepped for a dark surface — not an automatic flip. Each clears 3:1
+     * against the dark ground, which the light steps do not. */
+    --charts-series-1: #3987e5;
+    --charts-series-2: #d95926;
+    --charts-series-3: #199e70;
+    --charts-series-4: #c98500;
+    --charts-series-5: #d55181;
+    --charts-series-6: #008300;
+    --charts-series-7: #9085e9;
+    --charts-series-8: #e66767;
+    --charts-series-1-soft: rgba(57, 135, 229, 0.34);
+    --charts-series-2-soft: rgba(217, 89, 38, 0.34);
+    --charts-series-3-soft: rgba(25, 158, 112, 0.34);
+    --charts-series-4-soft: rgba(201, 133, 0, 0.34);
+    --charts-series-5-soft: rgba(213, 81, 129, 0.34);
+    --charts-series-6-soft: rgba(0, 131, 0, 0.34);
+    --charts-series-7-soft: rgba(144, 133, 233, 0.34);
+    --charts-series-8-soft: rgba(230, 103, 103, 0.34);
   }
 }
 
@@ -69,12 +134,14 @@
 }
 
 .charts-empty {
-  display: flex;
   align-items: center;
+  color: var(--charts-fg-muted);
+  display: flex;
+  flex-direction: column;
   justify-content: center;
-  flex: 1;
-  color: var(--charts-fg-faint);
-  font-style: italic;
+  min-height: 120px;
+  padding: 16px;
+  text-align: center;
 }
 
 /* ---------- legend ---------- */
@@ -117,6 +184,7 @@
   cursor: pointer;
 }
 .charts-legend-dot {
+  color: var(--charts-series-default);
   display: inline-block;
   width: 10px;
   height: 10px;
@@ -195,7 +263,7 @@
   right: 8px;
   transform: translateY(-50%);
   color: var(--charts-fg-muted);
-  font-size: 11px;
+  font-size: 12px;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
@@ -233,7 +301,7 @@
   position: absolute;
   transform: translateX(-50%);
   color: var(--charts-fg-muted);
-  font-size: 11px;
+  font-size: 12px;
   white-space: nowrap;
 }
 
@@ -304,7 +372,10 @@
 }
 
 .charts-area {
-  /* fill via the <linearGradient id="charts-grad-<color>"> ref */
+  /* Filled by the `<linearGradient id="charts-grad-<color>">` the markup references — deliberately
+   * NOT given a `fill` here. A CSS `fill` beats the presentation attribute carrying that reference,
+   * which flattens every area into one solid block. The gradient's own default stops (below) are
+   * what keep an unknown series from coming out black. */
   stroke: none;
   opacity: 1;
   /* Phase B will toggle opacity on hover; transition primes the
@@ -312,6 +383,7 @@
   transition: opacity 180ms ease-out;
 }
 .charts-line {
+  stroke: var(--charts-series-default);
   stroke-width: 2;
   vector-effect: non-scaling-stroke;
   fill: none;
@@ -445,6 +517,9 @@
   height: 8px;
   border-radius: 999px;
   background: currentColor;
+  /* Slot 1 by default, for the same reason the marks default: a dot inheriting the card's text
+   * colour is a grey dot beside a coloured line, which names nothing. */
+  color: var(--charts-series-default);
 }
 .charts-tooltip-dot.charts-series-opened {
   color: var(--charts-series-opened);
@@ -518,10 +593,59 @@
 /* Reset-zoom pill — absolute-positioned top-right of the plot area.
  * Only mounted when a zoom is active. Mirrors the tooltip card's
  * translucent visual language. */
-.charts-zoom-reset {
+/* The window controls: step back, scrub, step forward, reset.
+ *
+ * One row, so they read as a single control rather than four floating buttons. `.charts-window-
+ * overlay` is what floats it over a plot; used on its own — by a page that owns the window in
+ * controlled mode — it sits in the normal flow beside whatever else the header holds. */
+.charts-window-controls {
+  align-items: center;
+  display: inline-flex;
+  gap: 4px;
+}
+.charts-window-overlay {
   position: absolute;
-  top: 8px;
   right: 8px;
+  top: 6px;
+  z-index: 3;
+}
+.charts-zoom-step {
+  align-items: center;
+  background: var(--charts-surface, #ffffff);
+  border: 1px solid var(--charts-border, rgba(0, 0, 0, 0.14));
+  border-radius: 6px;
+  color: var(--charts-fg-muted);
+  cursor: pointer;
+  display: inline-flex;
+  font-size: 14px;
+  height: 22px;
+  justify-content: center;
+  line-height: 1;
+  padding: 0;
+  width: 22px;
+}
+.charts-zoom-step:hover:not(:disabled) {
+  color: var(--charts-fg);
+}
+.charts-zoom-step:disabled {
+  cursor: not-allowed;
+  opacity: 0.4;
+}
+.charts-zoom-scrub {
+  accent-color: var(--charts-series-default);
+  cursor: grab;
+  height: 14px;
+  margin: 0;
+  width: 84px;
+}
+.charts-zoom-scrub:active {
+  cursor: grabbing;
+}
+
+.charts-zoom-reset {
+  /* Static: `.charts-zoom-controls` places the group now, and a pill that positioned itself
+   * escaped that group and sat on top of the step buttons. */
+  position: static;
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -557,4 +681,389 @@
   .charts-zoom-reset:hover {
     background: rgba(31, 41, 55, 1);
   }
+}
+
+
+/* ---------------------------------------------------------------------------
+ * The numbered slots.
+ *
+ * One block per slot rather than one selector list, because each needs a different variable and
+ * CSS has no way to compose that. The default gradient below catches a series whose class has no
+ * slot: without it the fill reference resolves to nothing and the area comes out black.
+ * ------------------------------------------------------------------------- */
+.charts-gradient .charts-gradient-top {
+  stop-color: var(--charts-series-default-soft);
+  stop-opacity: 0.95;
+}
+.charts-gradient .charts-gradient-bottom {
+  stop-color: var(--charts-series-default-soft);
+  stop-opacity: 0.05;
+}
+.charts-dot {
+  background: var(--charts-series-default);
+}
+
+.charts-line.charts-series-1 {
+  stroke: var(--charts-series-1);
+}
+.charts-legend-item:has(.charts-series-1) .charts-legend-dot {
+  color: var(--charts-series-1);
+}
+.charts-dot.charts-series-1 {
+  background: var(--charts-series-1);
+}
+.charts-gradient.charts-series-1 .charts-gradient-top {
+  stop-color: var(--charts-series-1-soft);
+  stop-opacity: 0.95;
+}
+.charts-gradient.charts-series-1 .charts-gradient-bottom {
+  stop-color: var(--charts-series-1-soft);
+  stop-opacity: 0.05;
+}
+.charts-line.charts-series-2 {
+  stroke: var(--charts-series-2);
+}
+.charts-legend-item:has(.charts-series-2) .charts-legend-dot {
+  color: var(--charts-series-2);
+}
+.charts-dot.charts-series-2 {
+  background: var(--charts-series-2);
+}
+.charts-gradient.charts-series-2 .charts-gradient-top {
+  stop-color: var(--charts-series-2-soft);
+  stop-opacity: 0.95;
+}
+.charts-gradient.charts-series-2 .charts-gradient-bottom {
+  stop-color: var(--charts-series-2-soft);
+  stop-opacity: 0.05;
+}
+.charts-line.charts-series-3 {
+  stroke: var(--charts-series-3);
+}
+.charts-legend-item:has(.charts-series-3) .charts-legend-dot {
+  color: var(--charts-series-3);
+}
+.charts-dot.charts-series-3 {
+  background: var(--charts-series-3);
+}
+.charts-gradient.charts-series-3 .charts-gradient-top {
+  stop-color: var(--charts-series-3-soft);
+  stop-opacity: 0.95;
+}
+.charts-gradient.charts-series-3 .charts-gradient-bottom {
+  stop-color: var(--charts-series-3-soft);
+  stop-opacity: 0.05;
+}
+.charts-line.charts-series-4 {
+  stroke: var(--charts-series-4);
+}
+.charts-legend-item:has(.charts-series-4) .charts-legend-dot {
+  color: var(--charts-series-4);
+}
+.charts-dot.charts-series-4 {
+  background: var(--charts-series-4);
+}
+.charts-gradient.charts-series-4 .charts-gradient-top {
+  stop-color: var(--charts-series-4-soft);
+  stop-opacity: 0.95;
+}
+.charts-gradient.charts-series-4 .charts-gradient-bottom {
+  stop-color: var(--charts-series-4-soft);
+  stop-opacity: 0.05;
+}
+.charts-line.charts-series-5 {
+  stroke: var(--charts-series-5);
+}
+.charts-legend-item:has(.charts-series-5) .charts-legend-dot {
+  color: var(--charts-series-5);
+}
+.charts-dot.charts-series-5 {
+  background: var(--charts-series-5);
+}
+.charts-gradient.charts-series-5 .charts-gradient-top {
+  stop-color: var(--charts-series-5-soft);
+  stop-opacity: 0.95;
+}
+.charts-gradient.charts-series-5 .charts-gradient-bottom {
+  stop-color: var(--charts-series-5-soft);
+  stop-opacity: 0.05;
+}
+.charts-line.charts-series-6 {
+  stroke: var(--charts-series-6);
+}
+.charts-legend-item:has(.charts-series-6) .charts-legend-dot {
+  color: var(--charts-series-6);
+}
+.charts-dot.charts-series-6 {
+  background: var(--charts-series-6);
+}
+.charts-gradient.charts-series-6 .charts-gradient-top {
+  stop-color: var(--charts-series-6-soft);
+  stop-opacity: 0.95;
+}
+.charts-gradient.charts-series-6 .charts-gradient-bottom {
+  stop-color: var(--charts-series-6-soft);
+  stop-opacity: 0.05;
+}
+.charts-line.charts-series-7 {
+  stroke: var(--charts-series-7);
+}
+.charts-legend-item:has(.charts-series-7) .charts-legend-dot {
+  color: var(--charts-series-7);
+}
+.charts-dot.charts-series-7 {
+  background: var(--charts-series-7);
+}
+.charts-gradient.charts-series-7 .charts-gradient-top {
+  stop-color: var(--charts-series-7-soft);
+  stop-opacity: 0.95;
+}
+.charts-gradient.charts-series-7 .charts-gradient-bottom {
+  stop-color: var(--charts-series-7-soft);
+  stop-opacity: 0.05;
+}
+.charts-line.charts-series-8 {
+  stroke: var(--charts-series-8);
+}
+.charts-legend-item:has(.charts-series-8) .charts-legend-dot {
+  color: var(--charts-series-8);
+}
+.charts-dot.charts-series-8 {
+  background: var(--charts-series-8);
+}
+.charts-gradient.charts-series-8 .charts-gradient-top {
+  stop-color: var(--charts-series-8-soft);
+  stop-opacity: 0.95;
+}
+.charts-gradient.charts-series-8 .charts-gradient-bottom {
+  stop-color: var(--charts-series-8-soft);
+  stop-opacity: 0.05;
+}
+
+/* Tooltip dots, per slot. */
+.charts-tooltip-dot.charts-series-1 {
+  color: var(--charts-series-1);
+}
+.charts-tooltip-dot.charts-series-2 {
+  color: var(--charts-series-2);
+}
+.charts-tooltip-dot.charts-series-3 {
+  color: var(--charts-series-3);
+}
+.charts-tooltip-dot.charts-series-4 {
+  color: var(--charts-series-4);
+}
+.charts-tooltip-dot.charts-series-5 {
+  color: var(--charts-series-5);
+}
+.charts-tooltip-dot.charts-series-6 {
+  color: var(--charts-series-6);
+}
+.charts-tooltip-dot.charts-series-7 {
+  color: var(--charts-series-7);
+}
+.charts-tooltip-dot.charts-series-8 {
+  color: var(--charts-series-8);
+}
+
+
+/* ---------------------------------------------------------------------------
+ * Icons.
+ *
+ * One family, `currentColor`, aligned on the text baseline of whatever holds them. `flex-shrink`
+ * matters: in a button that runs out of room the label should wrap, not the glyph squash.
+ * ------------------------------------------------------------------------- */
+.charts-icon {
+  display: block;
+  flex-shrink: 0;
+}
+
+/* ---------------------------------------------------------------------------
+ * The button system.
+ *
+ * These controls were measurably inconsistent — 26px, 33px and 37px tall, three different
+ * backgrounds, no focus ring, no disabled treatment. One base here, with the colour intent left to
+ * each variant, so a new control cannot be a new size by accident.
+ * ------------------------------------------------------------------------- */
+.charts-zoom-step,
+.charts-zoom-reset {
+  align-items: center;
+  background: var(--charts-surface, #ffffff);
+  border: 1px solid var(--charts-border, rgba(0, 0, 0, 0.14));
+  border-radius: 6px;
+  color: var(--charts-fg-muted);
+  cursor: pointer;
+  display: inline-flex;
+  font: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  gap: 4px;
+  height: 24px;
+  justify-content: center;
+  line-height: 1;
+  transition:
+    background-color 160ms ease,
+    border-color 160ms ease,
+    color 160ms ease;
+}
+.charts-zoom-step {
+  padding: 0;
+  width: 24px;
+}
+.charts-zoom-reset {
+  padding: 0 8px;
+}
+.charts-zoom-step:hover:not(:disabled),
+.charts-zoom-reset:hover:not(:disabled) {
+  background: var(--charts-surface-hover, #f3f4f6);
+  border-color: var(--charts-fg-faint);
+  color: var(--charts-fg);
+}
+.charts-zoom-step:active:not(:disabled),
+.charts-zoom-reset:active:not(:disabled) {
+  /* Pressed, not moved: a transform here would nudge the whole control group. */
+  background: var(--charts-surface-active, #e5e7eb);
+}
+/* A focus ring that is actually visible. `:focus-visible`, so a mouse click does not draw one. */
+.charts-zoom-step:focus-visible,
+.charts-zoom-reset:focus-visible,
+.charts-zoom-scrub:focus-visible {
+  outline: 2px solid var(--charts-series-default);
+  outline-offset: 2px;
+}
+.charts-zoom-step:disabled,
+.charts-zoom-reset:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
+}
+
+/* ---------------------------------------------------------------------------
+ * Loading and empty.
+ *
+ * Three states, not two: a request in flight and a request that returned nothing are different
+ * answers, and a blank rectangle for either reads as a chart that failed to draw.
+ * ------------------------------------------------------------------------- */
+.charts-skeleton {
+  align-items: center;
+  background: linear-gradient(
+    90deg,
+    var(--charts-skeleton-base, #f3f4f6) 25%,
+    var(--charts-skeleton-sheen, #e5e7eb) 37%,
+    var(--charts-skeleton-base, #f3f4f6) 63%
+  );
+  background-size: 400% 100%;
+  animation: charts-skeleton-sweep 1400ms ease-in-out infinite;
+  border-radius: 8px;
+  display: flex;
+  height: var(--charts-height, 220px);
+  justify-content: center;
+}
+.charts-skeleton-label {
+  /* Named for a screen reader; the sweep says it to everyone else. */
+  clip: rect(0 0 0 0);
+  clip-path: inset(50%);
+  height: 1px;
+  overflow: hidden;
+  position: absolute;
+  white-space: nowrap;
+  width: 1px;
+}
+@keyframes charts-skeleton-sweep {
+  from {
+    background-position: 100% 50%;
+  }
+  to {
+    background-position: 0 50%;
+  }
+}
+/* A sweeping gradient is decoration; the layout it stands in for is the information. */
+@media (prefers-reduced-motion: reduce) {
+  .charts-skeleton {
+    animation: none;
+  }
+}
+
+.charts-empty-title {
+  color: var(--charts-fg);
+  font-size: 13px;
+  font-weight: 600;
+  margin: 6px 0 2px;
+}
+.charts-empty-hint {
+  color: var(--charts-fg-muted);
+  font-size: 12px;
+  margin: 0;
+  max-width: 30ch;
+}
+
+
+/* ---------------------------------------------------------------------------
+ * The period buttons.
+ *
+ * Moved here with the component. They were named `queue-*` and styled in the panel's stylesheet,
+ * which is why a consumer of the charts alone could not have a period control at all — the markup
+ * was reachable and the styling was not.
+ *
+ * Sized as a look-at control, matching the other 24px controls: a period is something you press to
+ * change what you are looking at, not to make something happen.
+ * ------------------------------------------------------------------------- */
+.charts-periods {
+  display: inline-flex;
+  gap: 4px;
+}
+.charts-period {
+  padding: 3px 10px;
+  border: 1px solid var(--border, #e5e7eb);
+  border-radius: var(--radius-sm, 6px);
+  background: var(--bg, #ffffff);
+  color: var(--fg-muted, #4b5563);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.charts-period.active {
+  background: var(--accent-tint, rgba(42, 120, 214, 0.12));
+  border-color: var(--accent, #2a78d6);
+  color: var(--accent, #2a78d6);
+}
+.charts-periods {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.charts-period {
+  align-items: center;
+  background: var(--charts-surface, #ffffff);
+  border: 1px solid var(--charts-border, rgba(0, 0, 0, 0.14));
+  border-radius: 6px;
+  color: var(--charts-fg-muted);
+  cursor: pointer;
+  display: inline-flex;
+  font: inherit;
+  font-size: 12px;
+  height: 24px;
+  justify-content: center;
+  line-height: 1;
+  padding: 0 9px;
+  transition:
+    background-color 160ms ease,
+    border-color 160ms ease,
+    color 160ms ease;
+  white-space: nowrap;
+}
+.charts-period:hover:not(.active) {
+  border-color: var(--charts-fg-faint);
+  color: var(--charts-fg);
+}
+.charts-period.active {
+  /* A darker step than the series hue: white on `--charts-series-1` is 4.42:1, under the floor for
+   * a 12px label. The pill is text on a fill, not a mark. */
+  background: var(--charts-accent-solid, #1f66bd);
+  border-color: var(--charts-accent-solid, #1f66bd);
+  color: #ffffff;
+  font-weight: 600;
+}
+.charts-period:focus-visible {
+  outline: 2px solid var(--charts-series-default);
+  outline-offset: 2px;
 }
