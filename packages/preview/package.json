@@ -1,6 +1,6 @@
 {
   "name": "@dandush03/preview",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "private": true,
   "description": "A gallery for the Vue ports. Not published \u2014 it exists so a human and a browser test can both look at the components.",
   "type": "module",
