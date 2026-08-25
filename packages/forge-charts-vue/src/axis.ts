@@ -129,9 +129,19 @@ export function selectXIndices(nLabels: number, maxShown: number): number[] {
   for (let i = 0; i < nLabels; i += stride) {
     out.push(i)
   }
-  // The stride can miss the final index; the axis must still end where the data does.
-  if (out[out.length - 1] !== nLabels - 1) {
-    out.push(nLabels - 1)
+  // The axis must end where the data does. Appending the final index is not always the way to get
+  // there: when the stride leaves it within half a stride of the one before, the two labels land
+  // on top of each other — `16:4652` in a mini-chart. Moving the last tick out to the end instead
+  // gives a slightly long final gap, which reads fine, rather than two overlapping labels, which
+  // does not.
+  const last = nLabels - 1
+  const tail = out[out.length - 1]
+  if (tail !== undefined && tail !== last) {
+    if ((last - tail) * 2 <= stride) {
+      out[out.length - 1] = last
+    } else {
+      out.push(last)
+    }
   }
   return out
 }

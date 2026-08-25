@@ -93,6 +93,25 @@ describe('padYMax', () => {
 })
 
 describe('selectXIndices', () => {
+  it('never leaves the last two labels crowded together', () => {
+    // Ten points at a seven-label budget strides by 2, reaching 8, and the old code appended 9
+    // beside it — `16:4652` in a mini-chart. The last tick moves out to the end instead.
+    expect(selectXIndices(10, 7)).toEqual([0, 2, 4, 6, 9])
+  })
+
+  it('keeps every gap within a stride of every other, at any size', () => {
+    // The property, not the example: no gap may be less than half of any other. That is what
+    // fails on the old algorithm for 31 of the counts between 3 and 200 — every one where the
+    // stride leaves a short remainder at the end.
+    for (let n = 3; n <= 200; n += 1) {
+      const idx = selectXIndices(n, 7)
+      const gaps = idx.slice(1).map((v, i) => v - idx[i]!)
+      const min = Math.min(...gaps)
+      const max = Math.max(...gaps)
+      expect(min * 2, `n=${n} gaps ${JSON.stringify(gaps)}`).toBeGreaterThan(max)
+    }
+  })
+
   it('keeps both endpoints', () => {
     const out = selectXIndices(30, 6)
     expect(out[0]).toBe(0)

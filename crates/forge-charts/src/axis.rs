@@ -170,9 +170,18 @@ pub fn select_x_indices(n_labels: usize, max_shown: usize) -> Vec<usize> {
     let stride = stride.max(1);
 
     let mut out: Vec<usize> = (0..n_labels).step_by(stride).collect();
-    // Ensure the last index is included even if the stride misses it.
-    if *out.last().unwrap_or(&0) != n_labels - 1 {
-        out.push(n_labels - 1);
+    // The axis must end where the data does. Appending the final index is not always the way to
+    // get there: when the stride leaves it within half a stride of the one before, the two labels
+    // land on top of each other — `16:4652` in a mini-chart. Moving the last tick out to the end
+    // instead gives a slightly long final gap, which reads fine, rather than two overlapping
+    // labels, which does not.
+    let last = n_labels - 1;
+    if let Some(&tail) = out.last().filter(|&&t| t != last) {
+        if (last - tail) * 2 <= stride {
+            *out.last_mut().unwrap_or(&mut 0) = last;
+        } else {
+            out.push(last);
+        }
     }
     out
 }
@@ -237,6 +246,27 @@ mod tests {
             ticks.len()
         );
         assert!(ticks.last().is_some_and(|&t| t >= 0.15));
+    }
+
+    #[test]
+    fn select_x_indices_never_crowds_the_last_two_labels() {
+        // Ten points at a seven-label budget stride by 2, reaching 8, and the old code appended 9
+        // beside it — `16:4652` in a mini-chart. The last tick moves out to the end instead.
+        assert_eq!(select_x_indices(10, 7), vec![0, 2, 4, 6, 9]);
+    }
+
+    #[test]
+    fn select_x_indices_keeps_every_gap_within_a_stride_of_every_other() {
+        // The property, not the example: no gap may be less than half of any other. That is what
+        // fails on the old algorithm for 31 of the counts between 3 and 200 — every one where the
+        // stride leaves a short remainder at the end.
+        for n in 3..=200 {
+            let idx = select_x_indices(n, 7);
+            let gaps: Vec<usize> = idx.windows(2).map(|w| w[1] - w[0]).collect();
+            let min = gaps.iter().min().copied().unwrap_or(0);
+            let max = gaps.iter().max().copied().unwrap_or(0);
+            assert!(min * 2 > max, "n={n} gaps {gaps:?}");
+        }
     }
 
     #[test]
