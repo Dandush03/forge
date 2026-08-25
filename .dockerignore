@@ -1,0 +1,13 @@
+# What never needs to reach the build.
+#
+# `target/` is the important one: it is gigabytes on this machine, and sending it as
+# build context is both slow and useless — the builder compiles into its own cache
+# mount, and a host `target/` built on macOS is the wrong platform anyway.
+target
+node_modules
+**/node_modules
+**/dist
+.git
+.claude
+test-results
+playwright-report
