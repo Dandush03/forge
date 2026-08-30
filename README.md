@@ -300,7 +300,7 @@ dependency graph, so enabling both links two crypto backends into one binary. A
 service already on aws-lc-rs turns the defaults off:
 
 ```toml
-forge-jobs = { version = "0.3.6", default-features = false, features = ["postgres", "tls-rustls-aws-lc-rs"] }
+forge-jobs = { version = "0.3.7", default-features = false, features = ["postgres", "tls-rustls-aws-lc-rs"] }
 ```
 
 Defaults are unchanged from 0.3.2: `sqlite` + `tls-rustls-ring` is exactly what

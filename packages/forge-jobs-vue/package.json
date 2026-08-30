@@ -1,6 +1,6 @@
 {
   "name": "@dandush03/jobs-vue",
-  "version": "0.3.6",
+  "version": "0.3.7",
   "description": "Reusable Vue 3 panel for the forge-jobs queue \u2014 overview, timeline, per-queue charts, cron, scheduled jobs, dead-letter inspector. The Vue counterpart of the forge-jobs-ui Leptos crate.",
   "license": "MIT OR Apache-2.0",
   "repository": {
