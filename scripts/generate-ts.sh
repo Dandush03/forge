@@ -27,8 +27,14 @@ rm -rf "$out"
 # exports the ones it owns.
 # Output is kept on failure. Swallowing it turns "the DTOs no longer compile" into
 # a silent nonzero exit, and the whole point of this script is to say what broke.
+# `--lib` is load-bearing, not tidiness. Without it `cargo test` builds and runs
+# every integration binary in the crate too, and `postgres_storage_smoke` boots a
+# Postgres through testcontainers on startup — so regenerating a TypeScript file
+# waited on a Docker image pull, for minutes, with this script's captured output
+# hiding the reason. ts-rs writes its `export_bindings_*` tests into the lib, so
+# the lib is the whole job: 10 tests, ~0.1s, no daemon required.
 for crate in forge-jobs forge-jobs-api; do
-  if ! log=$(cargo test -q -p "$crate" --features ts export_bindings 2>&1); then
+  if ! log=$(cargo test -q -p "$crate" --features ts --lib export_bindings 2>&1); then
     echo "generating bindings for $crate failed:" >&2
     echo "$log" >&2
     exit 1
