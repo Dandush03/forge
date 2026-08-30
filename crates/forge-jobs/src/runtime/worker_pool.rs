@@ -169,8 +169,13 @@ impl WorkerPoolHandler {
     /// # Errors
     ///
     /// Returns a message if `argv` is empty or a child fails to spawn.
+    // Both names for one judgement: clippy 1.98 split the impl-method half of
+    // `unused_async` out into `unused_async_trait_impl`, and this site moved with
+    // it. The older name stays so the decision survives a toolchain either side
+    // of that split.
     #[allow(
         clippy::unused_async,
+        clippy::unused_async_trait_impl,
         reason = "process-spawning constructor — kept async for a future readiness handshake and so callers needn't change if spawn gains awaits"
     )]
     pub async fn spawn(config: WorkerPoolConfig) -> Result<Self, String> {
