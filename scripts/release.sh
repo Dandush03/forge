@@ -194,6 +194,21 @@ fi
 npm_user=$(npm whoami 2>/dev/null) || die "npm is not authenticated (npm login)"
 say "authenticated: gh ok, cargo token ok, npm as $npm_user"
 
+# Whether npm will demand a second factor, asked here rather than discovered at
+# the npm step — which is after crates.io has irreversibly taken the version.
+# That is not a hypothetical ordering: 0.3.6 went out with all four crates
+# published and both packages not, because the OTP requirement surfaced between
+# the two halves.
+tfa=$(npm profile get --json 2>/dev/null | grep -o '"mode": *"[^"]*"' | head -1 | sed 's/.*"\([^"]*\)"$/\1/')
+if [ "$tfa" = "auth-and-writes" ] && [ -z "$otp" ]; then
+  if [ -t 1 ]; then
+    say "npm wants two-factor on publish: expect one approval per package (2), and"
+    say "note the browser flow times out in about two minutes per prompt"
+  else
+    die "npm wants two-factor on publish and this shell has no terminal to ask on. Pass --otp CODE, or run this from an interactive terminal. Refusing to start, because crates.io would publish first and npm would then stop halfway."
+  fi
+fi
+
 # ── which version are we shipping ────────────────────────────────────
 # Deliberately loud. The number is the one irreversible decision in a release
 # and it gets made exactly once, here — so this prints what the tree carries,
