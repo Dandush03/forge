@@ -1,0 +1,26 @@
+# The toolchain this workspace is built and linted with — in CI and locally.
+#
+# WHY IT IS PINNED. `[workspace.lints]` denies clippy's pedantic and nursery
+# groups, and CI adds `RUSTFLAGS: -D warnings` on top. Every new lint in those
+# groups is therefore a build failure on the day it reaches stable, with no
+# commit of ours involved. That is not hypothetical: 1.98 split
+# `unused_async_trait_impl` out of `unused_async`, and main went red for eight
+# days across four release commits (0.3.3 through 0.3.6) while every local
+# `cargo clippy` still passed, because local was a release behind.
+#
+# Pinned, a new lint arrives when this line is bumped — as a change that fixes
+# it, reviewed on its own — instead of landing on whatever unrelated push comes
+# first. `.github/workflows/ci.yml` installs this same version; this file is
+# what actually selects it, in CI too, because a toolchain file overrides
+# `rustup default`.
+#
+# To bump: change `channel`, run the Contributing block in README.md (clippy for
+# the workspace, for `-p forge-jobs --features postgres`, and for the two
+# wasm32 crates), fix what the new release has to say, and commit it together.
+#
+# This is not the MSRV. The crates promise `rust-version = "1.92"` to consumers
+# and nothing here relaxes that — this is only what we lint with.
+[toolchain]
+channel = "1.98.0"
+components = ["clippy", "rustfmt"]
+targets = ["wasm32-unknown-unknown"]

@@ -385,6 +385,12 @@ its `Cargo.toml` `[lints]` (inherits from the workspace's
 `workspace.lints` — `clippy::pedantic + nursery`, `unsafe_code = "deny"`,
 `unwrap_used = "deny"`).
 
+Because those groups are denied, the lint toolchain is pinned in
+`rust-toolchain.toml` and rustup will install it for you on the first cargo
+command — so `cargo clippy` says here exactly what it says in CI, and a new
+stable release lands as a deliberate bump rather than a red main. It is not the
+MSRV; consumers still only need the `rust-version` each crate declares.
+
 Before opening a PR:
 
 ```
