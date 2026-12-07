@@ -94,7 +94,14 @@ else; regions never exchange rows.
   statement, heartbeats every held job in one statement, and deletes the
   delivered ones together in one statement guarded by ownership, overlapped
   with the next claim. A failed delivery is rescheduled on its own, as
-  before.
+  before. Claims resume after the last row the process claimed, so they do
+  not walk the index entries of rows already delivered (which stay until
+  vacuum); a claim from the head of the queue still runs at least every
+  200 ms, so a row that committed late, a higher-priority row, or one
+  skipped under another instance's lock waits at most that much longer.
+  When the destination answers faster than a claim takes, the worker waits
+  (up to one claim's time) for a full batch of free slots instead of
+  claiming for the first slot that frees.
 
 ## Run
 

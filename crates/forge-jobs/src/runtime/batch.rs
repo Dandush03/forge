@@ -22,14 +22,15 @@
 //!
 //! Two things keep the claims few and cheap under a backlog:
 //!
-//! - **Claims resume after the last row this process claimed**
-//!   ([`crate::JobQueue::claim_batch_after`]), so they skip the head of the
-//!   claim index, where the entries of rows already claimed and deleted
-//!   pile up until vacuum. A full claim from the head runs at least every
-//!   [`FULL_SCAN_EVERY`] (and whenever there is no position yet), so a row
-//!   that committed late with an earlier `scheduled_at`, a higher-priority
-//!   row, or one skipped under another claim's lock waits at most that much
-//!   longer.
+//! - **Claims resume near the last row this process claimed**
+//!   ([`crate::JobQueue::claim_batch_after`], from [`CURSOR_MARGIN`] before
+//!   it), so they skip the head of the claim index, where the entries of
+//!   rows already claimed and deleted pile up until vacuum. A full claim
+//!   from the head runs at least every [`FULL_SCAN_EVERY`] (and whenever
+//!   there is no position yet), and keeps running as long as it finds rows
+//!   behind the scan start, so a row that committed late with an earlier
+//!   `scheduled_at`, a higher-priority row, or one skipped under another
+//!   claim's lock is claimed within about that time, oldest first.
 //! - **A claim takes a full batch when jobs are quick.** While the last
 //!   claim came back full, jobs are still running and they usually take
 //!   less time than a claim, a worker with fewer free slots than a batch
@@ -86,6 +87,10 @@ fn smooth(into: Duration, sample: Duration) -> Duration {
 /// order) of one queue in one process.
 pub(super) const FULL_SCAN_EVERY: Duration = Duration::from_millis(200);
 
+/// How far before the cursor (in `scheduled_at`) a claim after it starts
+/// scanning.
+pub(super) const CURSOR_MARGIN: chrono::TimeDelta = chrono::TimeDelta::milliseconds(250);
+
 /// Longest a worker waits for more of its jobs to finish before a claim
 /// smaller than a batch.
 pub(super) const LINGER_MAX: Duration = Duration::from_millis(5);
@@ -96,18 +101,22 @@ pub(super) const LINGER_MAX: Duration = Duration::from_millis(5);
 pub(super) struct ClaimCursor {
     after: Option<ClaimPosition>,
     full_at: Option<Instant>,
+    /// The last full claim found rows behind the cursor's scan start:
+    /// claim from the head until one does not.
+    lagging: bool,
 }
 
 impl ClaimCursor {
-    /// Where the next claim starts: after the cursor, or (`None`) from the
-    /// head when there is no position yet or the last full claim is
-    /// [`FULL_SCAN_EVERY`] old. Choosing a full claim restarts that clock.
+    /// Where the next claim starts scanning: [`CURSOR_MARGIN`] before the
+    /// cursor, or (`None`) from the head when there is no position yet, the
+    /// last full claim is [`FULL_SCAN_EVERY`] old, or it found rows behind
+    /// the scan start. Choosing a full claim restarts that clock.
     fn next_claim(&mut self, now: Instant) -> Option<ClaimPosition> {
         let fresh = self
             .full_at
             .is_some_and(|at| now.saturating_duration_since(at) < FULL_SCAN_EVERY);
         match &self.after {
-            Some(after) if fresh => Some(after.clone()),
+            Some(after) if fresh && !self.lagging => Some(scan_start(after)),
             _ => {
                 self.full_at = Some(now);
                 None
@@ -115,21 +124,35 @@ impl ClaimCursor {
         }
     }
 
-    /// Move the cursor up to `claimed`'s last row, never back.
-    fn advance(&mut self, claimed: &[JobRecord]) {
-        if let Some(last) = claimed.last() {
-            self.advance_to(ClaimPosition::of(last));
-        }
+    /// Record what a claim returned: whether a full claim (`full`) found
+    /// rows behind the scan start, and move the cursor up to the last
+    /// claimed row, never back.
+    fn advance(&mut self, claimed: &[JobRecord], full: bool) {
+        let positions: Vec<ClaimPosition> = claimed.iter().map(ClaimPosition::of).collect();
+        self.record(&positions, full);
     }
 
-    fn advance_to(&mut self, position: ClaimPosition) {
-        if self
-            .after
-            .as_ref()
-            .is_none_or(|after| position.is_after(after))
-        {
-            self.after = Some(position);
+    fn record(&mut self, claimed: &[ClaimPosition], full: bool) {
+        if full {
+            let start = self.after.as_ref().map(scan_start);
+            self.lagging = start.is_some_and(|start| claimed.iter().any(|p| !p.is_after(&start)));
         }
+        if let Some(last) = claimed.last()
+            && self.after.as_ref().is_none_or(|after| last.is_after(after))
+        {
+            self.after = Some(last.clone());
+        }
+    }
+}
+
+/// Where a scan after `after` starts: [`CURSOR_MARGIN`] earlier, so rows
+/// of a commit that landed just after the claim that moved the cursor
+/// (concurrent ingress commits finish out of order) are still seen.
+fn scan_start(after: &ClaimPosition) -> ClaimPosition {
+    ClaimPosition {
+        priority: after.priority,
+        scheduled_at: after.scheduled_at - CURSOR_MARGIN,
+        id: JobId::new(""),
     }
 }
 
@@ -319,6 +342,7 @@ async fn claim(
     want: usize,
 ) -> crate::storage::Result<Vec<JobRecord>> {
     let after = lock_cursor(env).next_claim(Instant::now());
+    let full = after.is_none();
     let jobs = match &after {
         Some(after) => {
             env.storage
@@ -333,7 +357,7 @@ async fn claim(
                 .await?
         }
     };
-    lock_cursor(env).advance(&jobs);
+    lock_cursor(env).advance(&jobs, full);
     Ok(jobs)
 }
 
@@ -533,19 +557,24 @@ mod tests {
     }
 
     #[test]
-    fn the_first_claim_is_full_then_claims_resume_after_the_cursor() {
+    fn the_first_claim_is_full_then_claims_resume_near_the_cursor() {
         let mut cursor = ClaimCursor::default();
         let t0 = Instant::now();
         assert_eq!(cursor.next_claim(t0), None, "no position yet: full");
-        cursor.advance_to(at(0, 5, "e"));
-        assert_eq!(cursor.next_claim(t0), Some(at(0, 5, "e")));
+        cursor.record(&[at(0, 4, "d"), at(0, 5, "e")], true);
+        let start = scan_start(&at(0, 5, "e"));
+        assert_eq!(
+            start.scheduled_at,
+            at(0, 5, "e").scheduled_at - CURSOR_MARGIN
+        );
+        assert_eq!(cursor.next_claim(t0), Some(start.clone()));
         assert_eq!(
             cursor.next_claim(
                 t0 + FULL_SCAN_EVERY
                     .checked_sub(Duration::from_millis(1))
                     .unwrap()
             ),
-            Some(at(0, 5, "e"))
+            Some(start)
         );
     }
 
@@ -554,27 +583,48 @@ mod tests {
         let mut cursor = ClaimCursor::default();
         let t0 = Instant::now();
         assert_eq!(cursor.next_claim(t0), None);
-        cursor.advance_to(at(0, 5, "e"));
+        cursor.record(&[at(0, 5, "e")], true);
         let t1 = t0 + FULL_SCAN_EVERY;
         assert_eq!(cursor.next_claim(t1), None, "interval passed: full");
+        cursor.record(&[at(0, 6, "f")], true);
         assert_eq!(
             cursor.next_claim(t1 + Duration::from_millis(1)),
-            Some(at(0, 5, "e")),
+            Some(scan_start(&at(0, 6, "f"))),
             "the full claim restarted the clock"
         );
     }
 
     #[test]
-    fn the_cursor_never_moves_back() {
+    fn full_claims_continue_while_they_find_rows_behind_the_cursor() {
         let mut cursor = ClaimCursor::default();
-        cursor.advance_to(at(0, 5, "e"));
-        // A full claim that found a late row before the cursor.
-        cursor.advance_to(at(0, 2, "b"));
         let t0 = Instant::now();
         let _ = cursor.next_claim(t0);
-        assert_eq!(cursor.next_claim(t0), Some(at(0, 5, "e")));
-        cursor.advance_to(at(0, 7, "g"));
-        assert_eq!(cursor.next_claim(t0), Some(at(0, 7, "g")));
+        cursor.record(&[at(0, 50, "x")], true);
+        let t1 = t0 + FULL_SCAN_EVERY;
+        assert_eq!(cursor.next_claim(t1), None);
+        // Stragglers well behind the cursor: the next claim is full too.
+        cursor.record(&[at(0, 10, "b"), at(0, 11, "c")], true);
+        assert_eq!(cursor.next_claim(t1), None, "still lagging");
+        // Nothing behind any more: back to the cursor.
+        cursor.record(&[at(0, 51, "y")], true);
+        assert_eq!(cursor.next_claim(t1), Some(scan_start(&at(0, 51, "y"))));
+        // A row inside the margin is not lag.
+        let t2 = t1 + FULL_SCAN_EVERY;
+        assert_eq!(cursor.next_claim(t2), None);
+        cursor.record(&[at(0, 51, "w")], true);
+        assert!(cursor.next_claim(t2).is_some());
+    }
+
+    #[test]
+    fn the_cursor_never_moves_back() {
+        let mut cursor = ClaimCursor::default();
+        cursor.record(&[at(0, 5, "e")], false);
+        cursor.record(&[at(0, 2, "b")], false);
+        let t0 = Instant::now();
+        let _ = cursor.next_claim(t0);
+        assert_eq!(cursor.next_claim(t0), Some(scan_start(&at(0, 5, "e"))));
+        cursor.record(&[at(0, 7, "g")], false);
+        assert_eq!(cursor.next_claim(t0), Some(scan_start(&at(0, 7, "g"))));
     }
 
     #[test]
