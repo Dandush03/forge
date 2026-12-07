@@ -21,7 +21,7 @@ use tokio_util::sync::CancellationToken;
 use super::routing::Router;
 use crate::storage::Storage;
 use crate::storage::error::Result;
-use crate::storage::types::{EnqueueOutcome, EnqueueRequest, JobId};
+use crate::storage::types::{EnqueueOutcome, EnqueueRequest, JobId, JobRecord};
 
 /// Implementations are registered in a [`HandlerRegistry`] keyed by
 /// their [`JobHandler::kind`].
@@ -34,6 +34,15 @@ pub trait JobHandler: Send + Sync + 'static {
     /// the row terminal-success; the other variants are described in
     /// the enum doc-comments.
     async fn run(&self, ctx: JobCtx<'_>, payload: serde_json::Value) -> JobOutcome;
+
+    /// What the runtime calls for each claimed job, with the row as the
+    /// claim returned it (queue, `attempts` already counting this attempt,
+    /// payload, …). The default runs [`Self::run`] with a copy of the
+    /// payload; override it to read the row's other fields without a
+    /// [`crate::JobQueue::get_job`] round trip.
+    async fn run_claimed(&self, ctx: JobCtx<'_>, job: &JobRecord) -> JobOutcome {
+        self.run(ctx, job.payload.clone()).await
+    }
 }
 
 /// What happened when a handler ran. The runtime maps this to a

@@ -1561,3 +1561,34 @@ async fn claim_next_clears_stale_cancel_flag_from_previous_attempt() {
         "claim_next must clear cancel_requested_at from previous attempts"
     );
 }
+
+#[tokio::test]
+async fn batched_claim_heartbeat_and_delete_default_to_the_single_row_calls() {
+    let s = fresh().await;
+    let mut ids = Vec::new();
+    for n in 0..4 {
+        let req = EnqueueRequest::new("k", json!({ "n": n })).on_queue("gh");
+        ids.push(s.enqueue(req).await.unwrap().id().clone());
+    }
+    let held = s.claim_batch("gh", "w-0", 3).await.unwrap();
+    assert_eq!(
+        held.iter().map(|j| j.id.clone()).collect::<Vec<_>>(),
+        ids[..3]
+    );
+    assert!(held.iter().all(|j| j.attempts == 1
+        && j.status == JobStatus::InProgress
+        && j.process_id.as_deref() == Some("w-0")));
+    let statuses = s
+        .heartbeat_jobs(&[ids[0].clone(), ids[3].clone()], "w-0")
+        .await
+        .unwrap();
+    assert_eq!(statuses, [HeartbeatStatus::Active, HeartbeatStatus::Lost]);
+
+    s.finalize_delete_batch(&ids[..3], "w-9").await.unwrap();
+    assert!(s.get_job(&ids[0]).await.unwrap().is_some(), "owner-guarded");
+    s.finalize_delete_batch(&ids[..3], "w-0").await.unwrap();
+    for id in &ids[..3] {
+        assert!(s.get_job(id).await.unwrap().is_none());
+    }
+    assert_eq!(s.claim_batch("gh", "w-1", 10).await.unwrap().len(), 1);
+}

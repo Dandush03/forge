@@ -43,8 +43,8 @@ use forge_jobs::PostgresStorage;
 use forge_jobs::QueuePolicy;
 use forge_jobs::TimelineEventType;
 use forge_jobs::storage::{
-    CronStorage, DeleteOutcome, EnqueueOutcome, EnqueueRequest, FinalizeOutcome, JobQueue,
-    JobStatus, NewCronSchedule, ProcessRegistry, QueueConfig,
+    CronStorage, DeleteOutcome, EnqueueOutcome, EnqueueRequest, FinalizeOutcome, HeartbeatStatus,
+    JobQueue, JobStatus, NewCronSchedule, ProcessRegistry, QueueConfig,
 };
 use serde_json::json;
 use sqlx::postgres::PgPoolOptions;
@@ -965,4 +965,280 @@ async fn policy_never_dead_is_exempt_from_superseded_sweep() {
     assert_eq!(relay.status, JobStatus::Failed, "never-dead row untouched");
     let plain = b.storage.get_job(&failed[1]).await.unwrap().unwrap();
     assert_eq!(plain.status, JobStatus::Dead, "default queue unchanged");
+}
+
+// ── Batched enqueue, claim, heartbeat and delete ─────────────────────
+
+#[tokio::test]
+async fn enqueue_bulk_is_all_or_nothing_and_keeps_order() {
+    let b = bootstrap().await;
+    let req = |n: u32| EnqueueRequest::new("k", json!({ "n": n })).on_queue("bulk");
+    // jsonb refuses a NUL character, so the fourth row fails inside the
+    // statement after the first three were written: none may remain.
+    let poisoned = EnqueueRequest::new("k", json!({ "s": "\u{0}" })).on_queue("bulk");
+    let err = b
+        .storage
+        .enqueue_bulk(vec![req(1), req(2), req(3), poisoned])
+        .await;
+    assert!(err.is_err(), "a failing row fails the whole batch");
+    assert_eq!(b.storage.count_by_status("bulk").await.unwrap().pending, 0);
+
+    let outcomes = b
+        .storage
+        .enqueue_bulk(vec![req(1), req(2), req(3)])
+        .await
+        .unwrap();
+    assert_eq!(outcomes.len(), 3);
+    assert!(
+        outcomes
+            .iter()
+            .all(|o| matches!(o, EnqueueOutcome::Enqueued(_)))
+    );
+    let claimed = b.storage.claim_batch("bulk", "w-0", 10).await.unwrap();
+    let ns: Vec<_> = claimed.iter().map(|j| j.payload["n"].clone()).collect();
+    assert_eq!(ns, [json!(1), json!(2), json!(3)], "FIFO, input order");
+    let ids: Vec<_> = claimed.iter().map(|j| j.id.clone()).collect();
+    let returned: Vec<_> = outcomes.iter().map(|o| o.id().clone()).collect();
+    assert_eq!(ids, returned);
+}
+
+#[tokio::test]
+async fn enqueue_bulk_wakes_the_queue_once_committed() {
+    let b = bootstrap().await;
+    let waiter = {
+        let s = b.storage.clone();
+        tokio::spawn(async move { s.wait_for_work("bulk", Duration::from_secs(10)).await })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    b.storage
+        .enqueue_bulk(vec![
+            EnqueueRequest::new("k", json!({})).on_queue("bulk"),
+            EnqueueRequest::new("k", json!({})).on_queue("bulk"),
+        ])
+        .await
+        .unwrap();
+    assert!(waiter.await.unwrap().unwrap(), "woken by the bulk insert");
+}
+
+#[tokio::test]
+async fn claim_batch_takes_up_to_max_in_claim_order_with_ownership() {
+    let b = bootstrap().await;
+    let mut ids = Vec::new();
+    for n in 0..5 {
+        let req = EnqueueRequest::new("k", json!({ "n": n })).on_queue("gh");
+        ids.push(b.storage.enqueue(req).await.unwrap().id().clone());
+    }
+    assert!(
+        b.storage
+            .claim_batch("gh", "w-0", 0)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let first = b.storage.claim_batch("gh", "w-0", 3).await.unwrap();
+    assert_eq!(
+        first.iter().map(|j| j.id.clone()).collect::<Vec<_>>(),
+        ids[..3]
+    );
+    for job in &first {
+        assert_eq!(job.status, JobStatus::InProgress);
+        assert_eq!(job.process_id.as_deref(), Some("w-0"));
+        assert_eq!(job.attempts, 1);
+        assert!(job.heartbeat_at.is_some() && job.started_at.is_some());
+    }
+    let rest = b.storage.claim_batch("gh", "w-1", 10).await.unwrap();
+    assert_eq!(
+        rest.iter().map(|j| j.id.clone()).collect::<Vec<_>>(),
+        ids[3..]
+    );
+    assert!(rest.iter().all(|j| j.process_id.as_deref() == Some("w-1")));
+    assert!(
+        b.storage
+            .claim_batch("gh", "w-2", 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    // A retry counts its attempt like `claim_next` does.
+    b.storage
+        .finalize(
+            &ids[0],
+            Some("w-0"),
+            FinalizeOutcome::Failed {
+                retry_after: Duration::ZERO,
+                message: "x".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let again = b.storage.claim_batch("gh", "w-2", 10).await.unwrap();
+    assert_eq!(again.len(), 1);
+    assert_eq!(again[0].id, ids[0]);
+    assert_eq!(again[0].attempts, 2);
+}
+
+#[tokio::test]
+async fn claim_batch_never_takes_two_rows_of_one_dedupe_key() {
+    let b = bootstrap().await;
+    let keyed = || {
+        EnqueueRequest::new("k", json!({}))
+            .on_queue("gh")
+            .with_dedupe_key("same")
+    };
+    let failed = |s: Arc<PostgresStorage>, id: forge_jobs::JobId| async move {
+        s.finalize(
+            &id,
+            Some("w-0"),
+            FinalizeOutcome::Failed {
+                retry_after: Duration::ZERO,
+                message: "x".into(),
+            },
+        )
+        .await
+        .unwrap();
+    };
+    // Two `failed` rows sharing a key (a retry is not active, so the key
+    // can be enqueued again while it waits).
+    let a = enqueue_claim(&b.storage, "gh", keyed(), "w-0").await;
+    failed(b.storage.clone(), a.clone()).await;
+    let c = enqueue_claim(&b.storage, "gh", keyed(), "w-0").await;
+    failed(b.storage.clone(), c.clone()).await;
+    let plain = b
+        .storage
+        .enqueue(EnqueueRequest::new("k", json!({})).on_queue("gh"))
+        .await
+        .unwrap()
+        .id()
+        .clone();
+
+    let claimed = b.storage.claim_batch("gh", "w-1", 10).await.unwrap();
+    let got: Vec<_> = claimed.iter().map(|j| j.id.clone()).collect();
+    assert_eq!(got, [a, plain], "the oldest keyed row and the plain one");
+}
+
+#[tokio::test]
+async fn a_crashed_batch_is_revived_whole_and_its_stale_owner_cannot_delete() {
+    let b = bootstrap().await;
+    for n in 0..4 {
+        b.storage
+            .enqueue(EnqueueRequest::new("k", json!({ "n": n })).on_queue("plain"))
+            .await
+            .unwrap();
+    }
+    let held = b.storage.claim_batch("plain", "w-0", 4).await.unwrap();
+    assert_eq!(held.len(), 4);
+    let ids: Vec<_> = held.iter().map(|j| j.id.clone()).collect();
+
+    // w-0 dies holding all four: every heartbeat goes stale.
+    let revived = b
+        .storage
+        .revive_stale(Utc::now() + chrono::Duration::hours(1))
+        .await
+        .unwrap();
+    assert_eq!(revived, 4);
+    for id in &ids {
+        let row = b.storage.get_job(id).await.unwrap().unwrap();
+        assert_eq!(row.status, JobStatus::Failed);
+        assert_eq!(row.process_id, None);
+        assert_eq!(row.attempts, 1);
+        assert_eq!(
+            row.last_error.as_deref(),
+            Some("reaped after stale heartbeat")
+        );
+    }
+
+    let again = b.storage.claim_batch("plain", "w-1", 10).await.unwrap();
+    assert_eq!(again.len(), 4);
+    assert!(again.iter().all(|j| j.attempts == 2));
+
+    b.storage.finalize_delete_batch(&ids, "w-0").await.unwrap();
+    assert_eq!(
+        b.storage
+            .count_by_status("plain")
+            .await
+            .unwrap()
+            .in_progress,
+        4,
+        "the stale owner deletes nothing"
+    );
+    b.storage.finalize_delete_batch(&ids, "w-1").await.unwrap();
+    for id in &ids {
+        assert!(b.storage.get_job(id).await.unwrap().is_none());
+    }
+}
+
+#[tokio::test]
+async fn heartbeat_jobs_reports_each_row_in_order() {
+    let b = bootstrap().await;
+    for _ in 0..3 {
+        b.storage
+            .enqueue(EnqueueRequest::new("k", json!({})).on_queue("gh"))
+            .await
+            .unwrap();
+    }
+    let held = b.storage.claim_batch("gh", "w-0", 3).await.unwrap();
+    let ids: Vec<_> = held.iter().map(|j| j.id.clone()).collect();
+    // ids[1]: a cancel is requested; ids[2]: deleted outright (gone).
+    assert_eq!(
+        b.storage.delete(&ids[1]).await.unwrap(),
+        DeleteOutcome::CancelRequested
+    );
+    b.storage
+        .finalize(&ids[2], Some("w-0"), FinalizeOutcome::DoneAndDelete)
+        .await
+        .unwrap();
+    let before = b.storage.get_job(&ids[0]).await.unwrap().unwrap();
+
+    let statuses = b.storage.heartbeat_jobs(&ids, "w-0").await.unwrap();
+    assert_eq!(
+        statuses,
+        [
+            HeartbeatStatus::Active,
+            HeartbeatStatus::CancelRequested,
+            HeartbeatStatus::Lost,
+        ]
+    );
+    let after = b.storage.get_job(&ids[0]).await.unwrap().unwrap();
+    assert!(after.heartbeat_at > before.heartbeat_at, "heartbeat moved");
+    assert_eq!(
+        b.storage.heartbeat_jobs(&ids[..1], "w-9").await.unwrap(),
+        [HeartbeatStatus::Lost],
+        "another process owns nothing"
+    );
+    assert!(
+        b.storage
+            .heartbeat_jobs(&[], "w-0")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn finalize_delete_batch_removes_rows_and_their_events() {
+    let b = bootstrap().await;
+    for _ in 0..3 {
+        b.storage
+            .enqueue(EnqueueRequest::new("k", json!({})).on_queue("relay"))
+            .await
+            .unwrap();
+    }
+    let held = b.storage.claim_batch("relay", "w-0", 3).await.unwrap();
+    let ids: Vec<_> = held.iter().map(|j| j.id.clone()).collect();
+    // Recorded before the policy existed: 3 × enqueued + 3 × started.
+    assert_eq!(recent_events(&b.storage).await.len(), 6);
+    b.storage
+        .set_queue_policy("relay", QueuePolicy::new().delete_on_success())
+        .unwrap();
+
+    b.storage.finalize_delete_batch(&ids, "w-0").await.unwrap();
+    for id in &ids {
+        assert!(b.storage.get_job(id).await.unwrap().is_none());
+    }
+    assert!(
+        recent_events(&b.storage).await.is_empty(),
+        "the jobs' timeline rows went with them"
+    );
+    let counts = b.storage.count_by_status("relay").await.unwrap();
+    assert_eq!((counts.pending, counts.in_progress, counts.done), (0, 0, 0));
 }

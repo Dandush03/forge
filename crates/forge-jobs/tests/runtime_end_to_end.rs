@@ -337,3 +337,147 @@ async fn retry_after_defers_only_that_job() {
     assert!(queue.throttled_until.is_none(), "queue not cooled down");
     assert_eq!(queue.throttle_attempts, 0);
 }
+
+// ── Batched worker (`with_claim_batch`) ──────────────────────────────
+
+const GAUGED_KIND: &str = "test_gauged";
+
+/// Sleeps `sleep_ms`, recording how many jobs run at once; `{"fail":
+/// true}` → `Failed`; `{"wait_cancel": true}` → runs until cancelled.
+#[derive(Debug, Default)]
+struct Gauge {
+    running: std::sync::atomic::AtomicUsize,
+    peak: std::sync::atomic::AtomicUsize,
+}
+
+#[derive(Debug)]
+struct GaugedHandler(Arc<Gauge>);
+
+#[async_trait]
+impl JobHandler for GaugedHandler {
+    fn kind(&self) -> &'static str {
+        GAUGED_KIND
+    }
+
+    async fn run(&self, ctx: JobCtx<'_>, payload: serde_json::Value) -> JobOutcome {
+        use std::sync::atomic::Ordering;
+        let now = self.0.running.fetch_add(1, Ordering::SeqCst) + 1;
+        self.0.peak.fetch_max(now, Ordering::SeqCst);
+        if payload["wait_cancel"].as_bool() == Some(true) {
+            ctx.cancel.cancelled().await;
+        } else {
+            tokio::time::sleep(Duration::from_millis(
+                payload["sleep_ms"].as_u64().unwrap_or(0),
+            ))
+            .await;
+        }
+        self.0.running.fetch_sub(1, Ordering::SeqCst);
+        if payload["fail"].as_bool() == Some(true) || ctx.cancel.is_cancelled() {
+            JobOutcome::Failed("upstream unavailable".to_owned())
+        } else {
+            JobOutcome::Done
+        }
+    }
+}
+
+async fn batched_runtime(
+    storage: &JobStorage,
+    workers: i32,
+    max_claim: usize,
+) -> (QueueRuntime, Arc<Gauge>) {
+    storage
+        .config
+        .ensure_queue("relay", workers)
+        .await
+        .expect("ensure_queue");
+    storage
+        .config
+        .set_max_workers("relay", workers)
+        .await
+        .expect("set_max_workers");
+    let gauge = Arc::new(Gauge::default());
+    let mut handlers = HandlerRegistry::new();
+    handlers.register(GaugedHandler(gauge.clone()));
+    let runtime = QueueRuntime::new(storage.clone(), handlers, Arc::new(DefaultRouter))
+        .with_queues(["relay".to_owned()])
+        .with_claim_batch("relay", max_claim)
+        .with_queue_policy("relay", QueuePolicy::new().delete_on_success().never_dead())
+        .expect("with_queue_policy");
+    (runtime, gauge)
+}
+
+#[tokio::test]
+async fn batched_queue_keeps_its_concurrency_deletes_successes_and_keeps_failures() {
+    let storage = sqlite_storage().await;
+    let (runtime, gauge) = batched_runtime(&storage, 4, 3).await;
+    let mut ok = Vec::new();
+    for _ in 0..30 {
+        let req = EnqueueRequest::new(GAUGED_KIND, json!({ "sleep_ms": 20 })).on_queue("relay");
+        ok.push(runtime.enqueue(req).await.expect("enqueue").id().clone());
+    }
+    let failing = runtime
+        .enqueue(EnqueueRequest::new(GAUGED_KIND, json!({ "fail": true })).on_queue("relay"))
+        .await
+        .expect("enqueue")
+        .id()
+        .clone();
+    let handle = runtime.start().await.expect("start");
+
+    for id in &ok {
+        wait_for_row(&storage, id, "deletion on success", |row| row.is_none()).await;
+    }
+    wait_for_row(&storage, &failing, "a kept failure", |row| {
+        row.is_some_and(|r| r.status == JobStatus::Failed && r.process_id.is_none())
+    })
+    .await;
+    handle.shutdown_graceful(Duration::from_secs(5)).await;
+
+    let peak = gauge.peak.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        (2..=4).contains(&peak),
+        "in flight never above max_workers = 4 (and batched); peak {peak}"
+    );
+    let row = storage.jobs.get_job(&failing).await.unwrap().unwrap();
+    assert_eq!(row.last_error.as_deref(), Some("upstream unavailable"));
+    assert_eq!(row.attempts, 1);
+    storage.jobs.flush_event_buffer().await.expect("flush");
+    let events = storage
+        .jobs
+        .list_for_timeline(
+            Utc::now() - ChronoDuration::seconds(60),
+            Utc::now() + ChronoDuration::seconds(10),
+        )
+        .await
+        .expect("list_for_timeline");
+    assert!(events.is_empty(), "no per-job history survives: {events:?}");
+}
+
+#[tokio::test]
+async fn batched_queue_honours_an_in_process_cancel() {
+    let storage = sqlite_storage().await;
+    let (runtime, _gauge) = batched_runtime(&storage, 2, 8).await;
+    let job_id = runtime
+        .enqueue(EnqueueRequest::new(GAUGED_KIND, json!({ "wait_cancel": true })).on_queue("relay"))
+        .await
+        .expect("enqueue")
+        .id()
+        .clone();
+    let handle = runtime.start().await.expect("start");
+    wait_for_row(&storage, &job_id, "running", |row| {
+        row.is_some_and(|r| r.status == JobStatus::InProgress)
+    })
+    .await;
+    // The batched worker registers its jobs in the same cancel registry.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !handle.request_cancel(&job_id) {
+        assert!(std::time::Instant::now() < deadline, "job never registered");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    wait_for_row(&storage, &job_id, "dead by user cancel", |row| {
+        row.is_some_and(|r| r.status == JobStatus::Dead)
+    })
+    .await;
+    let row = storage.jobs.get_job(&job_id).await.unwrap().unwrap();
+    assert_eq!(row.last_error.as_deref(), Some("cancelled by user"));
+    handle.shutdown_graceful(Duration::from_secs(5)).await;
+}

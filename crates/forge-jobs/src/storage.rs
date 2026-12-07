@@ -202,6 +202,75 @@ pub trait JobQueue: Send + Sync + std::fmt::Debug {
     ///   owner holds it now.
     async fn heartbeat_job(&self, job_id: &JobId, process_id: &str) -> Result<HeartbeatStatus>;
 
+    // -------- batched claim / heartbeat / finalize (opt-in) --------
+
+    /// Claim up to `max` eligible jobs on `queue` for `process_id` at once.
+    ///
+    /// Same eligibility, ordering, ownership and attempt counting as
+    /// [`Self::claim_next`], applied to every returned row: each one is
+    /// now `in_progress`, owned by `process_id`, with `attempts`
+    /// incremented and a fresh `heartbeat_at`. Rows come back in claim
+    /// order (`priority`, `scheduled_at`, `id`). Rows sharing an active
+    /// `dedupe_key` are never claimed together. An empty vector means
+    /// nothing was eligible; `max == 0` claims nothing.
+    ///
+    /// The caller must heartbeat every returned row
+    /// ([`Self::heartbeat_jobs`]) and finalize each one. A crash holding
+    /// them leaves them `in_progress` until their heartbeats go stale and
+    /// [`Self::revive_stale`] revives every one.
+    ///
+    /// The default implementation calls [`Self::claim_next`] in a loop;
+    /// backends override it with a single statement.
+    #[must_use = "claim_batch has already transitioned the rows to in_progress; dropping the result strands the claims until the reaper revives them"]
+    async fn claim_batch(
+        &self,
+        queue: &str,
+        process_id: &str,
+        max: usize,
+    ) -> Result<Vec<JobRecord>> {
+        let mut out = Vec::new();
+        while out.len() < max {
+            match self.claim_next(queue, process_id).await? {
+                Some(job) => out.push(job),
+                None => break,
+            }
+        }
+        Ok(out)
+    }
+
+    /// [`Self::heartbeat_job`] for many rows owned by `process_id`: one
+    /// status per id, in the order given.
+    ///
+    /// The default implementation calls [`Self::heartbeat_job`] in a loop;
+    /// backends override it with a single statement.
+    async fn heartbeat_jobs(
+        &self,
+        job_ids: &[JobId],
+        process_id: &str,
+    ) -> Result<Vec<HeartbeatStatus>> {
+        let mut out = Vec::with_capacity(job_ids.len());
+        for id in job_ids {
+            out.push(self.heartbeat_job(id, process_id).await?);
+        }
+        Ok(out)
+    }
+
+    /// Finalize many succeeded jobs of a delete-on-success queue
+    /// ([`QueuePolicy::delete_on_success`]) at once: exactly
+    /// [`FinalizeOutcome::DoneAndDelete`] for each id under the ownership
+    /// guard of `owner`. A row no longer `in_progress` or no longer owned
+    /// by `owner` is left untouched, as in [`Self::finalize`].
+    ///
+    /// The default implementation calls [`Self::finalize`] in a loop;
+    /// backends override it with a single statement.
+    async fn finalize_delete_batch(&self, job_ids: &[JobId], owner: &str) -> Result<()> {
+        for id in job_ids {
+            self.finalize(id, Some(owner), FinalizeOutcome::DoneAndDelete)
+                .await?;
+        }
+        Ok(())
+    }
+
     /// Find `in_progress` rows whose `heartbeat_at` is older than
     /// `stale_before` and revive them as a `Failed` outcome (so
     /// backoff still applies). Returns the count of revived rows.

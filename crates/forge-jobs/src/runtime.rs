@@ -18,6 +18,7 @@
 //! uses an in-process `Notify`; Redis would use BLPOP; Postgres
 //! would use LISTEN/NOTIFY.
 
+mod batch;
 mod cmd_exec;
 mod cron;
 mod demo;
@@ -252,6 +253,10 @@ pub struct QueueRuntime {
     /// Explicit id segment override (`FORGE_WORKER_ID`, e.g. a k8s pod id).
     /// `None` → forge autogenerates a short id from `host_id` at `start()`.
     worker_id: Option<String>,
+    /// Queues run by the batched worker, with each one's claim cap (see
+    /// [`QueueRuntime::with_claim_batch`]). Every other queue keeps the
+    /// per-slot workers.
+    claim_batches: HashMap<String, usize>,
 }
 
 impl std::fmt::Debug for QueueRuntime {
@@ -284,6 +289,7 @@ impl QueueRuntime {
             worker_prefix: None,
             worker_version: None,
             worker_id: None,
+            claim_batches: HashMap::new(),
         }
     }
 
@@ -366,6 +372,29 @@ impl QueueRuntime {
         Ok(self)
     }
 
+    /// Run `queue` with the batched worker instead of the per-slot ones:
+    /// one worker per process keeps up to this process's share of the
+    /// queue's `max_workers` jobs in flight (the same concurrency), claims
+    /// up to `max_claim` jobs per statement when slots are free, heartbeats
+    /// every held job in one statement, and deletes the successes of a
+    /// delete-on-success queue together. See [`crate::JobQueue::claim_batch`].
+    ///
+    /// Handlers see no difference. What changes: the queue's process row is
+    /// one per process (`{queue}-batch-{host_id}`) rather than one per slot;
+    /// lowering the share or pausing the queue stops new claims but lets
+    /// running jobs finish instead of cancelling them; and a success is
+    /// deleted with the other completions of the same moment, so a crash
+    /// between a success and that delete can run the job again (as a crash
+    /// before any finalize can).
+    ///
+    /// Opt-in per queue; `max_claim` is clamped to at least 1. Queues not
+    /// named here are unchanged.
+    #[must_use]
+    pub fn with_claim_batch(mut self, queue: impl Into<String>, max_claim: usize) -> Self {
+        self.claim_batches.insert(queue.into(), max_claim.max(1));
+        self
+    }
+
     /// Ensure a queue config row exists. Safe to call before or after
     /// `start`; the supervisor for a newly-added queue is *not*
     /// spawned until the next `start` invocation.
@@ -422,6 +451,22 @@ impl QueueRuntime {
                 .config
                 .ensure_queue(name, default_workers)
                 .await?;
+            if let Some(&max_claim) = self.claim_batches.get(name) {
+                join_set.spawn(batch_supervisor_loop(
+                    Arc::new(batch::BatchEnv {
+                        storage: self.storage.clone(),
+                        handlers: self.handlers.clone(),
+                        router: self.router.clone(),
+                        queue_name: name.clone(),
+                        host_id: self.host_id.clone(),
+                        running_jobs: self.running_jobs.clone(),
+                        rate_limit: self.rate_limit.clone(),
+                        max_claim,
+                    }),
+                    shutdown.clone(),
+                ));
+                continue;
+            }
             join_set.spawn(supervisor_loop(
                 self.storage.clone(),
                 self.handlers.clone(),
@@ -689,6 +734,53 @@ async fn reap_finished(workers: &mut HashMap<usize, WorkerSlot>) {
     }
 }
 
+/// The supervisor of a batched queue: one [`batch::batch_worker_loop`],
+/// told this process's share of the queue's workers every tick and
+/// respawned if it ever stops.
+async fn batch_supervisor_loop(env: Arc<batch::BatchEnv>, shutdown: CancellationToken) {
+    tracing::info!(queue = %env.queue_name, host_id = %env.host_id, "supervisor: start (batched)");
+    let (capacity, capacity_rx) = tokio::sync::watch::channel(0usize);
+    let mut worker: Option<WorkerSlot> = None;
+    let mut tick = tokio::time::interval(SUPERVISOR_TICK);
+    tick.tick().await;
+    loop {
+        tokio::select! {
+            biased;
+            () = shutdown.cancelled() => {
+                tracing::info!(queue = %env.queue_name, "supervisor: shutdown signal");
+                if let Some(slot) = worker.take() {
+                    slot.cancel.cancel();
+                    if let Err(e) = slot.handle.await {
+                        tracing::warn!(?e, "supervisor: batch worker join error on drain");
+                    }
+                }
+                tracing::info!(queue = %env.queue_name, "supervisor: stopped");
+                return;
+            }
+            _ = tick.tick() => {
+                if let Some(slot) = worker.take_if(|slot| slot.handle.is_finished())
+                    && let Err(e) = slot.handle.await
+                {
+                    tracing::error!(?e, queue = %env.queue_name, "supervisor: batch worker panicked");
+                }
+                let Some(target) = resolve_target(&env.storage, &env.queue_name, &env.host_id).await else {
+                    continue;
+                };
+                capacity.send_replace(target);
+                if worker.is_none() {
+                    let cancel = CancellationToken::new();
+                    let handle = tokio::spawn(batch::batch_worker_loop(
+                        env.clone(),
+                        capacity_rx.clone(),
+                        cancel.clone(),
+                    ));
+                    worker = Some(WorkerSlot { handle, cancel });
+                }
+            }
+        }
+    }
+}
+
 async fn resolve_target(storage: &Storage, queue_name: &str, host_id: &str) -> Option<usize> {
     let q = match storage.config.get_queue(queue_name).await {
         Ok(Some(q)) => q,
@@ -934,7 +1026,7 @@ async fn worker_loop(
                     host_id: &host_id,
                     cancel: job_cancel.clone(),
                 };
-                handler.run(ctx, job.payload.clone()).await
+                handler.run_claimed(ctx, &job).await
             }
             None => JobOutcome::Failed(format!("no handler registered for kind: {}", job.kind)),
         };
@@ -954,27 +1046,7 @@ async fn worker_loop(
         // worker-slot cancel (shutdown / scale-down) cascades to
         // `job_cancel` too, so this branch ignores that path.
         let user_cancelled = !cancel.is_cancelled() && job_cancel.is_cancelled();
-        // Fetch the queue's backoff config so map_outcome can size
-        // the throttle delay. One extra read per finalize is fine —
-        // this path is rare (only on failure / throttle) and matches
-        // the supervisor's per-tick config read.
-        let backoff_cfg = fetch_backoff_cfg(&storage, &queue_name).await;
-        let policy = storage.jobs.queue_policy(&queue_name);
-        // M2: a cancel that lands while (or just after) the handler
-        // already returned `Done` must NOT rewrite the row as Dead — the
-        // work happened (e-mail sent, API call committed), and recording
-        // it "cancelled by user" invites an operator retry that genuinely
-        // double-executes it. The cancel simply arrived too late. The
-        // Dead-on-cancel override only applies to non-`Done` outcomes,
-        // where it prevents a backoff-off queue immediately re-claiming
-        // and re-running the row the user asked to stop.
-        let finalize_outcome = if user_cancelled && !matches!(outcome, JobOutcome::Done) {
-            FinalizeOutcome::Dead {
-                message: "cancelled by user".to_owned(),
-            }
-        } else {
-            map_outcome(&job, outcome, backoff_cfg.as_ref(), policy)
-        };
+        let finalize_outcome = settle(&storage, &queue_name, &job, outcome, user_cancelled).await;
         log_handler_outcome(&job, &job_id, &finalize_outcome);
         // Capture the cool-down so this worker idles locally instead of
         // spinning empty claims while the queue gate (set by finalize)
@@ -1021,6 +1093,39 @@ async fn worker_loop(
         tracing::warn!(?e, %process_id, "worker: deregister failed on exit");
     }
     tracing::debug!(%process_id, "worker: stop");
+}
+
+/// The finalize outcome of a handler's `outcome` for `job`.
+///
+/// M2: a cancel that lands while (or just after) the handler already
+/// returned `Done` must NOT rewrite the row as Dead — the work happened
+/// (e-mail sent, API call committed), and recording it "cancelled by user"
+/// invites an operator retry that genuinely double-executes it. The cancel
+/// simply arrived too late. The Dead-on-cancel override only applies to
+/// non-`Done` outcomes, where it prevents a backoff-off queue immediately
+/// re-claiming and re-running the row the user asked to stop.
+///
+/// The queue's backoff config is read only for the outcomes `map_outcome`
+/// sizes with it (failures and throttles): a success needs no read.
+async fn settle(
+    storage: &Storage,
+    queue_name: &str,
+    job: &JobRecord,
+    outcome: JobOutcome,
+    user_cancelled: bool,
+) -> FinalizeOutcome {
+    if user_cancelled && !matches!(outcome, JobOutcome::Done) {
+        return FinalizeOutcome::Dead {
+            message: "cancelled by user".to_owned(),
+        };
+    }
+    let policy = storage.jobs.queue_policy(queue_name);
+    let backoff_cfg = if matches!(outcome, JobOutcome::Done) {
+        None
+    } else {
+        fetch_backoff_cfg(storage, queue_name).await
+    };
+    map_outcome(job, outcome, backoff_cfg.as_ref(), policy)
 }
 
 /// Idle handling when `claim_next` found nothing: heartbeat the process
