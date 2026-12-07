@@ -519,7 +519,8 @@ host failing takes the whole rehearsal down, so it does not prove physical
 regional resilience.
 
 Last run (2026-12-07, colima on an Apple M5 Max, image built from this
-tree): **all checks passed**.
+tree after the batching, pool and payload v3 changes): **all checks
+passed**, with the same observations as the run before them.
 
 | step | observed |
 |------|----------|
