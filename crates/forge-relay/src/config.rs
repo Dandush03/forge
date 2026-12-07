@@ -50,6 +50,15 @@ pub const DEFAULT_MAX_BODY_BYTES: usize = 1024 * 1024;
 /// Most delivery slots a route may configure: Forge's per-queue worker cap.
 pub const MAX_CONCURRENCY: u16 = 64;
 
+/// Default most requests in one ingress commit.
+pub const DEFAULT_BATCH_MAX_REQUESTS: usize = 128;
+/// Default byte budget of one ingress commit (4 MiB of bodies).
+pub const DEFAULT_BATCH_MAX_BYTES: usize = 4 * 1024 * 1024;
+/// Largest accepted `ingress_batch_window_ms`.
+pub const MAX_BATCH_WINDOW: Duration = Duration::from_millis(1000);
+/// Largest accepted `ingress_batch_max_requests`.
+pub const MAX_BATCH_REQUESTS: usize = 10_000;
+
 /// Paths a route may not take: the public health endpoints and the private
 /// operations endpoint.
 pub const RESERVED_PATHS: &[&str] = &["/livez", "/readyz", "/metrics"];
@@ -195,6 +204,14 @@ pub struct Config {
     pub database_max_connections: u32,
     /// How long ingress waits for the durable enqueue before answering `503`.
     pub enqueue_timeout: Duration,
+    /// How long the first request of an ingress commit waits for others
+    /// while a connection is free (zero: it never waits).
+    pub ingress_batch_window: Duration,
+    /// Most requests in one ingress commit.
+    pub ingress_batch_max_requests: usize,
+    /// An ingress commit stops taking requests once its bodies add up to
+    /// this many bytes.
+    pub ingress_batch_max_bytes: usize,
     /// Deadline of the readiness write probe.
     pub readiness_timeout: Duration,
     /// How long shutdown waits for in-flight deliveries.
@@ -216,6 +233,9 @@ struct FileConfig {
     database_url_env: Option<String>,
     database_max_connections: Option<u32>,
     enqueue_timeout_secs: Option<u64>,
+    ingress_batch_window_ms: Option<u64>,
+    ingress_batch_max_requests: Option<usize>,
+    ingress_batch_max_bytes: Option<usize>,
     readiness_timeout_secs: Option<u64>,
     shutdown_timeout_secs: Option<u64>,
     ops_listen: Option<SocketAddr>,
@@ -370,6 +390,13 @@ impl Config {
             database_url,
             database_max_connections: file.database_max_connections.unwrap_or(10),
             enqueue_timeout: secs(file.enqueue_timeout_secs, 5),
+            ingress_batch_window: Duration::from_millis(file.ingress_batch_window_ms.unwrap_or(0)),
+            ingress_batch_max_requests: file
+                .ingress_batch_max_requests
+                .unwrap_or(DEFAULT_BATCH_MAX_REQUESTS),
+            ingress_batch_max_bytes: file
+                .ingress_batch_max_bytes
+                .unwrap_or(DEFAULT_BATCH_MAX_BYTES),
             readiness_timeout: secs(file.readiness_timeout_secs, 2),
             shutdown_timeout: secs(file.shutdown_timeout_secs, 30),
             ops_listen: override_or("ops_listen", file.ops_listen)?,
@@ -394,6 +421,21 @@ impl Config {
         }
         if self.enqueue_timeout.is_zero() {
             return Err(invalid("enqueue_timeout_secs", "must be positive"));
+        }
+        if self.ingress_batch_window > MAX_BATCH_WINDOW {
+            return Err(invalid(
+                "ingress_batch_window_ms",
+                format!("must be at most {}", MAX_BATCH_WINDOW.as_millis()),
+            ));
+        }
+        if !(1..=MAX_BATCH_REQUESTS).contains(&self.ingress_batch_max_requests) {
+            return Err(invalid(
+                "ingress_batch_max_requests",
+                format!("must be 1-{MAX_BATCH_REQUESTS}"),
+            ));
+        }
+        if self.ingress_batch_max_bytes == 0 {
+            return Err(invalid("ingress_batch_max_bytes", "must be positive"));
         }
         let mut names = HashSet::new();
         let mut paths = HashSet::new();
@@ -931,6 +973,38 @@ mod tests {
         assert!(e.contains("at least 16"), "{e}");
         let e = err(&EXAMPLE.replace("ops_token_env = \"RELAY_OPS\"", ""));
         assert!(e.contains("ops_token"), "{e}");
+    }
+
+    #[test]
+    fn ingress_batching_has_defaults_and_bounds() {
+        let c = load(EXAMPLE).unwrap();
+        assert_eq!(c.ingress_batch_window, Duration::ZERO, "no wait by default");
+        assert_eq!(c.ingress_batch_max_requests, DEFAULT_BATCH_MAX_REQUESTS);
+        assert_eq!(c.ingress_batch_max_bytes, DEFAULT_BATCH_MAX_BYTES);
+        let tuned = EXAMPLE.replace(
+            "ops_listen",
+            "ingress_batch_window_ms = 2\n        ingress_batch_max_requests = 32\n        \
+             ingress_batch_max_bytes = 65536\n        ops_listen",
+        );
+        let c = load(&tuned).unwrap();
+        assert_eq!(c.ingress_batch_window, Duration::from_millis(2));
+        assert_eq!(c.ingress_batch_max_requests, 32);
+        assert_eq!(c.ingress_batch_max_bytes, 65_536);
+        for (bad, key) in [
+            ("ingress_batch_window_ms = 1001", "ingress_batch_window_ms"),
+            (
+                "ingress_batch_max_requests = 0",
+                "ingress_batch_max_requests",
+            ),
+            (
+                "ingress_batch_max_requests = 10001",
+                "ingress_batch_max_requests",
+            ),
+            ("ingress_batch_max_bytes = 0", "ingress_batch_max_bytes"),
+        ] {
+            let e = err(&EXAMPLE.replace("ops_listen", &format!("{bad}\n        ops_listen")));
+            assert!(e.contains(key), "{bad}: {e}");
+        }
     }
 
     #[test]

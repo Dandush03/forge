@@ -32,6 +32,7 @@ use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Utc};
 use forge_jobs::{PostgresStorage, Storage};
 use forge_relay::app::{self, RunningRelay};
+use forge_relay::batcher::{BatchLimits, Batcher, SubmitError};
 use forge_relay::codec::encode_hex;
 use forge_relay::config::Config;
 use forge_relay::envelope::Envelope;
@@ -598,6 +599,120 @@ async fn a_valid_request_is_acknowledged_with_one_pending_row_holding_the_exact_
         status,
         StatusCode::NOT_FOUND,
         "nothing operational on the public listener"
+    );
+    relay.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_the_database_refuses_fails_every_request_in_it_and_stores_none() {
+    let db = test_db().await;
+    let cfg = config(&db, "http://127.0.0.1:9/unused");
+    let storage = db.storage(&cfg).await;
+    pause_all(&storage, true).await;
+    let pool = db.pool().await;
+    let commits = Arc::new(forge_relay::metrics::IngressCommits::default());
+    // A long window gathers every request below into one commit.
+    let batcher = Batcher::for_storage(
+        storage.clone(),
+        BatchLimits {
+            window: Duration::from_millis(300),
+            max_requests: 64,
+            max_bytes: 1 << 20,
+            max_in_flight: 2,
+        },
+        Duration::from_secs(5),
+        commits.clone(),
+    );
+    let envelope = |marker: &str| Envelope {
+        body: sample_body(marker),
+        headers: Vec::new(),
+    };
+    let submit = |req: forge_jobs::EnqueueRequest| {
+        let batcher = batcher.clone();
+        tokio::spawn(async move { batcher.submit(req, 100).await })
+    };
+    let mut waiters: Vec<_> = (0..5)
+        .map(|i| submit(ingress::job(SIGNED, &envelope(&format!("ok-{i}")))))
+        .collect();
+    // jsonb refuses a NUL character: this row fails inside the statement.
+    waiters.push(submit(
+        forge_jobs::EnqueueRequest::new(forge_relay::JOB_KIND, serde_json::json!({ "s": "\u{0}" }))
+            .on_queue(SIGNED),
+    ));
+    for waiter in waiters {
+        let answer = waiter.await.unwrap();
+        assert!(
+            matches!(answer, Err(SubmitError::Failed(_))),
+            "every request of the failed batch is refused: {answer:?}"
+        );
+    }
+    assert!(rows(&pool).await.is_empty(), "no partial acceptance");
+    assert_eq!(commits.commits(), 0);
+
+    // The next batch commits, each request once.
+    let ok: Vec<_> = (0..5)
+        .map(|i| submit(ingress::job(SIGNED, &envelope(&format!("again-{i}")))))
+        .collect();
+    for waiter in ok {
+        assert_eq!(waiter.await.unwrap(), Ok(()));
+    }
+    assert_eq!(rows(&pool).await.len(), 5);
+    assert_eq!(commits.requests(), 5);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_requests_share_commits_and_each_200_is_one_stored_row() {
+    let db = test_db().await;
+    let cfg = config(&db, "http://127.0.0.1:9/unused");
+    let storage = db.storage(&cfg).await;
+    pause_all(&storage, true).await;
+    let relay = start(cfg).await;
+    let pool = db.pool().await;
+
+    let posts: Vec<_> = (0..200)
+        .map(|i| {
+            let addr = relay.public_addr();
+            tokio::spawn(async move {
+                let body = sample_body(&format!("burst-{i}"));
+                let sig = sign(&body);
+                let status = client()
+                    .post(format!("http://{addr}/in/signed"))
+                    .header("content-type", "application/json")
+                    .header("x-signature", sig)
+                    .body(body.clone())
+                    .send()
+                    .await
+                    .unwrap()
+                    .status();
+                (status, body)
+            })
+        })
+        .collect();
+    let mut accepted = Vec::new();
+    for post in posts {
+        let (status, body) = post.await.unwrap();
+        assert_eq!(status, StatusCode::OK);
+        accepted.push(body);
+    }
+    let mut stored: Vec<_> = rows(&pool)
+        .await
+        .iter()
+        .map(|r| Envelope::from_payload(&r.payload).unwrap().body)
+        .collect();
+    stored.sort();
+    accepted.sort();
+    assert_eq!(stored, accepted, "every 200 is exactly one stored row");
+    let ingress = relay.metrics().ingress();
+    assert_eq!(ingress.requests(), 200);
+    assert!(
+        ingress.commits() <= 200 && ingress.commits() >= 1,
+        "commits: {}",
+        ingress.commits()
+    );
+    let text = metrics(&relay).await;
+    assert!(
+        text.contains("forge_relay_ingress_committed_requests_total 200"),
+        "{text}"
     );
     relay.shutdown().await;
 }

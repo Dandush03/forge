@@ -149,10 +149,43 @@ impl RouteMetrics {
     }
 }
 
-/// Every route's counters, in configuration order.
+/// Ingress commits of this process: how many batches were written and how
+/// many requests they held (their ratio is the average batch size).
+#[derive(Debug, Default)]
+pub struct IngressCommits {
+    commits: AtomicU64,
+    requests: AtomicU64,
+}
+
+impl IngressCommits {
+    /// One batch of `requests` requests committed.
+    pub fn record(&self, requests: usize) {
+        self.commits.fetch_add(1, Ordering::Relaxed);
+        self.requests.fetch_add(
+            u64::try_from(requests).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+    }
+
+    /// Batches committed so far.
+    #[must_use]
+    pub fn commits(&self) -> u64 {
+        self.commits.load(Ordering::Relaxed)
+    }
+
+    /// Requests in those batches.
+    #[must_use]
+    pub fn requests(&self) -> u64 {
+        self.requests.load(Ordering::Relaxed)
+    }
+}
+
+/// Every route's counters, in configuration order, and the process's
+/// ingress commit counters.
 #[derive(Debug)]
 pub struct Metrics {
     routes: Vec<Arc<RouteMetrics>>,
+    ingress: Arc<IngressCommits>,
 }
 
 impl Metrics {
@@ -164,7 +197,14 @@ impl Metrics {
                 .into_iter()
                 .map(|r| Arc::new(RouteMetrics::new(r)))
                 .collect(),
+            ingress: Arc::default(),
         }
+    }
+
+    /// The process's ingress commit counters.
+    #[must_use]
+    pub const fn ingress(&self) -> &Arc<IngressCommits> {
+        &self.ingress
     }
 
     /// The counters of `route`, if it is configured.
@@ -224,6 +264,21 @@ impl Metrics {
             "Verified requests answered 503 because storage did not accept them.",
             &|m| load(&m.enqueue_failed),
         );
+        for (name, help, value) in [
+            (
+                "forge_relay_ingress_commits_total",
+                "Ingress batches committed, one transaction each.",
+                self.ingress.commits(),
+            ),
+            (
+                "forge_relay_ingress_committed_requests_total",
+                "Requests in those batches (divide by the commits for the average batch size).",
+                self.ingress.requests(),
+            ),
+        ] {
+            header(&mut out, name, help, "counter");
+            let _ = writeln!(out, "{name} {value}");
+        }
         per_route(
             &mut out,
             "forge_relay_deliveries_total",

@@ -25,12 +25,14 @@
 //! - [`codec`] — hex and base64.
 //! - [`envelope`] — the lossless job payload (exact bytes + headers).
 //! - [`ingress`] — the public HTTP surface (routes, health).
+//! - [`batcher`] — ingress group commit: many requests, one durable insert.
 //! - [`delivery`] — the Forge handler that forwards and maps responses.
 //! - [`metrics`] — per-route counters and queue gauges, Prometheus text.
 //! - [`health`] — the readiness write probe.
 //! - [`app`] — wiring, the private operations listener and shutdown.
 
 pub mod app;
+pub mod batcher;
 pub mod codec;
 pub mod config;
 pub mod delivery;

@@ -19,6 +19,7 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
+use crate::batcher::{BatchLimits, Batcher};
 use crate::config::{Config, Route, Secret};
 use crate::delivery::{DeliveryHandler, Forwarder, RouteDelivery};
 use crate::health::Readiness;
@@ -174,8 +175,7 @@ pub async fn start(config: Config) -> Result<RunningRelay, RelayError> {
     let readiness = Readiness::new(config.database_url.expose(), config.readiness_timeout)
         .map_err(|e| RelayError::Startup(format!("readiness pool: {e}")))?;
     let shared = Arc::new(Shared {
-        storage: storage.clone(),
-        enqueue_timeout: config.enqueue_timeout,
+        batcher: ingress_batcher(&config, &storage, &metrics),
         readiness,
     });
     let ingress_routes = config
@@ -228,6 +228,21 @@ pub async fn start(config: Config) -> Result<RunningRelay, RelayError> {
         metrics,
         shutdown_timeout: config.shutdown_timeout,
     })
+}
+
+/// The ingress group commit: one batch in flight per ingress connection.
+fn ingress_batcher(config: &Config, storage: &Storage, metrics: &Metrics) -> Batcher {
+    Batcher::for_storage(
+        storage.clone(),
+        BatchLimits {
+            window: config.ingress_batch_window,
+            max_requests: config.ingress_batch_max_requests,
+            max_bytes: config.ingress_batch_max_bytes,
+            max_in_flight: usize::try_from(config.database_max_connections).unwrap_or(1),
+        },
+        config.enqueue_timeout,
+        metrics.ingress().clone(),
+    )
 }
 
 fn log_route(route: &Route) {

@@ -3,7 +3,7 @@
 //!
 //! | request | answer |
 //! |---------|--------|
-//! | `POST <route.path>` | `200` once durably enqueued on the route's queue; `403` refused by the route's verifier; `413` over the route's `max_body_bytes`; `503` storage did not accept it |
+//! | `POST <route.path>` | `200` once durably enqueued on the route's queue (in the commit of an ingress batch, see [`crate::batcher`]); `403` refused by the route's verifier; `413` over the route's `max_body_bytes`; `503` storage did not accept it in time |
 //! | `GET <route.path>` (route with a `challenge`) | `200 text/plain` with the challenge's answer; else `403` (also when the query does not parse) |
 //! | `GET <route.path>` (route without one) | `405` |
 //! | `GET /livez` | `200` while the process serves requests |
@@ -14,7 +14,6 @@
 //! another route or a destination.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use axum::Router;
 use axum::body::Bytes;
@@ -26,6 +25,7 @@ use axum::routing::{MethodRouter, get, post};
 use forge_jobs::{EnqueueOutcome, EnqueueRequest, Storage, StorageError};
 
 use crate::JOB_KIND;
+use crate::batcher::{Batcher, SubmitError};
 use crate::config::Route;
 use crate::envelope::Envelope;
 use crate::health::Readiness;
@@ -34,10 +34,9 @@ use crate::metrics::RouteMetrics;
 /// What every route's handlers share.
 #[derive(Debug)]
 pub struct Shared {
-    /// The regional queue database.
-    pub storage: Storage,
-    /// Deadline of the durable enqueue.
-    pub enqueue_timeout: Duration,
+    /// Writes verified requests to the regional queue database in batches,
+    /// each request with its own `enqueue_timeout`.
+    pub batcher: Batcher,
     /// Readiness probe.
     pub readiness: Readiness,
 }
@@ -79,16 +78,20 @@ pub fn router(shared: &Arc<Shared>, routes: Vec<RouteIngress>) -> Router {
     app
 }
 
-/// Enqueue one request on `route`'s queue in a single durable insert.
+/// The job a request becomes on `route`'s queue.
+#[must_use]
+pub fn job(route: &str, envelope: &Envelope) -> EnqueueRequest {
+    EnqueueRequest::new(JOB_KIND, envelope.to_payload()).on_queue(route.to_owned())
+}
+
+/// Enqueue one request on `route`'s queue on its own, in a single durable
+/// insert (what each ingress batch does for many).
 pub async fn enqueue(
     storage: &Storage,
     route: &str,
     envelope: &Envelope,
 ) -> Result<EnqueueOutcome, StorageError> {
-    storage
-        .jobs
-        .enqueue(EnqueueRequest::new(JOB_KIND, envelope.to_payload()).on_queue(route.to_owned()))
-        .await
+    storage.jobs.enqueue(job(route, envelope)).await
 }
 
 async fn receive(
@@ -111,26 +114,23 @@ async fn receive(
         metrics.rejected_auth();
         return StatusCode::FORBIDDEN.into_response();
     }
+    let bytes = body.len();
     let envelope = Envelope::capture(body.to_vec(), &headers, &ingress.route.forward_headers);
-    let shared = &ingress.shared;
-    let enqueued = tokio::time::timeout(
-        shared.enqueue_timeout,
-        enqueue(&shared.storage, &ingress.route.name, &envelope),
-    )
-    .await;
-    match enqueued {
-        Ok(Ok(_)) => {
+    let job = job(&ingress.route.name, &envelope);
+    drop(envelope);
+    match ingress.shared.batcher.submit(job, bytes).await {
+        Ok(()) => {
             metrics.accepted();
             StatusCode::OK.into_response()
         }
-        Ok(Err(e)) => {
-            metrics.enqueue_failed();
-            tracing::warn!(route = %ingress.route.name, error = %e, "request not enqueued; answered 503");
-            StatusCode::SERVICE_UNAVAILABLE.into_response()
-        }
-        Err(_) => {
+        Err(SubmitError::Timeout) => {
             metrics.enqueue_failed();
             tracing::warn!(route = %ingress.route.name, "enqueue timed out; answered 503");
+            StatusCode::SERVICE_UNAVAILABLE.into_response()
+        }
+        Err(e) => {
+            metrics.enqueue_failed();
+            tracing::warn!(route = %ingress.route.name, error = %e, "request not enqueued; answered 503");
             StatusCode::SERVICE_UNAVAILABLE.into_response()
         }
     }
