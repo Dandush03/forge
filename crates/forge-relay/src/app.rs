@@ -139,9 +139,9 @@ pub async fn start(config: Config) -> Result<RunningRelay, RelayError> {
     config
         .validate()
         .map_err(|e| RelayError::Startup(e.to_string()))?;
-    let storage = open_storage(&config, config.delivery_max_connections).await?;
+    let storage = open_storage(&config, config.delivery_max_connections, false).await?;
     prepare_queues(&storage, &config).await?;
-    let ingress_storage = open_storage(&config, config.ingress_max_connections).await?;
+    let ingress_storage = open_storage(&config, config.ingress_max_connections, true).await?;
     for route in &config.routes {
         ingress_storage
             .jobs
@@ -240,8 +240,16 @@ pub async fn start(config: Config) -> Result<RunningRelay, RelayError> {
 
 /// A Forge storage handle on the regional database with a pool of `max`
 /// connections (plus Forge's one `LISTEN` connection).
-async fn open_storage(config: &Config, max: u32) -> Result<Storage, RelayError> {
+///
+/// Ingress opts in to deferred wakes: a batch commits without `NOTIFY`,
+/// which in Postgres would hold a database-wide lock through the commit's
+/// WAL flush and so serialize every concurrent batch, and the queue's wake
+/// follows in a statement of its own.
+async fn open_storage(config: &Config, max: u32, defer_wakes: bool) -> Result<Storage, RelayError> {
     let pg = PostgresStorage::open(config.database_url.expose(), max).await?;
+    if defer_wakes {
+        pg.defer_wakes();
+    }
     Ok(Storage::from_one(Arc::new(pg)))
 }
 
