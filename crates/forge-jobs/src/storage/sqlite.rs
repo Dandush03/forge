@@ -39,6 +39,7 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePo
 use super::db_timing::DbRecorder;
 use super::error::{Result, StorageError};
 use super::event_buffer::EventBuffer;
+use super::policy::QueuePolicies;
 
 /// Single-connection write pool — see the `finish` doc comment for why
 /// `SQLite` caps writers at 1.
@@ -82,6 +83,10 @@ pub struct SqliteStorage {
     /// `Arc` so every clone of this storage (one per background loop)
     /// shares the buffer the workers push into.
     pub(super) events: Arc<EventBuffer>,
+    /// Per-queue lifecycle policies registered in this process (see
+    /// [`crate::QueuePolicy`]). Shared with `events`, which skips the
+    /// timeline rows of delete-on-success queues.
+    pub(super) policies: Arc<QueuePolicies>,
     /// Path the on-disk database was opened from, used by the
     /// DB-health snapshot to stat the `-wal` sidecar. `None` for
     /// in-memory storages (tests) — they have no file to stat.
@@ -162,13 +167,15 @@ impl SqliteStorage {
                 message: e.to_string(),
             })?;
 
+        let policies = Arc::new(QueuePolicies::default());
         Ok(Self {
             write_pool: pool.clone(),
             read_pool: pool,
             notify: Arc::new(notify::NotifyHub::default()),
             ulid_gen: Arc::new(tokio::sync::Mutex::new(ulid::Generator::new())),
             db_recorder: Arc::new(DbRecorder::default()),
-            events: Arc::new(EventBuffer::default()),
+            events: Arc::new(EventBuffer::new(policies.clone())),
+            policies,
             db_path: None,
         })
     }
@@ -209,13 +216,15 @@ impl SqliteStorage {
             .await
             .map_err(map_sqlx_err)?;
 
+        let policies = Arc::new(QueuePolicies::default());
         Ok(Self {
             write_pool,
             read_pool,
             notify: Arc::new(notify::NotifyHub::default()),
             ulid_gen: Arc::new(tokio::sync::Mutex::new(ulid::Generator::new())),
             db_recorder: Arc::new(DbRecorder::default()),
-            events: Arc::new(EventBuffer::default()),
+            events: Arc::new(EventBuffer::new(policies.clone())),
+            policies,
             db_path,
         })
     }

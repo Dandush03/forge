@@ -20,10 +20,12 @@
 //! Callers push *after* their state-change transaction commits, so a
 //! rolled-back enqueue / finalize never emits a phantom event.
 
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Utc};
+
+use super::policy::QueuePolicies;
 
 /// Hard cap on buffered events between flushes. Past this, `push`
 /// discards the event and counts the drop (surfaced as a `warn!` on the
@@ -73,6 +75,10 @@ impl EventRecord {
 /// The lock is held only for the push / swap — never across `.await`. A
 /// poisoned lock degrades to dropping the event rather than propagating
 /// the panic, matching [`super::db_timing::DbRecorder`].
+///
+/// Events of a queue whose policy deletes jobs on success
+/// ([`crate::QueuePolicy::delete_on_success`]) are never buffered: such a
+/// queue keeps no per-job history.
 #[derive(Debug, Default)]
 pub(super) struct EventBuffer {
     events: Mutex<Vec<EventRecord>>,
@@ -80,12 +86,39 @@ pub(super) struct EventBuffer {
     /// `MAX_BUFFERED_EVENTS`. Reset on drain so the surfaced count is
     /// "drops since last flush," not lifetime.
     dropped: AtomicU64,
+    /// The owning adapter's queue policies, consulted on every push.
+    policies: Arc<QueuePolicies>,
 }
 
 impl EventBuffer {
+    /// A buffer that skips events of queues `policies` marks as
+    /// delete-on-success.
+    pub(super) fn new(policies: Arc<QueuePolicies>) -> Self {
+        Self {
+            policies,
+            ..Self::default()
+        }
+    }
+
+    fn keeps(&self, ev: &EventRecord) -> bool {
+        !self.policies.get(&ev.queue_name).deletes_on_success()
+    }
+
+    /// Drop every still-buffered event of `job_id` — used when the job row
+    /// itself is deleted on success, so a pre-policy event can't be flushed
+    /// after its job is gone.
+    pub(super) fn discard_job(&self, job_id: &str) {
+        if let Ok(mut g) = self.events.lock() {
+            g.retain(|ev| ev.job_id.as_deref() != Some(job_id));
+        }
+    }
+
     /// Append one event. Silently no-ops on a poisoned lock; past the
     /// cap, increments the drop counter and discards the event.
     pub(super) fn push(&self, ev: EventRecord) {
+        if !self.keeps(&ev) {
+            return;
+        }
         if let Ok(mut g) = self.events.lock() {
             if g.len() < MAX_BUFFERED_EVENTS {
                 g.push(ev);
@@ -98,7 +131,7 @@ impl EventBuffer {
     /// Append several events at once (e.g. a committed `enqueue_bulk`).
     pub(super) fn push_all(&self, evs: impl IntoIterator<Item = EventRecord>) {
         if let Ok(mut g) = self.events.lock() {
-            for ev in evs {
+            for ev in evs.into_iter().filter(|ev| self.keeps(ev)) {
                 if g.len() < MAX_BUFFERED_EVENTS {
                     g.push(ev);
                 } else {
@@ -140,6 +173,42 @@ mod tests {
         assert_eq!(dropped, 0);
         let (empty, _) = buf.drain();
         assert!(empty.is_empty(), "drain leaves the buffer empty");
+    }
+
+    #[test]
+    fn delete_on_success_queues_are_not_buffered() {
+        let policies = Arc::new(QueuePolicies::default());
+        let buf = EventBuffer::new(policies.clone());
+        policies.set("q", crate::QueuePolicy::new().delete_on_success());
+        buf.push(ev("enqueued"));
+        buf.push_all([ev("started")]);
+        buf.push(EventRecord::new(
+            Utc::now(),
+            "k",
+            "other",
+            Some("id"),
+            "started",
+        ));
+        let (drained, _) = buf.drain();
+        assert_eq!(drained.len(), 1, "only the default queue's event is kept");
+        assert_eq!(drained[0].queue_name, "other");
+    }
+
+    #[test]
+    fn discard_job_drops_only_that_job() {
+        let buf = EventBuffer::default();
+        buf.push(ev("enqueued"));
+        buf.push(EventRecord::new(
+            Utc::now(),
+            "k",
+            "q",
+            Some("keep"),
+            "started",
+        ));
+        buf.discard_job("id");
+        let (drained, _) = buf.drain();
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].job_id.as_deref(), Some("keep"));
     }
 
     #[test]

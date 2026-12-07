@@ -19,7 +19,7 @@ use std::sync::Arc;
 use chrono::{Duration as ChronoDuration, Utc};
 use forge_jobs::SqliteStorage;
 use forge_jobs::storage::{EnqueueRequest, JobStatus};
-use forge_jobs::{Storage as JobStorage, reap_stale_jobs};
+use forge_jobs::{QueuePolicy, Storage as JobStorage, reap_stale_jobs};
 use serde_json::json;
 
 async fn fresh() -> JobStorage {
@@ -182,4 +182,102 @@ async fn reap_stale_jobs_wrapper_runs_without_panicking() {
         revived, 0,
         "no in-progress rows in a fresh store, nothing to revive"
     );
+}
+
+/// Enqueue one job on `queue` with a one-attempt budget and claim it, so
+/// the claim alone exhausts `max_attempts`.
+async fn claim_last_attempt(s: &JobStorage, queue: &'static str) -> forge_jobs::JobId {
+    let id = s
+        .jobs
+        .enqueue(
+            EnqueueRequest::new("noop_budget", json!({}))
+                .on_queue(queue)
+                .with_max_attempts(1),
+        )
+        .await
+        .expect("enqueue")
+        .id()
+        .clone();
+    let claimed = s
+        .jobs
+        .claim_next(queue, "w-0")
+        .await
+        .expect("claim_next")
+        .expect("a row to claim");
+    assert_eq!(claimed.id, id);
+    assert!(claimed.attempts >= claimed.max_attempts, "budget spent");
+    id
+}
+
+#[tokio::test]
+async fn never_dead_revive_never_goes_dead_past_max_attempts() {
+    let s = fresh().await;
+    s.jobs
+        .set_queue_policy("relay", QueuePolicy::new().never_dead())
+        .expect("set_queue_policy");
+    let relay = claim_last_attempt(&s, "relay").await;
+    let plain = claim_last_attempt(&s, "plain").await;
+
+    let revived = s
+        .jobs
+        .revive_stale(Utc::now() + ChronoDuration::hours(1))
+        .await
+        .expect("revive_stale");
+    assert_eq!(revived, 2);
+
+    let row = s.jobs.get_job(&relay).await.expect("get").expect("row");
+    assert_eq!(row.status, JobStatus::Failed, "never-dead revive → failed");
+    // Backoff toggle is off, yet the never-dead row backs off on the
+    // bounded curve: attempts = 1 → min(60 * 2^1, 1800) = 120s.
+    let delay = (row.scheduled_at - Utc::now()).num_seconds();
+    assert!(
+        (110..=125).contains(&delay),
+        "bounded backoff; got {delay}s"
+    );
+    assert_eq!(
+        row.last_error.as_deref(),
+        Some("reaped after stale heartbeat")
+    );
+
+    let row = s.jobs.get_job(&plain).await.expect("get").expect("row");
+    assert_eq!(row.status, JobStatus::Dead, "default queue unchanged");
+}
+
+#[tokio::test]
+async fn never_dead_revive_caps_backoff_after_many_attempts() {
+    // Keep reviving the same row far past its budget: it stays
+    // recoverable and the delay stops at the queue's max.
+    let s = fresh().await;
+    s.config
+        .ensure_queue("relay", 1)
+        .await
+        .expect("ensure_queue");
+    s.config
+        .set_backoff("relay", false, 1, 2)
+        .await
+        .expect("set_backoff");
+    s.jobs
+        .set_queue_policy("relay", QueuePolicy::new().never_dead())
+        .expect("set_queue_policy");
+    let id = claim_last_attempt(&s, "relay").await;
+    for round in 0..2 {
+        s.jobs
+            .revive_stale(Utc::now() + ChronoDuration::hours(1))
+            .await
+            .expect("revive_stale");
+        let row = s.jobs.get_job(&id).await.expect("get").expect("row");
+        assert_eq!(row.status, JobStatus::Failed, "round {round}");
+        let delay = (row.scheduled_at - Utc::now()).num_milliseconds();
+        assert!(delay <= 2_100, "capped at max=2s; got {delay}ms");
+        tokio::time::sleep(std::time::Duration::from_millis(2_100)).await;
+        let again = s
+            .jobs
+            .claim_next("relay", "w-0")
+            .await
+            .expect("claim_next")
+            .expect("revived row is claimable again");
+        assert_eq!(again.id, id);
+    }
+    let row = s.jobs.get_job(&id).await.expect("get").expect("row");
+    assert_eq!(row.attempts, 3, "well past max_attempts = 1");
 }

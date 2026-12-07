@@ -362,6 +362,17 @@ pub enum FinalizeOutcome {
     },
     /// Status → dead, `completed_at` = now. Terminal — no more retries.
     Dead { message: String },
+    /// Success, and the row is deleted instead of kept as `done`. Used by
+    /// the runtime for queues with [`crate::QueuePolicy::delete_on_success`].
+    ///
+    /// The delete carries exactly the ownership guard of the other
+    /// variants: with `owner = Some(pid)` it only removes a row that is
+    /// still `in_progress` and owned by `pid` (a stale worker whose claim
+    /// was reaped and re-claimed deletes nothing). The job's `queue_event`
+    /// rows go in the same transaction and its buffered timeline events are
+    /// discarded. Unlike [`crate::JobQueue::delete`], this never turns into
+    /// a cancel request.
+    DoneAndDelete,
 }
 
 // ────────────────────────────────────────────────────────────────────

@@ -23,7 +23,7 @@ use std::time::Duration;
 use chrono::{Duration as ChronoDuration, Utc};
 use forge_jobs::SqliteStorage;
 use forge_jobs::storage::{EnqueueRequest, FinalizeOutcome, JobStatus};
-use forge_jobs::{Storage as JobStorage, cleanup_once};
+use forge_jobs::{QueuePolicy, Storage as JobStorage, cleanup_once};
 use serde_json::json;
 
 async fn fresh() -> JobStorage {
@@ -180,4 +180,163 @@ async fn cleanup_lease_grants_exactly_one_pod_per_window() {
         .await
         .expect("lease ok");
     assert!(leader_renew, "leader must keep renewing");
+}
+
+/// Seed `queue` (retention 0 days) with one row in each undelivered or
+/// terminal state: `dead`, `failed` (retry in an hour), `pending`,
+/// `in_progress` and `done`.
+async fn seed_every_state(s: &JobStorage, queue: &'static str) {
+    s.config.ensure_queue(queue, 1).await.expect("ensure_queue");
+    s.config
+        .set_retention(queue, 0, 0)
+        .await
+        .expect("set_retention");
+    run_to_terminal(
+        s,
+        "k",
+        queue,
+        FinalizeOutcome::Dead {
+            message: "gone".into(),
+        },
+    )
+    .await;
+    run_to_terminal(
+        s,
+        "k",
+        queue,
+        FinalizeOutcome::Failed {
+            retry_after: Duration::from_hours(1),
+            message: "later".into(),
+        },
+    )
+    .await;
+    run_to_terminal(s, "k", queue, FinalizeOutcome::Done).await;
+    // Claimed and left running, then one more left pending.
+    for _ in 0..2 {
+        s.jobs
+            .enqueue(EnqueueRequest::new("k", json!({})).on_queue(queue))
+            .await
+            .expect("enqueue");
+    }
+    let _running = s
+        .jobs
+        .claim_next(queue, "w-0")
+        .await
+        .expect("claim_next")
+        .expect("row");
+}
+
+#[tokio::test]
+async fn never_dead_queue_keeps_undelivered_rows_at_any_age() {
+    let s = fresh().await;
+    s.jobs
+        .set_queue_policy("relay", QueuePolicy::new().never_dead())
+        .expect("set_queue_policy");
+    seed_every_state(&s, "relay").await;
+    seed_every_state(&s, "plain").await;
+
+    // Any age: a threshold a century out makes every row "old".
+    let far_future = Utc::now() + ChronoDuration::days(365 * 100);
+    for status in [
+        JobStatus::Dead,
+        JobStatus::Failed,
+        JobStatus::Pending,
+        JobStatus::InProgress,
+    ] {
+        let deleted = s
+            .jobs
+            .cleanup_aged("relay", status, far_future)
+            .await
+            .expect("cleanup_aged");
+        assert_eq!(deleted, 0, "never-dead queue keeps {status:?} rows");
+    }
+
+    // The retention sweep itself (0-day windows) — let `completed_at`
+    // fall strictly behind `now` first.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let report = cleanup_once(&s).await.expect("cleanup_once");
+    assert_eq!(report.done_deleted, 2, "done rows expire on both queues");
+    assert_eq!(report.dead_deleted, 1, "only the default queue's dead row");
+
+    let relay = s.jobs.count_by_status("relay").await.expect("counts");
+    assert_eq!(
+        (
+            relay.pending,
+            relay.in_progress,
+            relay.failed,
+            relay.dead,
+            relay.done
+        ),
+        (1, 1, 1, 1, 0),
+        "every undelivered relay row survives"
+    );
+    let plain = s.jobs.count_by_status("plain").await.expect("counts");
+    assert_eq!(
+        (
+            plain.pending,
+            plain.in_progress,
+            plain.failed,
+            plain.dead,
+            plain.done
+        ),
+        (1, 1, 1, 0, 0),
+        "default queue keeps its legacy retention"
+    );
+}
+
+#[tokio::test]
+async fn never_dead_queue_is_exempt_from_superseded_retry_sweep() {
+    let s = fresh().await;
+    s.jobs
+        .set_queue_policy("relay", QueuePolicy::new().never_dead())
+        .expect("set_queue_policy");
+    let mut failed = Vec::new();
+    for queue in ["relay", "plain"] {
+        let key = format!("{queue}-key");
+        let id = s
+            .jobs
+            .enqueue(
+                EnqueueRequest::new("k", json!({}))
+                    .on_queue(queue)
+                    .with_dedupe_key(key.clone()),
+            )
+            .await
+            .expect("enqueue")
+            .id()
+            .clone();
+        let _ = s
+            .jobs
+            .claim_next(queue, "w-0")
+            .await
+            .expect("claim")
+            .expect("row");
+        s.jobs
+            .finalize(
+                &id,
+                Some("w-0"),
+                FinalizeOutcome::Failed {
+                    retry_after: Duration::from_hours(1),
+                    message: "later".into(),
+                },
+            )
+            .await
+            .expect("finalize");
+        let sibling = s
+            .jobs
+            .enqueue(
+                EnqueueRequest::new("k", json!({}))
+                    .on_queue(queue)
+                    .with_dedupe_key(key),
+            )
+            .await
+            .expect("enqueue sibling");
+        assert!(!sibling.is_deduped(), "failed rows don't hold the key");
+        failed.push(id);
+    }
+
+    assert_eq!(s.jobs.cleanup_superseded_retries().await.expect("sweep"), 1);
+    let relay = s.jobs.get_job(&failed[0]).await.expect("get").expect("row");
+    assert_eq!(relay.status, JobStatus::Failed, "never-dead row untouched");
+    let plain = s.jobs.get_job(&failed[1]).await.expect("get").expect("row");
+    assert_eq!(plain.status, JobStatus::Dead, "default queue unchanged");
 }

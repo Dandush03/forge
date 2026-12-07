@@ -53,6 +53,7 @@ const WAKE_CHANNEL: &str = "forge_jobs_wake";
 use super::db_timing::{DbRecorder, OpTimer};
 use super::error::{Result, StorageError};
 use super::event_buffer::{EventBuffer, EventRecord};
+use super::policy::{QueuePolicies, QueuePolicy};
 use super::types::{
     CronScheduleRecord, EnqueueOutcome, EnqueueRequest, ErrorHistoryEntry, FinalizeOutcome, JobId,
     JobLatency, JobRecord, JobStatus, MetricBucket, NewCronSchedule, PodRecord, ProcessRecord,
@@ -109,6 +110,10 @@ pub struct PostgresStorage {
     /// claim / finalize transactions. `Arc` so every clone of this
     /// storage shares the one buffer.
     events: Arc<EventBuffer>,
+    /// Per-queue lifecycle policies registered in this process (see
+    /// [`crate::QueuePolicy`]). Shared with `events`, which skips the
+    /// timeline rows of delete-on-success queues.
+    policies: Arc<QueuePolicies>,
     /// Per-queue in-process wake registry, fed by the listener task and
     /// consumed by `wait_for_work` (H2).
     wake: Arc<WakeHub>,
@@ -260,12 +265,14 @@ impl PostgresStorage {
             listener_cancel.clone(),
         ));
 
+        let policies = Arc::new(QueuePolicies::default());
         Ok(Self {
             pool,
             max_connections,
             ulid_gen: Arc::new(tokio::sync::Mutex::new(ulid::Generator::new())),
             db_recorder: Arc::new(DbRecorder::default()),
-            events: Arc::new(EventBuffer::default()),
+            events: Arc::new(EventBuffer::new(policies.clone())),
+            policies,
             wake,
             listener_cancel,
         })
@@ -483,7 +490,7 @@ impl JobQueue for PostgresStorage {
         // over-report — a log number only). So no `FOR UPDATE` here:
         // it would read as a fence it isn't.
         let rows = sqlx::query(
-            r"SELECT j.id, j.attempts, j.max_attempts,
+            r"SELECT j.id, j.queue_name, j.attempts, j.max_attempts,
                      COALESCE(q.backoff_enabled, FALSE)     AS backoff_enabled,
                      COALESCE(q.backoff_base_seconds, 60)   AS backoff_base_seconds,
                      COALESCE(q.backoff_max_seconds, 1800)  AS backoff_max_seconds
@@ -499,13 +506,17 @@ impl JobQueue for PostgresStorage {
         let mut revived = 0u64;
         for r in rows {
             let id: String = r.try_get("id").map_err(map_sqlx_err)?;
+            let queue_name: String = r.try_get("queue_name").map_err(map_sqlx_err)?;
             let attempts: i32 = r.try_get("attempts").map_err(map_sqlx_err)?;
             let max_attempts: i32 = r.try_get("max_attempts").map_err(map_sqlx_err)?;
             let backoff_enabled: bool = r.try_get("backoff_enabled").map_err(map_sqlx_err)?;
             let backoff_base: i32 = r.try_get("backoff_base_seconds").map_err(map_sqlx_err)?;
             let backoff_max: i32 = r.try_get("backoff_max_seconds").map_err(map_sqlx_err)?;
             let job_id = JobId::new(id);
-            let terminal = attempts >= max_attempts;
+            // A never-dead queue is never reaped to `dead`, and always
+            // backs off (no hot revive loop during a long outage).
+            let never_dead = self.policies.get(&queue_name).is_never_dead();
+            let terminal = !never_dead && attempts >= max_attempts;
             if terminal {
                 append_error_and_update(
                     &self.pool,
@@ -522,7 +533,7 @@ impl JobQueue for PostgresStorage {
             } else {
                 let delay = crate::runtime::failed_delay(
                     attempts,
-                    backoff_enabled,
+                    never_dead || backoff_enabled,
                     backoff_base,
                     backoff_max,
                 );
@@ -551,6 +562,9 @@ impl JobQueue for PostgresStorage {
         status: JobStatus,
         threshold: DateTime<Utc>,
     ) -> Result<u64> {
+        if !self.policies.get(queue).allows_cleanup(status) {
+            return Ok(0);
+        }
         let _t = OpTimer::write(&self.db_recorder);
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
         // Cascade-delete events first; the subquery needs the rows
@@ -1025,7 +1039,10 @@ impl JobQueue for PostgresStorage {
         let _t = OpTimer::write(&self.db_recorder);
         // See the sqlite twin for the rationale: failed retries with an
         // active dedupe sibling are redundant + would loop the claim path.
-        let res = sqlx::query(
+        // Never-dead queues are exempt; with none registered the
+        // statement is exactly the legacy one.
+        let exempt = self.policies.never_dead_queues();
+        let mut sql = String::from(
             r"UPDATE sync_queue
                  SET status       = 'dead',
                      completed_at = $1,
@@ -1038,11 +1055,15 @@ impl JobQueue for PostgresStorage {
                         AND dup.id != sync_queue.id
                         AND dup.status IN ('pending', 'in_progress')
                  )",
-        )
-        .bind(Utc::now())
-        .execute(&self.pool)
-        .await
-        .map_err(map_sqlx_err)?;
+        );
+        if !exempt.is_empty() {
+            sql.push_str(" AND queue_name <> ALL($2)");
+        }
+        let mut q = sqlx::query(&sql).bind(Utc::now());
+        if !exempt.is_empty() {
+            q = q.bind(exempt);
+        }
+        let res = q.execute(&self.pool).await.map_err(map_sqlx_err)?;
         Ok(res.rows_affected())
     }
 
@@ -1129,6 +1150,16 @@ impl JobQueue for PostgresStorage {
             .await
             .map_err(map_sqlx_err)?;
         Ok(())
+    }
+
+    fn set_queue_policy(&self, queue: &str, policy: QueuePolicy) -> Result<()> {
+        super::types::validate_queue_name(queue)?;
+        self.policies.set(queue, policy);
+        Ok(())
+    }
+
+    fn queue_policy(&self, queue: &str) -> QueuePolicy {
+        self.policies.get(queue)
     }
 
     async fn describe(&self) -> Result<StorageInfo> {
@@ -1273,6 +1304,7 @@ impl PostgresStorage {
         let now = Utc::now();
         match outcome {
             FinalizeOutcome::Done => self.finalize_done(job_id, owner, now).await,
+            FinalizeOutcome::DoneAndDelete => self.finalize_delete(job_id, owner, now).await,
             FinalizeOutcome::Throttled {
                 retry_after,
                 cool_down_queue,
@@ -1365,6 +1397,43 @@ impl PostgresStorage {
         tx.commit().await.map_err(map_sqlx_err)?;
         if let Some(ev) = pending {
             self.events.push(ev);
+        }
+        Ok(())
+    }
+
+    /// `DoneAndDelete` finalize: delete the row under the same ownership
+    /// guard as `finalize_done`, together with its `queue_event` rows, and
+    /// clear the queue's throttle cool-down as a success does. One tx.
+    /// Mirrors the `SQLite` adapter.
+    async fn finalize_delete(
+        &self,
+        job_id: &JobId,
+        owner: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+        let guard = owner.map_or("", |_| " AND process_id = $2 AND status = 'in_progress'");
+        let sql = format!("DELETE FROM sync_queue WHERE id = $1{guard} RETURNING queue_name");
+        let mut q = sqlx::query(&sql).bind(job_id.as_str());
+        if let Some(pid) = owner {
+            q = q.bind(pid);
+        }
+        let row = q.fetch_optional(&mut *tx).await.map_err(map_sqlx_err)?;
+        let deleted = if let Some(r) = row {
+            let queue_name: String = r.try_get("queue_name").map_err(map_sqlx_err)?;
+            sqlx::query("DELETE FROM queue_event WHERE job_id = $1")
+                .bind(job_id.as_str())
+                .execute(&mut *tx)
+                .await
+                .map_err(map_sqlx_err)?;
+            clear_queue_cooldown(&mut *tx, &queue_name, now).await?;
+            true
+        } else {
+            false
+        };
+        tx.commit().await.map_err(map_sqlx_err)?;
+        if deleted {
+            self.events.discard_job(job_id.as_str());
         }
         Ok(())
     }

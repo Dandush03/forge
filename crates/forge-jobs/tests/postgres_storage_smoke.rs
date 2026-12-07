@@ -40,6 +40,7 @@ use std::time::Duration;
 
 use chrono::Utc;
 use forge_jobs::PostgresStorage;
+use forge_jobs::QueuePolicy;
 use forge_jobs::TimelineEventType;
 use forge_jobs::storage::{
     CronStorage, DeleteOutcome, EnqueueOutcome, EnqueueRequest, FinalizeOutcome, JobQueue,
@@ -680,4 +681,288 @@ async fn claim_next_is_fifo_within_priority_and_scheduled_at() {
     }
 
     assert_eq!(claimed_ids, enq_ids, "claim_next must be FIFO");
+}
+
+// ── Queue lifecycle policies ─────────────────────────────────────────
+
+/// Enqueue one job on `queue` and claim it as `worker`.
+async fn enqueue_claim(
+    s: &PostgresStorage,
+    queue: &'static str,
+    req: EnqueueRequest,
+    worker: &str,
+) -> forge_jobs::JobId {
+    let id = s.enqueue(req.on_queue(queue)).await.unwrap().id().clone();
+    let claimed = s.claim_next(queue, worker).await.unwrap().expect("claim");
+    assert_eq!(claimed.id, id);
+    id
+}
+
+/// Every timeline event within a minute of now.
+async fn recent_events(s: &PostgresStorage) -> Vec<forge_jobs::TimelineEvent> {
+    s.flush_event_buffer().await.unwrap();
+    let now = Utc::now();
+    s.list_for_timeline(
+        now - chrono::Duration::seconds(60),
+        now + chrono::Duration::seconds(60),
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn policy_delete_on_success_removes_row_and_events() {
+    let b = bootstrap().await;
+    // Events recorded before the policy existed still go with the job.
+    let id = enqueue_claim(
+        &b.storage,
+        "relay",
+        EnqueueRequest::new("k", json!({})),
+        "w-0",
+    )
+    .await;
+    assert_eq!(
+        recent_events(&b.storage).await.len(),
+        2,
+        "enqueued + started"
+    );
+
+    b.storage
+        .set_queue_policy("relay", QueuePolicy::new().delete_on_success())
+        .unwrap();
+    b.storage
+        .finalize(&id, Some("w-0"), FinalizeOutcome::DoneAndDelete)
+        .await
+        .unwrap();
+    assert!(
+        b.storage.get_job(&id).await.unwrap().is_none(),
+        "row deleted"
+    );
+    assert!(
+        recent_events(&b.storage).await.is_empty(),
+        "the job's timeline rows went with it"
+    );
+
+    // With the policy in place no per-job event is recorded at all.
+    let id2 = enqueue_claim(
+        &b.storage,
+        "relay",
+        EnqueueRequest::new("k", json!({})),
+        "w-0",
+    )
+    .await;
+    assert!(recent_events(&b.storage).await.is_empty());
+    b.storage
+        .finalize(&id2, Some("w-0"), FinalizeOutcome::DoneAndDelete)
+        .await
+        .unwrap();
+    assert!(b.storage.get_job(&id2).await.unwrap().is_none());
+    assert_eq!(b.storage.count_by_status("relay").await.unwrap().done, 0);
+}
+
+#[tokio::test]
+async fn policy_stale_owner_cannot_delete_the_new_claim() {
+    let b = bootstrap().await;
+    b.storage
+        .set_queue_policy("relay", QueuePolicy::new().delete_on_success())
+        .unwrap();
+    let id = enqueue_claim(
+        &b.storage,
+        "relay",
+        EnqueueRequest::new("k", json!({})),
+        "w-0",
+    )
+    .await;
+    // w-0 stalls: the reaper revives the row (backoff off → claimable
+    // now) and w-1 re-claims it.
+    let revived = b
+        .storage
+        .revive_stale(Utc::now() + chrono::Duration::hours(1))
+        .await
+        .unwrap();
+    assert_eq!(revived, 1);
+    let reclaimed = b
+        .storage
+        .claim_next("relay", "w-1")
+        .await
+        .unwrap()
+        .expect("re-claim");
+    assert_eq!(reclaimed.id, id);
+
+    b.storage
+        .finalize(&id, Some("w-0"), FinalizeOutcome::DoneAndDelete)
+        .await
+        .unwrap();
+    let row = b.storage.get_job(&id).await.unwrap().expect("still there");
+    assert_eq!(row.status, JobStatus::InProgress);
+    assert_eq!(row.process_id.as_deref(), Some("w-1"));
+
+    b.storage
+        .finalize(&id, Some("w-1"), FinalizeOutcome::DoneAndDelete)
+        .await
+        .unwrap();
+    assert!(b.storage.get_job(&id).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn policy_never_dead_revive_never_goes_dead() {
+    let b = bootstrap().await;
+    b.storage
+        .set_queue_policy("relay", QueuePolicy::new().never_dead())
+        .unwrap();
+    let relay = enqueue_claim(
+        &b.storage,
+        "relay",
+        EnqueueRequest::new("k", json!({})).with_max_attempts(1),
+        "w-0",
+    )
+    .await;
+    let plain = enqueue_claim(
+        &b.storage,
+        "plain",
+        EnqueueRequest::new("k", json!({})).with_max_attempts(1),
+        "w-0",
+    )
+    .await;
+    b.storage
+        .revive_stale(Utc::now() + chrono::Duration::hours(1))
+        .await
+        .unwrap();
+
+    let row = b.storage.get_job(&relay).await.unwrap().unwrap();
+    assert_eq!(row.status, JobStatus::Failed, "never-dead revive → failed");
+    // attempts = 1 → min(60 * 2^1, 1800) = 120s, backoff toggle off.
+    let delay = (row.scheduled_at - Utc::now()).num_seconds();
+    assert!(
+        (110..=125).contains(&delay),
+        "bounded backoff; got {delay}s"
+    );
+    let row = b.storage.get_job(&plain).await.unwrap().unwrap();
+    assert_eq!(row.status, JobStatus::Dead, "default queue unchanged");
+}
+
+#[tokio::test]
+async fn policy_never_dead_cleanup_keeps_undelivered_rows() {
+    let b = bootstrap().await;
+    b.storage
+        .set_queue_policy("relay", QueuePolicy::new().never_dead())
+        .unwrap();
+    let far_future = Utc::now() + chrono::Duration::days(365 * 100);
+    for queue in ["relay", "plain"] {
+        b.storage.ensure_queue(queue, 1).await.unwrap();
+        b.storage.set_retention(queue, 0, 0).await.unwrap();
+        let id = enqueue_claim(
+            &b.storage,
+            queue,
+            EnqueueRequest::new("k", json!({})),
+            "w-0",
+        )
+        .await;
+        b.storage
+            .finalize(
+                &id,
+                Some("w-0"),
+                FinalizeOutcome::Dead {
+                    message: "gone".into(),
+                },
+            )
+            .await
+            .unwrap();
+        // A failed and a pending row beside it.
+        let failed = enqueue_claim(
+            &b.storage,
+            queue,
+            EnqueueRequest::new("k", json!({})),
+            "w-0",
+        )
+        .await;
+        b.storage
+            .finalize(
+                &failed,
+                Some("w-0"),
+                FinalizeOutcome::Failed {
+                    retry_after: Duration::from_hours(1),
+                    message: "later".into(),
+                },
+            )
+            .await
+            .unwrap();
+        let _pending = b
+            .storage
+            .enqueue(EnqueueRequest::new("k", json!({})).on_queue(queue))
+            .await
+            .unwrap();
+    }
+    for status in [
+        JobStatus::Dead,
+        JobStatus::Failed,
+        JobStatus::Pending,
+        JobStatus::InProgress,
+    ] {
+        assert_eq!(
+            b.storage
+                .cleanup_aged("relay", status, far_future)
+                .await
+                .unwrap(),
+            0,
+            "never-dead queue keeps {status:?} rows at any age"
+        );
+    }
+    assert_eq!(
+        b.storage
+            .cleanup_aged("plain", JobStatus::Dead, far_future)
+            .await
+            .unwrap(),
+        1,
+        "default queue still expires dead rows"
+    );
+    let relay = b.storage.count_by_status("relay").await.unwrap();
+    assert_eq!((relay.pending, relay.failed, relay.dead), (1, 1, 1));
+}
+
+#[tokio::test]
+async fn policy_never_dead_is_exempt_from_superseded_sweep() {
+    let b = bootstrap().await;
+    b.storage
+        .set_queue_policy("relay", QueuePolicy::new().never_dead())
+        .unwrap();
+    let mut failed = Vec::new();
+    for queue in ["relay", "plain"] {
+        let key = format!("{queue}-key");
+        let id = enqueue_claim(
+            &b.storage,
+            queue,
+            EnqueueRequest::new("k", json!({})).with_dedupe_key(key.clone()),
+            "w-0",
+        )
+        .await;
+        b.storage
+            .finalize(
+                &id,
+                Some("w-0"),
+                FinalizeOutcome::Failed {
+                    retry_after: Duration::from_hours(1),
+                    message: "later".into(),
+                },
+            )
+            .await
+            .unwrap();
+        // An active sibling with the same key supersedes it.
+        let sibling = b
+            .storage
+            .enqueue(
+                EnqueueRequest::new("k", json!({}))
+                    .on_queue(queue)
+                    .with_dedupe_key(key),
+            )
+            .await
+            .unwrap();
+        assert!(!sibling.is_deduped());
+        failed.push(id);
+    }
+    assert_eq!(b.storage.cleanup_superseded_retries().await.unwrap(), 1);
+    let relay = b.storage.get_job(&failed[0]).await.unwrap().unwrap();
+    assert_eq!(relay.status, JobStatus::Failed, "never-dead row untouched");
+    let plain = b.storage.get_job(&failed[1]).await.unwrap().unwrap();
+    assert_eq!(plain.status, JobStatus::Dead, "default queue unchanged");
 }

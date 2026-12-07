@@ -53,6 +53,7 @@ use tokio_util::sync::CancellationToken;
 use ulid::Ulid;
 
 use crate::storage::HeartbeatStatus;
+use crate::storage::QueuePolicy;
 use crate::storage::Storage;
 use crate::storage::error::Result;
 use crate::storage::types::{
@@ -340,6 +341,29 @@ impl QueueRuntime {
         let id = id.into();
         self.worker_id = (!id.is_empty()).then_some(id);
         self
+    }
+
+    /// Give `queue` a lifecycle policy (see [`QueuePolicy`]): delete jobs
+    /// on success, never move them to `dead`, never expire undelivered
+    /// ones. The policy is registered on this runtime's storage right away,
+    /// so the reaper, the retention sweep and [`cleanup_once`] /
+    /// [`reap_stale_jobs`] on the same storage honour it too. Queues without
+    /// a policy keep the legacy behaviour.
+    ///
+    /// Policies are process-local and not persisted: every process sharing
+    /// the queue database — including ones that only enqueue, or don't run
+    /// this queue — must register the same policy, or its reaper and
+    /// retention sweep treat the queue as a default one.
+    ///
+    /// # Errors
+    /// [`crate::StorageError::InvalidInput`] for an invalid queue name;
+    /// [`crate::StorageError::Config`] when the storage backend does not
+    /// support policies.
+    pub fn with_queue_policy(self, queue: impl Into<String>, policy: QueuePolicy) -> Result<Self> {
+        let queue = queue.into();
+        crate::storage::types::validate_queue_name(&queue)?;
+        self.storage.jobs.set_queue_policy(&queue, policy)?;
+        Ok(self)
     }
 
     /// Ensure a queue config row exists. Safe to call before or after
@@ -817,7 +841,9 @@ fn log_handler_outcome(job: &JobRecord, job_id: &JobId, outcome: &FinalizeOutcom
             error = %message,
             "worker: handler failed terminally (dead)",
         ),
-        FinalizeOutcome::Done | FinalizeOutcome::Throttled { .. } => {}
+        FinalizeOutcome::Done
+        | FinalizeOutcome::DoneAndDelete
+        | FinalizeOutcome::Throttled { .. } => {}
     }
 }
 
@@ -933,6 +959,7 @@ async fn worker_loop(
         // this path is rare (only on failure / throttle) and matches
         // the supervisor's per-tick config read.
         let backoff_cfg = fetch_backoff_cfg(&storage, &queue_name).await;
+        let policy = storage.jobs.queue_policy(&queue_name);
         // M2: a cancel that lands while (or just after) the handler
         // already returned `Done` must NOT rewrite the row as Dead — the
         // work happened (e-mail sent, API call committed), and recording
@@ -946,7 +973,7 @@ async fn worker_loop(
                 message: "cancelled by user".to_owned(),
             }
         } else {
-            map_outcome(&job, outcome, backoff_cfg.as_ref())
+            map_outcome(&job, outcome, backoff_cfg.as_ref(), policy)
         };
         log_handler_outcome(&job, &job_id, &finalize_outcome);
         // Capture the cool-down so this worker idles locally instead of
@@ -1070,13 +1097,38 @@ async fn fetch_backoff_cfg(
 ///
 /// When `backoff_cfg` is `None`, both arms degrade to the legacy
 /// shape (flat 60s for Throttled, no delay for Failed).
+///
+/// `policy` is the queue's [`QueuePolicy`]; the default policy leaves
+/// every arm exactly as described above. Otherwise:
+///  - `Done` → [`FinalizeOutcome::DoneAndDelete`] on a delete-on-success
+///    queue.
+///  - `Failed` / `Retry` on a never-dead queue never become `Dead`;
+///    `Failed` always uses the exponential curve (toggle ignored).
+///  - Stored messages are cut to [`QueuePolicy::MAX_ERROR_LEN`].
+///
+/// `Retry` uses the handler's delay for that job only, never cooling the
+/// queue; it spends the retry budget like `Failed` on a default queue.
 fn map_outcome(
     job: &JobRecord,
     outcome: JobOutcome,
     backoff_cfg: Option<&crate::storage::types::QueueConfigRow>,
+    policy: QueuePolicy,
 ) -> FinalizeOutcome {
+    let budget_spent = !policy.is_never_dead() && job.attempts >= job.max_attempts;
     match outcome {
+        JobOutcome::Done if policy.deletes_on_success() => FinalizeOutcome::DoneAndDelete,
         JobOutcome::Done => FinalizeOutcome::Done,
+        JobOutcome::Retry { after, reason } => {
+            let message = policy.bound_error(reason);
+            if budget_spent {
+                FinalizeOutcome::Dead { message }
+            } else {
+                FinalizeOutcome::Failed {
+                    retry_after: after,
+                    message,
+                }
+            }
+        }
         JobOutcome::Throttled { retry_after: _hint } => {
             // The handler's hint is intentionally ignored — the
             // runtime owns the throttle curve via per-queue config so
@@ -1103,15 +1155,19 @@ fn map_outcome(
                 cool_down_queue: true,
             }
         }
-        JobOutcome::Dead(msg) => FinalizeOutcome::Dead { message: msg },
+        JobOutcome::Dead(msg) => FinalizeOutcome::Dead {
+            message: policy.bound_error(msg),
+        },
         JobOutcome::Failed(msg) => {
-            if job.attempts >= job.max_attempts {
+            let msg = policy.bound_error(msg);
+            if budget_spent {
                 FinalizeOutcome::Dead { message: msg }
             } else {
                 // Mirror the Throttled arm: backoff_enabled toggles the
                 // curve shape — off → no delay (`max_attempts` still
                 // bounds the retry budget), on → the same exponential
-                // curve the queue config configures.
+                // curve the queue config configures. A never-dead queue
+                // has no budget to bound it, so it always takes the curve.
                 let (enabled, base, max) = backoff_cfg.map_or((false, 60, 1800), |c| {
                     (
                         c.backoff_enabled,
@@ -1119,6 +1175,7 @@ fn map_outcome(
                         c.backoff_max_seconds,
                     )
                 });
+                let enabled = enabled || policy.is_never_dead();
                 let retry_after = retry::failed_delay(job.attempts, enabled, base, max);
                 FinalizeOutcome::Failed {
                     retry_after,
@@ -1369,6 +1426,154 @@ async fn cleanup_loop(storage: Storage, host_id: String, shutdown: CancellationT
                     Err(e) => tracing::warn!(?e, "cleanup tick failed"),
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::expect_used,
+    clippy::panic,
+    reason = "unit tests crash loudly on setup/assert failure"
+)]
+mod map_outcome_tests {
+    use std::time::Duration;
+
+    use super::{JobOutcome, QueuePolicy, map_outcome};
+    use crate::storage::types::{FinalizeOutcome, JobRecord};
+
+    /// A claimed row on its `attempts`-th run, budget `max_attempts`.
+    fn job(attempts: i32, max_attempts: i32) -> JobRecord {
+        serde_json::from_value(serde_json::json!({
+            "id": "01J9ZK3QP7V8M2T4R6W0E9K7QF",
+            "queue_name": "relay",
+            "kind": "k",
+            "status": "in_progress",
+            "enqueued_at": "2026-01-01T00:00:00Z",
+            "scheduled_at": "2026-01-01T00:00:00Z",
+            "attempts": attempts,
+            "max_attempts": max_attempts,
+        }))
+        .expect("job record")
+    }
+
+    const NEVER_DEAD: QueuePolicy = QueuePolicy::new().never_dead();
+
+    #[test]
+    fn default_policy_keeps_legacy_mapping() {
+        let p = QueuePolicy::default();
+        assert!(matches!(
+            map_outcome(&job(1, 5), JobOutcome::Done, None, p),
+            FinalizeOutcome::Done
+        ));
+        assert!(matches!(
+            map_outcome(&job(5, 5), JobOutcome::Failed("x".into()), None, p),
+            FinalizeOutcome::Dead { .. }
+        ));
+        // Backoff off (no config) → immediately re-claimable, as before.
+        match map_outcome(&job(1, 5), JobOutcome::Failed("x".into()), None, p) {
+            FinalizeOutcome::Failed { retry_after, .. } => assert_eq!(retry_after, Duration::ZERO),
+            other => panic!("expected Failed, got {other:?}"),
+        }
+        let long = "e".repeat(QueuePolicy::MAX_ERROR_LEN * 2);
+        match map_outcome(&job(1, 5), JobOutcome::Failed(long.clone()), None, p) {
+            FinalizeOutcome::Failed { message, .. } => assert_eq!(message, long),
+            other => panic!("expected Failed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn delete_on_success_maps_done_to_delete() {
+        let p = QueuePolicy::new().delete_on_success();
+        assert!(matches!(
+            map_outcome(&job(1, 5), JobOutcome::Done, None, p),
+            FinalizeOutcome::DoneAndDelete
+        ));
+    }
+
+    #[test]
+    fn never_dead_failure_backs_off_past_the_budget() {
+        // attempts far beyond max_attempts, backoff toggle off (no config):
+        // still `Failed`, on the bounded curve (default 60s base, 1800s max).
+        match map_outcome(
+            &job(50, 5),
+            JobOutcome::Failed("x".into()),
+            None,
+            NEVER_DEAD,
+        ) {
+            FinalizeOutcome::Failed { retry_after, .. } => {
+                assert_eq!(retry_after, Duration::from_mins(30));
+            }
+            other => panic!("expected Failed, got {other:?}"),
+        }
+        match map_outcome(&job(0, 5), JobOutcome::Failed("x".into()), None, NEVER_DEAD) {
+            FinalizeOutcome::Failed { retry_after, .. } => {
+                assert_eq!(retry_after, Duration::from_mins(1));
+            }
+            other => panic!("expected Failed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn handler_dead_stays_dead_on_never_dead_queue() {
+        assert!(matches!(
+            map_outcome(
+                &job(1, 5),
+                JobOutcome::Dead("gone".into()),
+                None,
+                NEVER_DEAD
+            ),
+            FinalizeOutcome::Dead { .. }
+        ));
+    }
+
+    #[test]
+    fn retry_uses_the_handlers_delay_for_one_job() {
+        let out = map_outcome(
+            &job(1, 5),
+            JobOutcome::Retry {
+                after: Duration::from_secs(42),
+                reason: "upstream 503".into(),
+            },
+            None,
+            QueuePolicy::default(),
+        );
+        match out {
+            FinalizeOutcome::Failed {
+                retry_after,
+                message,
+            } => {
+                assert_eq!(retry_after, Duration::from_secs(42));
+                assert_eq!(message, "upstream 503");
+            }
+            other => panic!("expected Failed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn retry_spends_the_budget_only_on_default_queues() {
+        let retry = || JobOutcome::Retry {
+            after: Duration::from_secs(7),
+            reason: "r".into(),
+        };
+        assert!(matches!(
+            map_outcome(&job(5, 5), retry(), None, QueuePolicy::default()),
+            FinalizeOutcome::Dead { .. }
+        ));
+        assert!(matches!(
+            map_outcome(&job(500, 5), retry(), None, NEVER_DEAD),
+            FinalizeOutcome::Failed { .. }
+        ));
+    }
+
+    #[test]
+    fn policy_queues_bound_stored_errors() {
+        let long = "e".repeat(QueuePolicy::MAX_ERROR_LEN * 2);
+        match map_outcome(&job(1, 5), JobOutcome::Dead(long), None, NEVER_DEAD) {
+            FinalizeOutcome::Dead { message } => {
+                assert_eq!(message.len(), QueuePolicy::MAX_ERROR_LEN);
+            }
+            other => panic!("expected Dead, got {other:?}"),
         }
     }
 }

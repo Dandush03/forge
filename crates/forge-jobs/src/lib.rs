@@ -24,6 +24,10 @@
 //! - Cluster-wide rate-limit budget — handlers `acquire("slack")` /
 //!   `acquire("gh")` against a server-side token bucket; one upstream
 //!   429 drains the bucket so sibling pods don't each fire their own
+//! - Opt-in per-queue lifecycle policies ([`QueuePolicy`], set with
+//!   [`QueueRuntime::with_queue_policy`]): delete jobs atomically on
+//!   success, never move them to `dead`, never expire undelivered work.
+//!   Queues without one behave exactly as before
 //!
 //! ## Minimal consumer
 //!
@@ -147,8 +151,9 @@ pub use storage::{
     CronScheduleRecord, CronStorage, DeleteOutcome, DrainedSamples, EnqueueOutcome, EnqueueRequest,
     FinalizeOutcome, HeartbeatStatus, JobId, JobLatency, JobQueue, JobRecord, JobStatus,
     MetricBucket, NewCronSchedule, NewJob, PROCESS_WIDE_QUEUE, PodRecord, ProcessRecord,
-    ProcessRegistry, QueueConfig, QueueConfigRow, QueueCounts, RateLimitOutcome, RateLimitStorage,
-    SlotAssignment, Storage, StorageError, StorageInfo, TimelineEvent, TimelineEventType, metric,
+    ProcessRegistry, QueueConfig, QueueConfigRow, QueueCounts, QueuePolicy, RateLimitOutcome,
+    RateLimitStorage, SlotAssignment, Storage, StorageError, StorageInfo, TimelineEvent,
+    TimelineEventType, metric,
 };
 #[cfg(feature = "sqlite")]
 pub use storage::{SqliteConfig, SqliteStorage};

@@ -40,6 +40,8 @@ pub(crate) mod error;
 mod event_buffer;
 #[allow(unreachable_pub)]
 pub(crate) mod paths;
+#[allow(unreachable_pub)]
+pub(crate) mod policy;
 #[cfg(feature = "postgres")]
 #[allow(unreachable_pub)]
 pub(crate) mod postgres;
@@ -51,6 +53,7 @@ pub(crate) mod sqlite;
 pub(crate) mod types;
 
 pub use paths::{PathsError, QueuePaths};
+pub use policy::QueuePolicy;
 pub(crate) use retry::with_transient_retry;
 
 #[cfg(feature = "sqlite")]
@@ -202,10 +205,16 @@ pub trait JobQueue: Send + Sync + std::fmt::Debug {
     /// Find `in_progress` rows whose `heartbeat_at` is older than
     /// `stale_before` and revive them as a `Failed` outcome (so
     /// backoff still applies). Returns the count of revived rows.
+    ///
+    /// A row on a [`QueuePolicy::never_dead`] queue is always revived to
+    /// `failed` on the queue's backoff curve, never to `dead`.
     async fn revive_stale(&self, stale_before: DateTime<Utc>) -> Result<u64>;
 
     /// Delete aged `done` / `dead` rows on `queue` whose
     /// `completed_at < threshold`. Returns the count of removed rows.
+    ///
+    /// On a [`QueuePolicy::never_dead`] queue only `done` rows are ever
+    /// removed; any other `status` deletes nothing and returns 0.
     async fn cleanup_aged(
         &self,
         queue: &str,
@@ -350,6 +359,10 @@ pub trait JobQueue: Send + Sync + std::fmt::Debug {
     /// worker into a 1-second-backoff loop on the same row. Host code
     /// calls this once at boot to unstick any queue that landed in
     /// that state before the claim-time pre-filter was deployed.
+    ///
+    /// Rows on [`QueuePolicy::never_dead`] queues are left `failed`: the
+    /// claim pre-filter already skips them while the sibling is active,
+    /// and they become claimable again once it finishes.
     async fn cleanup_superseded_retries(&self) -> Result<u64>;
 
     /// Pending rows scheduled to run strictly after `now` (i.e. the
@@ -382,6 +395,31 @@ pub trait JobQueue: Send + Sync + std::fmt::Debug {
     /// backend with BLPOP-style blocking doesn't need explicit notify).
     async fn notify(&self, _queue: &str) -> Result<()> {
         Ok(())
+    }
+
+    /// Register `policy` as `queue`'s lifecycle policy in this process
+    /// (see [`QueuePolicy`]). Passing the default policy resets the queue
+    /// to legacy behaviour. Policies are process-local and not persisted:
+    /// every process sharing the database must register the same ones.
+    ///
+    /// The default implementation accepts only the default policy and
+    /// returns [`StorageError::Config`] for anything else, so a backend
+    /// that does not implement the policies can never silently ignore
+    /// one.
+    fn set_queue_policy(&self, queue: &str, policy: QueuePolicy) -> Result<()> {
+        if policy.is_default() {
+            Ok(())
+        } else {
+            Err(StorageError::Config(format!(
+                "queue {queue:?}: this storage backend does not support queue lifecycle policies"
+            )))
+        }
+    }
+
+    /// `queue`'s registered lifecycle policy, or [`QueuePolicy::default`]
+    /// when none was set in this process.
+    fn queue_policy(&self, _queue: &str) -> QueuePolicy {
+        QueuePolicy::default()
     }
 
     /// Snapshot of static facts about this storage backend, surfaced
