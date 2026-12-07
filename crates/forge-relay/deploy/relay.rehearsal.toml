@@ -1,0 +1,28 @@
+# Routes of the failover rehearsal: one `signed` route (HMAC-SHA256 of the
+# body in `x-signature`, with a `query_echo` GET handshake), forwarding to the
+# recording mock destination.
+#
+# No secret is in this file. Each `*_env` names the variable that carries
+# it; compose.rehearsal.yml fills them with throwaway values from
+# rehearse.sh. The database URL differs per region and comes from
+# FORGE_RELAY_DATABASE_URL.
+
+listen = "0.0.0.0:8080"
+ops_listen = "0.0.0.0:9090"
+ops_token_env = "RELAY_OPS_TOKEN"
+shutdown_timeout_secs = 15
+
+[[route]]
+name = "signed"
+path = "/in/signed"
+destination_url = "http://destination:9000/signed/in"
+forward_host = "relay.rehearsal.test"
+forward_headers = ["content-type", "x-signature"]
+max_body_bytes = 3145728
+concurrency = 2
+# Short delays so the rehearsal finishes in minutes.
+connect_timeout_secs = 2
+request_timeout_secs = 10
+retry = { base_secs = 1, max_secs = 5, client_error_secs = 30 }
+verifier = { kind = "hmac_sha256", header = "x-signature", prefix = "sha256=", encoding = "hex", secret_env = "RELAY_SIGNED_SECRET" }
+challenge = { kind = "query_echo", method = "GET", require = { "mode" = "subscribe" }, token_param = "token", token_env = "RELAY_HANDSHAKE_TOKEN", echo_param = "echo" }
