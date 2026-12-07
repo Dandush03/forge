@@ -50,6 +50,13 @@ pub const DEFAULT_MAX_BODY_BYTES: usize = 1024 * 1024;
 /// Most delivery slots a route may configure: Forge's per-queue worker cap.
 pub const MAX_CONCURRENCY: u16 = 64;
 
+/// Default size of the ingress connection pool (and most ingress commits in
+/// flight at once).
+pub const DEFAULT_INGRESS_CONNECTIONS: u32 = 8;
+/// Default size of the delivery connection pool (Forge's workers, claims,
+/// heartbeats, finalizes and background loops).
+pub const DEFAULT_DELIVERY_CONNECTIONS: u32 = 8;
+
 /// Default most requests in one ingress commit.
 pub const DEFAULT_BATCH_MAX_REQUESTS: usize = 128;
 /// Default byte budget of one ingress commit (4 MiB of bodies).
@@ -200,8 +207,12 @@ pub struct Config {
     pub listen: SocketAddr,
     /// This region's Postgres queue database.
     pub database_url: Secret,
-    /// Forge storage pool size.
-    pub database_max_connections: u32,
+    /// Connections of the ingress pool: at most this many ingress commits
+    /// are in flight at once.
+    pub ingress_max_connections: u32,
+    /// Connections of the delivery pool, used by Forge's workers and
+    /// background loops (claims, heartbeats, finalizes, rebalancing).
+    pub delivery_max_connections: u32,
     /// How long ingress waits for the durable enqueue before answering `503`.
     pub enqueue_timeout: Duration,
     /// How long the first request of an ingress commit waits for others
@@ -231,7 +242,10 @@ pub struct Config {
 struct FileConfig {
     listen: Option<SocketAddr>,
     database_url_env: Option<String>,
+    /// Replaced by the two pools; refused with a message naming them.
     database_max_connections: Option<u32>,
+    ingress_max_connections: Option<u32>,
+    delivery_max_connections: Option<u32>,
     enqueue_timeout_secs: Option<u64>,
     ingress_batch_window_ms: Option<u64>,
     ingress_batch_max_requests: Option<usize>,
@@ -346,6 +360,13 @@ impl Config {
             path: CONFIG_FILE_ENV.to_owned(),
             reason: parse_error(text, &e),
         })?;
+        if file.database_max_connections.is_some() {
+            return Err(invalid(
+                "database_max_connections",
+                "replaced by `ingress_max_connections` and `delivery_max_connections` \
+                 (separate pools for ingress and delivery)",
+            ));
+        }
         let env = |name: &str| env(name).filter(|v| !v.is_empty());
         let override_or = |key: &str, from_file: Option<SocketAddr>| {
             let name = format!("{ENV_PREFIX}{}", key.to_uppercase());
@@ -388,7 +409,12 @@ impl Config {
             listen: override_or("listen", file.listen)?
                 .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 8080))),
             database_url,
-            database_max_connections: file.database_max_connections.unwrap_or(10),
+            ingress_max_connections: file
+                .ingress_max_connections
+                .unwrap_or(DEFAULT_INGRESS_CONNECTIONS),
+            delivery_max_connections: file
+                .delivery_max_connections
+                .unwrap_or(DEFAULT_DELIVERY_CONNECTIONS),
             enqueue_timeout: secs(file.enqueue_timeout_secs, 5),
             ingress_batch_window: Duration::from_millis(file.ingress_batch_window_ms.unwrap_or(0)),
             ingress_batch_max_requests: file
@@ -416,8 +442,14 @@ impl Config {
                 hint: "the file must declare at least one [[route]]".to_owned(),
             });
         }
-        if self.database_max_connections == 0 {
-            return Err(invalid("database_max_connections", "must be positive"));
+        if self.ingress_max_connections == 0 {
+            return Err(invalid("ingress_max_connections", "must be positive"));
+        }
+        if self.delivery_max_connections < 2 {
+            return Err(invalid(
+                "delivery_max_connections",
+                "must be at least 2 (Forge's background loops share it with the workers)",
+            ));
         }
         if self.enqueue_timeout.is_zero() {
             return Err(invalid("enqueue_timeout_secs", "must be positive"));
@@ -973,6 +1005,37 @@ mod tests {
         assert!(e.contains("at least 16"), "{e}");
         let e = err(&EXAMPLE.replace("ops_token_env = \"RELAY_OPS\"", ""));
         assert!(e.contains("ops_token"), "{e}");
+    }
+
+    #[test]
+    fn ingress_and_delivery_have_their_own_pools() {
+        let c = load(EXAMPLE).unwrap();
+        assert_eq!(c.ingress_max_connections, DEFAULT_INGRESS_CONNECTIONS);
+        assert_eq!(c.delivery_max_connections, DEFAULT_DELIVERY_CONNECTIONS);
+        let tuned = EXAMPLE.replace(
+            "ops_listen",
+            "ingress_max_connections = 3\n        delivery_max_connections = 12\n        ops_listen",
+        );
+        let c = load(&tuned).unwrap();
+        assert_eq!(
+            (c.ingress_max_connections, c.delivery_max_connections),
+            (3, 12)
+        );
+        for (bad, key) in [
+            ("ingress_max_connections = 0", "ingress_max_connections"),
+            ("delivery_max_connections = 1", "delivery_max_connections"),
+        ] {
+            let e = err(&EXAMPLE.replace("ops_listen", &format!("{bad}\n        ops_listen")));
+            assert!(e.contains(key), "{bad}: {e}");
+        }
+        let e = err(&EXAMPLE.replace(
+            "ops_listen",
+            "database_max_connections = 10\n        ops_listen",
+        ));
+        assert!(
+            e.contains("ingress_max_connections") && e.contains("delivery_max_connections"),
+            "the old key names its replacements: {e}"
+        );
     }
 
     #[test]

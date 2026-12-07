@@ -40,7 +40,10 @@
 //! | `BENCH_INSTANCES` | `1,2` | relay processes on the same database |
 //! | `BENCH_WARMUP_SECS` | `2` | client time not measured |
 //! | `BENCH_DURATION_SECS` | `10` | measured window (drain: its cap) |
-//! | `BENCH_DB_POOL` | `10` | each relay's `database_max_connections` |
+//! | `BENCH_INGRESS_POOL` | relay default | each relay's `ingress_max_connections` |
+//! | `BENCH_DELIVERY_POOL` | relay default | each relay's `delivery_max_connections` |
+//! | `BENCH_BATCH_WINDOW_MS` | relay default | each relay's `ingress_batch_window_ms` |
+//! | `BENCH_BATCH_MAX` | relay default | each relay's `ingress_batch_max_requests` |
 //! | `BENCH_SYNC_COMMIT` | `on` | `off` sets `synchronous_commit = off` on the scenario database |
 //! | `BENCH_RATE` | `0` | total client requests per second, spread over the clients (`0`: closed loop, as fast as answers come back) |
 //! | `BENCH_LOG_DIR` | system temp | where each relay's stderr is written |
@@ -67,6 +70,7 @@
 
 use std::env;
 use std::error::Error;
+use std::fmt::Write as _;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -134,7 +138,8 @@ struct Settings {
     instances: Vec<usize>,
     warmup: Duration,
     duration: Duration,
-    db_pool: u32,
+    /// Global relay settings written into the routes file, when set.
+    knobs: Vec<(&'static str, u64)>,
     sync_commit_off: bool,
     rate: u32,
     log_dir: PathBuf,
@@ -190,7 +195,19 @@ impl Settings {
             instances: list("BENCH_INSTANCES", "1,2")?,
             warmup: Duration::from_secs(one("BENCH_WARMUP_SECS", 2)?),
             duration: Duration::from_secs(one("BENCH_DURATION_SECS", 10)?),
-            db_pool: one("BENCH_DB_POOL", 10)?,
+            knobs: [
+                ("BENCH_INGRESS_POOL", "ingress_max_connections"),
+                ("BENCH_DELIVERY_POOL", "delivery_max_connections"),
+                ("BENCH_BATCH_WINDOW_MS", "ingress_batch_window_ms"),
+                ("BENCH_BATCH_MAX", "ingress_batch_max_requests"),
+            ]
+            .into_iter()
+            .filter_map(|(var, key)| {
+                one::<u64>(var, u64::MAX)
+                    .map(|v| (v != u64::MAX).then_some((key, v)))
+                    .transpose()
+            })
+            .collect::<AnyResult<_>>()?,
             sync_commit_off: var("BENCH_SYNC_COMMIT").is_some_and(|v| v == "off"),
             rate: one("BENCH_RATE", 0)?,
             log_dir: var("BENCH_LOG_DIR").map_or_else(env::temp_dir, PathBuf::from),
@@ -250,11 +267,15 @@ fn start_mock(mock: Arc<Mock>) -> AnyResult<SocketAddr> {
 
 // ─── relays and their database ────────────────────────────────────────
 
-fn routes_toml(destination: SocketAddr, concurrency: u16, pool: u32) -> String {
+fn routes_toml(destination: SocketAddr, concurrency: u16, knobs: &[(&str, u64)]) -> String {
+    let knobs = knobs.iter().fold(String::new(), |mut out, (k, v)| {
+        let _ = writeln!(out, "{k} = {v}");
+        out
+    });
     format!(
         r#"
 listen = "127.0.0.1:0"
-database_max_connections = {pool}
+{knobs}
 
 [[route]]
 name = "{ROUTE}"
@@ -344,7 +365,7 @@ impl Scenario {
         admin.close().await;
         let db_url = with_database(&s.admin_url, &db_name)?;
 
-        let toml = routes_toml(destination, concurrency, s.db_pool);
+        let toml = routes_toml(destination, concurrency, &s.knobs);
         let config_file = TempFile(s.log_dir.join(format!("{}.toml", unique("relay-bench"))));
         std::fs::write(&config_file.0, &toml)?;
 
@@ -808,11 +829,19 @@ async fn main() -> AnyResult<()> {
     }
     describe_server(&s).await?;
     println!(
-        "relay: {} | warmup {} s, window {} s, relay pool {} | sync_commit {} | client rate {}",
+        "relay: {} | warmup {} s, window {} s | settings {} | sync_commit {} | client rate {}",
         s.relay_bin.display(),
         s.warmup.as_secs(),
         s.duration.as_secs(),
-        s.db_pool,
+        if s.knobs.is_empty() {
+            "defaults".to_owned()
+        } else {
+            s.knobs
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        },
         if s.sync_commit_off { "off" } else { "on" },
         if s.rate == 0 {
             "closed loop".to_owned()

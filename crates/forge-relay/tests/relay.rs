@@ -190,7 +190,8 @@ fn routes_toml(signed_dest: &str, token_dest: &str) -> String {
         r#"
 listen = "127.0.0.1:0"
 database_url_env = "TEST_RELAY_DATABASE_URL"
-database_max_connections = 5
+ingress_max_connections = 3
+delivery_max_connections = 5
 enqueue_timeout_secs = 2
 readiness_timeout_secs = 2
 shutdown_timeout_secs = 5

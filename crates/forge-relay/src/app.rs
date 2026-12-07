@@ -128,19 +128,25 @@ impl RunningRelay {
     }
 }
 
-/// Open storage, prepare every route's queue, start the workers and bind
-/// the listeners.
+/// Open the two storage pools, prepare every route's queue, start the
+/// workers and bind the listeners.
+///
+/// Ingress and delivery each get their own pool (`ingress_max_connections`,
+/// `delivery_max_connections`) on the same database, so a flood of requests
+/// cannot starve the workers of connections, nor a deep backlog starve
+/// ingress.
 pub async fn start(config: Config) -> Result<RunningRelay, RelayError> {
     config
         .validate()
         .map_err(|e| RelayError::Startup(e.to_string()))?;
-    let pg = PostgresStorage::open(
-        config.database_url.expose(),
-        config.database_max_connections,
-    )
-    .await?;
-    let storage = Storage::from_one(Arc::new(pg));
+    let storage = open_storage(&config, config.delivery_max_connections).await?;
     prepare_queues(&storage, &config).await?;
+    let ingress_storage = open_storage(&config, config.ingress_max_connections).await?;
+    for route in &config.routes {
+        ingress_storage
+            .jobs
+            .set_queue_policy(&route.name, relay_policy())?;
+    }
 
     let metrics = Arc::new(Metrics::new(config.routes.iter().map(|r| r.name.as_str())));
     let route_metrics = |name: &str| {
@@ -175,7 +181,7 @@ pub async fn start(config: Config) -> Result<RunningRelay, RelayError> {
     let readiness = Readiness::new(config.database_url.expose(), config.readiness_timeout)
         .map_err(|e| RelayError::Startup(format!("readiness pool: {e}")))?;
     let shared = Arc::new(Shared {
-        batcher: ingress_batcher(&config, &storage, &metrics),
+        batcher: ingress_batcher(&config, &ingress_storage, &metrics),
         readiness,
     });
     let ingress_routes = config
@@ -230,6 +236,13 @@ pub async fn start(config: Config) -> Result<RunningRelay, RelayError> {
     })
 }
 
+/// A Forge storage handle on the regional database with a pool of `max`
+/// connections (plus Forge's one `LISTEN` connection).
+async fn open_storage(config: &Config, max: u32) -> Result<Storage, RelayError> {
+    let pg = PostgresStorage::open(config.database_url.expose(), max).await?;
+    Ok(Storage::from_one(Arc::new(pg)))
+}
+
 /// The ingress group commit: one batch in flight per ingress connection.
 fn ingress_batcher(config: &Config, storage: &Storage, metrics: &Metrics) -> Batcher {
     Batcher::for_storage(
@@ -238,7 +251,7 @@ fn ingress_batcher(config: &Config, storage: &Storage, metrics: &Metrics) -> Bat
             window: config.ingress_batch_window,
             max_requests: config.ingress_batch_max_requests,
             max_bytes: config.ingress_batch_max_bytes,
-            max_in_flight: usize::try_from(config.database_max_connections).unwrap_or(1),
+            max_in_flight: usize::try_from(config.ingress_max_connections).unwrap_or(1),
         },
         config.enqueue_timeout,
         metrics.ingress().clone(),
