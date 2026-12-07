@@ -33,7 +33,7 @@ use chrono::{DateTime, Utc};
 use forge_jobs::{PostgresStorage, Storage};
 use forge_relay::app::{self, RunningRelay};
 use forge_relay::batcher::{BatchLimits, Batcher, SubmitError};
-use forge_relay::codec::encode_hex;
+use forge_relay::codec::{encode_base64, encode_hex};
 use forge_relay::config::Config;
 use forge_relay::envelope::Envelope;
 use forge_relay::ingress;
@@ -670,10 +670,15 @@ async fn concurrent_requests_share_commits_and_each_200_is_one_stored_row() {
     let relay = start(cfg).await;
     let pool = db.pool().await;
 
+    // 64 connections in flight at once: more than one commit's worth, and
+    // under a macOS listen backlog (128) that would reset the rest.
+    let gate = Arc::new(tokio::sync::Semaphore::new(64));
     let posts: Vec<_> = (0..200)
         .map(|i| {
             let addr = relay.public_addr();
+            let gate = gate.clone();
             tokio::spawn(async move {
+                let _permit = gate.acquire_owned().await.unwrap();
                 let body = sample_body(&format!("burst-{i}"));
                 let sig = sign(&body);
                 let status = client()
@@ -1209,11 +1214,15 @@ async fn delivery_is_byte_identical_forwards_host_and_headers_and_leaves_nothing
     .unwrap();
     let hex_marker = encode_hex(marker.as_bytes());
     let hex_sig = encode_hex(sig.as_bytes());
+    let b64_body = encode_base64(&body);
+    let b64_sig = encode_base64(sig.as_bytes());
     for table in tables {
         for needle in [
             marker,
             hex_marker.as_str(),
             hex_sig.as_str(),
+            b64_body.as_str(),
+            b64_sig.as_str(),
             job_id.as_str(),
         ] {
             let n: i64 = sqlx::query_scalar(&format!(
@@ -1230,6 +1239,76 @@ async fn delivery_is_byte_identical_forwards_host_and_headers_and_leaves_nothing
         metrics(&relay)
             .await
             .contains("forge_relay_deliveries_total{route=\"signed\"} 1")
+    );
+    relay.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backlog_is_delivered_in_batches_including_a_v2_row_and_leaves_no_rows_or_events() {
+    let db = test_db().await;
+    let mock = Mock::default();
+    let dest = mock.spawn().await;
+    let cfg = config(&db, &signed_destination(dest));
+    let storage = db.storage(&cfg).await;
+    pause_all(&storage, true).await;
+    let relay = start(cfg).await;
+    let pool = db.pool().await;
+
+    let mut sent = Vec::new();
+    for i in 0..30 {
+        let body = sample_body(&format!("backlog-{i}"));
+        assert_eq!(post_signed(&relay, &body).await, StatusCode::OK);
+        sent.push(body);
+    }
+    // A row written by the previous release, in the hex layout.
+    let old = sample_body("stored-as-v2");
+    let sig = sign(&old);
+    storage
+        .jobs
+        .enqueue(
+            forge_jobs::EnqueueRequest::new(
+                forge_relay::JOB_KIND,
+                serde_json::json!({
+                    "v": 2,
+                    "body_hex": encode_hex(&old),
+                    "headers": [
+                        {"name": "content-type", "value_hex": encode_hex(b"application/json")},
+                        {"name": "x-signature", "value_hex": encode_hex(sig.as_bytes())},
+                    ],
+                }),
+            )
+            .on_queue(SIGNED),
+        )
+        .await
+        .unwrap();
+    sent.push(old.clone());
+    assert_eq!(rows(&pool).await.len(), 31);
+
+    pause(&storage, SIGNED, false).await;
+    wait_for("the backlog drains", Duration::from_secs(30), || async {
+        rows(&pool).await.is_empty() && mock.seen().len() == 31
+    })
+    .await;
+    let seen = mock.seen();
+    let mut delivered: Vec<Vec<u8>> = seen.iter().map(|r| r.body.clone()).collect();
+    delivered.sort();
+    sent.sort();
+    assert_eq!(delivered, sent, "every job delivered exactly once");
+    let v2 = seen.iter().find(|r| r.body == old).unwrap();
+    assert_eq!(v2.header("x-signature"), Some(sig.as_str()));
+
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let events: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM queue_event WHERE queue_name = ANY($1)")
+            .bind(vec![SIGNED, TOKEN])
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(events, 0, "no timeline rows for the relay queues");
+    assert!(
+        metrics(&relay)
+            .await
+            .contains("forge_relay_deliveries_total{route=\"signed\"} 31")
     );
     relay.shutdown().await;
 }

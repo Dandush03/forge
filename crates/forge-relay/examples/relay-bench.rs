@@ -44,6 +44,7 @@
 //! | `BENCH_DELIVERY_POOL` | relay default | each relay's `delivery_max_connections` |
 //! | `BENCH_BATCH_WINDOW_MS` | relay default | each relay's `ingress_batch_window_ms` |
 //! | `BENCH_BATCH_MAX` | relay default | each relay's `ingress_batch_max_requests` |
+//! | `BENCH_CLAIM_BATCH` | relay default | each relay's `delivery_claim_batch` |
 //! | `BENCH_SYNC_COMMIT` | `on` | `off` sets `synchronous_commit = off` on the scenario database |
 //! | `BENCH_RATE` | `0` | total client requests per second, spread over the clients (`0`: closed loop, as fast as answers come back) |
 //! | `BENCH_LOG_DIR` | system temp | where each relay's stderr is written |
@@ -200,6 +201,7 @@ impl Settings {
                 ("BENCH_DELIVERY_POOL", "delivery_max_connections"),
                 ("BENCH_BATCH_WINDOW_MS", "ingress_batch_window_ms"),
                 ("BENCH_BATCH_MAX", "ingress_batch_max_requests"),
+                ("BENCH_CLAIM_BATCH", "delivery_claim_batch"),
             ]
             .into_iter()
             .filter_map(|(var, key)| {

@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use forge_jobs::{JobCtx, JobHandler, JobOutcome};
+use forge_jobs::{JobCtx, JobHandler, JobOutcome, JobRecord};
 use reqwest::StatusCode;
 use reqwest::header::{HOST, HeaderMap, HeaderValue, RETRY_AFTER};
 
@@ -223,15 +223,22 @@ impl JobHandler for DeliveryHandler {
         JOB_KIND
     }
 
-    async fn run(&self, ctx: JobCtx<'_>, payload: serde_json::Value) -> JobOutcome {
-        // The row says which queue (= route) the job is on and how many
-        // attempts Forge has counted on claim.
+    /// Only reached when called outside Forge's workers, which call
+    /// [`Self::run_claimed`] with the claimed row: reads the row, then
+    /// delivers as `run_claimed` does.
+    async fn run(&self, ctx: JobCtx<'_>, _payload: serde_json::Value) -> JobOutcome {
         let Ok(Some(job)) = ctx.storage.jobs.get_job(&ctx.job_id).await else {
             return JobOutcome::Retry {
                 after: JOB_READ_RETRY,
                 reason: "job_read".to_owned(),
             };
         };
+        self.run_claimed(ctx, &job).await
+    }
+
+    async fn run_claimed(&self, ctx: JobCtx<'_>, job: &JobRecord) -> JobOutcome {
+        // The claimed row says which queue (= route) the job is on and how
+        // many attempts Forge has counted, this one included.
         let Some(route) = self.routes.get(&job.queue_name) else {
             // Only reachable if a route was removed while its queue still
             // held jobs: keep them for an operator.
@@ -246,7 +253,7 @@ impl JobHandler for DeliveryHandler {
             };
         };
         let attempt = job.attempts;
-        let outcome = match Envelope::from_payload(&payload) {
+        let outcome = match Envelope::from_payload(&job.payload) {
             Ok(envelope) => route.forwarder.deliver(envelope, attempt).await,
             Err(_) => Attempt::Retry {
                 class: RetryClass::Payload,

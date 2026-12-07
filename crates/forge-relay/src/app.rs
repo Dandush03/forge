@@ -174,7 +174,9 @@ pub async fn start(config: Config) -> Result<RunningRelay, RelayError> {
         .with_worker_prefix(WORKER_PREFIX)
         .with_worker_version(env!("CARGO_PKG_VERSION"));
     for route in &config.routes {
-        runtime = runtime.with_queue_policy(route.name.clone(), relay_policy())?;
+        runtime = runtime
+            .with_queue_policy(route.name.clone(), relay_policy())?
+            .with_claim_batch(route.name.clone(), config.delivery_claim_batch);
     }
     let queue = runtime.start().await?;
 

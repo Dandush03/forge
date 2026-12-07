@@ -57,6 +57,10 @@ pub const DEFAULT_INGRESS_CONNECTIONS: u32 = 8;
 /// heartbeats, finalizes and background loops).
 pub const DEFAULT_DELIVERY_CONNECTIONS: u32 = 8;
 
+/// Default most jobs one delivery claim takes (never more than the free
+/// delivery slots).
+pub const DEFAULT_CLAIM_BATCH: usize = 32;
+
 /// Default most requests in one ingress commit.
 pub const DEFAULT_BATCH_MAX_REQUESTS: usize = 128;
 /// Default byte budget of one ingress commit (4 MiB of bodies).
@@ -213,6 +217,9 @@ pub struct Config {
     /// Connections of the delivery pool, used by Forge's workers and
     /// background loops (claims, heartbeats, finalizes, rebalancing).
     pub delivery_max_connections: u32,
+    /// Most jobs one delivery claim takes; a claim never takes more than the
+    /// route's free delivery slots on this instance.
+    pub delivery_claim_batch: usize,
     /// How long ingress waits for the durable enqueue before answering `503`.
     pub enqueue_timeout: Duration,
     /// How long the first request of an ingress commit waits for others
@@ -246,6 +253,7 @@ struct FileConfig {
     database_max_connections: Option<u32>,
     ingress_max_connections: Option<u32>,
     delivery_max_connections: Option<u32>,
+    delivery_claim_batch: Option<usize>,
     enqueue_timeout_secs: Option<u64>,
     ingress_batch_window_ms: Option<u64>,
     ingress_batch_max_requests: Option<usize>,
@@ -415,6 +423,7 @@ impl Config {
             delivery_max_connections: file
                 .delivery_max_connections
                 .unwrap_or(DEFAULT_DELIVERY_CONNECTIONS),
+            delivery_claim_batch: file.delivery_claim_batch.unwrap_or(DEFAULT_CLAIM_BATCH),
             enqueue_timeout: secs(file.enqueue_timeout_secs, 5),
             ingress_batch_window: Duration::from_millis(file.ingress_batch_window_ms.unwrap_or(0)),
             ingress_batch_max_requests: file
@@ -453,6 +462,12 @@ impl Config {
         }
         if self.enqueue_timeout.is_zero() {
             return Err(invalid("enqueue_timeout_secs", "must be positive"));
+        }
+        if !(1..=usize::from(MAX_CONCURRENCY)).contains(&self.delivery_claim_batch) {
+            return Err(invalid(
+                "delivery_claim_batch",
+                format!("must be 1-{MAX_CONCURRENCY}"),
+            ));
         }
         if self.ingress_batch_window > MAX_BATCH_WINDOW {
             return Err(invalid(
@@ -1021,9 +1036,16 @@ mod tests {
             (c.ingress_max_connections, c.delivery_max_connections),
             (3, 12)
         );
+        assert_eq!(c.delivery_claim_batch, DEFAULT_CLAIM_BATCH);
+        let c =
+            load(&EXAMPLE.replace("ops_listen", "delivery_claim_batch = 1\n        ops_listen"))
+                .unwrap();
+        assert_eq!(c.delivery_claim_batch, 1);
         for (bad, key) in [
             ("ingress_max_connections = 0", "ingress_max_connections"),
             ("delivery_max_connections = 1", "delivery_max_connections"),
+            ("delivery_claim_batch = 0", "delivery_claim_batch"),
+            ("delivery_claim_batch = 65", "delivery_claim_batch"),
         ] {
             let e = err(&EXAMPLE.replace("ops_listen", &format!("{bad}\n        ops_listen")));
             assert!(e.contains(key), "{bad}: {e}");
