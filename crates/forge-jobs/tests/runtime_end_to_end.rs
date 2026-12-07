@@ -481,3 +481,45 @@ async fn batched_queue_honours_an_in_process_cancel() {
     assert_eq!(row.last_error.as_deref(), Some("cancelled by user"));
     handle.shutdown_graceful(Duration::from_secs(5)).await;
 }
+
+#[tokio::test]
+async fn a_paused_batched_queue_claims_nothing_and_resumes_when_unpaused() {
+    let storage = sqlite_storage().await;
+    let (runtime, gauge) = batched_runtime(&storage, 2, 8).await;
+    storage
+        .config
+        .set_paused("relay", true)
+        .await
+        .expect("pause");
+    let handle = runtime.start().await.expect("start");
+    let mut ids = Vec::new();
+    for _ in 0..5 {
+        let req = EnqueueRequest::new(GAUGED_KIND, json!({})).on_queue("relay");
+        ids.push(
+            storage
+                .jobs
+                .enqueue(req)
+                .await
+                .expect("enqueue")
+                .id()
+                .clone(),
+        );
+    }
+    // Two supervisor ticks and several wakes: nothing is claimed.
+    tokio::time::sleep(Duration::from_millis(2_500)).await;
+    for id in &ids {
+        let row = storage.jobs.get_job(id).await.unwrap().expect("row");
+        assert_eq!(row.status, JobStatus::Pending, "paused: not claimed");
+    }
+    assert_eq!(gauge.peak.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    storage
+        .config
+        .set_paused("relay", false)
+        .await
+        .expect("unpause");
+    for id in &ids {
+        wait_for_row(&storage, id, "delivery after unpause", |row| row.is_none()).await;
+    }
+    handle.shutdown_graceful(Duration::from_secs(5)).await;
+}

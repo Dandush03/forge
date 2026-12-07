@@ -145,6 +145,18 @@ pub(super) async fn batch_worker_loop(
             }
         }
 
+        if running.is_empty() && *capacity.borrow() == 0 {
+            // Paused or no share: new work cannot be claimed, so a wake
+            // for it is no reason to look. Wait for the share to change
+            // (the heartbeat task keeps the process row fresh).
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => break,
+                changed = capacity.changed(), if capacity_open => capacity_open = changed.is_ok(),
+                () = tokio::time::sleep(IDLE_POLL), if !capacity_open => {}
+            }
+            continue;
+        }
         if running.is_empty() {
             // Nothing in flight and nothing to claim: the per-slot
             // workers' idle path (cool-down sleep, or wake / idle poll).
