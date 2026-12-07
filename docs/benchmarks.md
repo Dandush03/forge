@@ -144,11 +144,188 @@ delivery is a `2xx` from the destination followed by the job row's deletion.
 
 > **Read these as one laptop's numbers under its own load, not a capacity
 > promise.** Client, mock destination and relay processes share the host,
-> and Postgres runs in a VM. The host was not idle (load average about 10
-> from other workloads), and the same scenario measured about 30 % lower late
-> in the session than early. Compare rows **within** a table, or use the
-> interleaved repetitions below; do not compare across tables run at
-> different times.
+> Postgres runs in a VM, and the host carried other work (load average 4–10,
+> including another process using a full core). The **interleaved
+> before/after rounds** are the comparison of record: each round runs the
+> old and the new build back to back, so drift hits both alike. The full
+> matrix ran later, partly under heavier load (its drain rows are 2–3×
+> below the same scenarios in the rounds); compare rows within it, not with
+> other tables.
+
+## Before → after
+
+Baseline: `51ba836` (the first forge-relay release). After: this branch's
+head. Both are release builds of the same tree layout, run alternately in
+three rounds on 2026-12-07 13:12–13:29 EST against the same Postgres
+(`fsync` and `synchronous_commit` **on**), one instance, defaults
+everywhere (baseline: one pool of 10; after: ingress 8 + delivery 8, batch
+window 0, claim batch 32). Medians of the three rounds; every round is
+listed below.
+
+| measure | before | after | × |
+|---|---|---|---|
+| ingress 1 KiB, 16 clients | 2,169 req/s, p99 9.0 ms | 6,816 req/s, p99 3.3 ms | 3.1 |
+| ingress 1 KiB, 64 clients | 2,210 req/s, p99 33.3 ms | 21,459 req/s, p99 4.4 ms | 9.7 |
+| ingress 64 KiB, 16 clients | 1,045 req/s, p99 24.8 ms | 2,165 req/s, p99 18.1 ms | 2.1 |
+| ingress 64 KiB, 64 clients | 1,072 req/s, p99 77.9 ms | 2,731 req/s, p99 77.0 ms | 2.5 |
+| quiet ingress (50 req/s, 4 clients), p50 / p99 | 3.2 / 4.2 ms | 1.6 / 2.1 ms | — |
+| drain, concurrency 8, 0 ms destination | 774 msg/s | 3,042 msg/s | 3.9 |
+| drain, concurrency 32, 0 ms destination | 791 msg/s | 11,480 msg/s | 14.5 |
+| drain, concurrency 8, 50 ms destination (ceiling 160) | 130 msg/s | 148 msg/s | 1.1 |
+| drain, concurrency 32, 50 ms destination (ceiling 640) | 526 msg/s | 592 msg/s | 1.1 |
+| steady 1,000 req/s, concurrency 8, 0 ms: delivered, backlog | 461 msg/s, +538 rows/s | 999 msg/s, flat | — |
+| steady 2,000 req/s, concurrency 8, 0 ms: ingress, delivered | 1,508 req/s (could not keep the pace), 258 msg/s | 2,000 req/s, 1,729 msg/s (+264 rows/s) | — |
+| highest paced rate with a flat backlog, 0 ms destination | 1,000 req/s already grows here; the first release's own session found 200 (1 instance, c8) and 500 (2 instances, c32) | 2,000 req/s on 1 instance (c32), 5,000 on 2 instances (c32), from the paced runs below | — |
+
+Every round (ingress: req/s and p99 ms; drain: msg/s; paced: ingress req/s,
+delivered msg/s, backlog rows/s):
+
+| round | build | ingress 1 KiB ×16 | ingress 1 KiB ×64 | ingress 64 KiB ×16 | ingress 64 KiB ×64 | quiet p50/p99 | drain c8 0 ms | drain c8 50 ms | drain c32 0 ms | drain c32 50 ms | paced 1,000 c8 | paced 2,000 c8 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | before | 2232 / 8.8 | 2210 / 33.3 | 1045 / 24.8 | 1041 / 92.5 | 3.2/4.2 | 787 | 130 | 791 | 526 | 1000, 455, +544 | 1508, 258, +1249 |
+| 1 | after | 6806 / 3.3 | 21200 / 4.6 | 2142 / 18.4 | 2636 / 94.4 | 1.5/2.2 | 3580 | 148 | 10085 | 592 | 1000, 999, -1 | 2000, 1844, +153 |
+| 2 | before | 2148 / 9.0 | 2140 / 33.4 | 1079 / 23.0 | 1088 / 70.9 | 3.1/3.8 | 774 | 130 | 769 | 526 | 1000, 471, +528 | 1504, 257, +1246 |
+| 2 | after | 6816 / 3.2 | 21472 / 4.4 | 2165 / 18.1 | 2731 / 77.0 | 1.6/2.1 | 3042 | 148 | 11480 | 592 | 1000, 999, -1 | 2000, 1611, +387 |
+| 3 | before | 2169 / 11.3 | 2217 / 33.0 | 1037 / 27.2 | 1072 / 77.9 | 3.3/4.2 | 772 | 127 | 796 | 523 | 1000, 461, +538 | 1520, 260, +1260 |
+| 3 | after | 6860 / 3.3 | 21459 / 4.4 | 2246 / 16.5 | 2774 / 71.9 | 1.6/2.0 | 3022 | 148 | 11584 | 590 | 1000, 999, -1 | 1996, 1729, +264 |
+
+## What changed, and what each change bought
+
+Profiling the baseline (below) found round trips and commits, not CPU or
+`fsync`, to be the cost: four round trips and two transactions per accepted
+request, eleven round trips and four commits per delivered message. Each
+change was measured on its own before the next one:
+
+1. **forge-jobs: one-statement plain enqueue.** An enqueue without a dedupe
+   key (single or bulk) is one multi-row `INSERT … FROM unnest(…)` that also
+   sends the wake: one round trip and one commit, where the baseline used
+   `BEGIN`, `INSERT`, `COMMIT` and a separate `pg_notify` transaction.
+2. **Ingress group commit.** Requests wait in a batcher that writes
+   everything queued as one insert and answers each with `200` only after
+   that commit; a failed batch answers `503` to every request in it and
+   stores none. At most `ingress_max_connections` batches are in flight; a
+   lone request is written at once (window 0). First measurement:
+   1 KiB × 64 clients went from ~1,900 to ~15,000 req/s.
+3. **Separate ingress and delivery pools.** Neither side can starve the
+   other of connections (the baseline's documented bottleneck).
+4. **Payload v3 (base64).** A third smaller than hex, so less JSON for
+   Postgres to parse per insert (measured at ~3.3 µs per KiB of JSONB text).
+   The column stays `jsonb`; `json` would parse in about half the time but
+   is a schema change, which was out of scope.
+5. **Batched delivery** (forge-jobs `with_claim_batch`, opt-in): one worker
+   per route claims as many jobs as it has free slots in one statement,
+   heartbeats every held job in one statement, and deletes successes
+   together under the ownership guard; the relay routes from the claimed row
+   instead of re-reading it. Drain at concurrency 8 went from ~700 to
+   ~1,450 msg/s, and to ~2,100 once change 6 was in.
+6. **A paused batched worker no longer wakes on every enqueue** (it waits
+   for its share to change), which removed one claim, one heartbeat and one
+   config read per ingress commit while a route is paused.
+7. **The batched delete overlaps the next claim** (they touch different
+   rows): drain at concurrency 8 went from ~2,250 to ~3,800 msg/s and at 32
+   from ~6,200 to ~10,600 (same session, back to back).
+8. **Deferred wakes** (forge-jobs `defer_wakes`, opt-in, used by relay
+   ingress). Sampling `pg_stat_activity` with two instances showed 159 of
+   205 active samples waiting on `Lock:object`: Postgres takes a
+   database-wide lock in a notifying transaction's pre-commit and holds it
+   through the WAL flush, so every notifying insert committed alone. Ingress
+   now commits without `NOTIFY` and a background task sends the wakes right
+   after in statements of their own (no WAL, so the lock is brief), several
+   commits per wake. Two instances, interleaved, two rounds:
+
+   | variant | 1 KiB ×16 | 1 KiB ×64 | 64 KiB ×16 | 64 KiB ×64 |
+   |---|---|---|---|---|
+   | notify in the insert | 3,644 / 3,679 req/s | 11,947 / 12,036 | 2,443 / 2,461 | 3,032 / 3,104 |
+   | deferred wake | 5,462 / 5,381 req/s | 16,196 / 16,432 | 2,598 / 2,450 | 3,057 / 3,004 |
+
+   One instance was unchanged (within 3 %).
+
+## Profiling findings
+
+Baseline (`51ba836`), 2026-12-07, Postgres with `pg_stat_statements`:
+
+- **`pg_test_fsync`** in the Postgres container (the VM's overlay disk):
+  `fdatasync` 16,569 ops/s (60 µs), `open_datasync` 17,880, `fsync` 9,068.
+  The disk is not the limit: a single connection can commit far more often
+  than the relay did.
+- **Round trip host → VM:** `SELECT 1` p50 0.393 ms (p99 0.599);
+  autocommit `INSERT` 0.437 ms; `BEGIN`/`INSERT`/`COMMIT` 1.058 ms; a
+  64-row `INSERT` 0.761 ms. Concurrent tiny autocommit inserts reach
+  1,609/s on one connection and 12,105/s on 32 (group commit works).
+- **Ingress, 1 KiB, 16 clients:** 2,244 req/s, p50 7.1 ms. Per request:
+  4 round trips (`BEGIN`, `INSERT` at 0.061 ms server time, `COMMIT`,
+  `SELECT pg_notify` in its own transaction), 15.2 WAL records, 3.7 KB of
+  WAL and 0.91 WAL syncs. Relay at most 49 % of a core, Postgres about one
+  core of 14: latency-bound, not CPU-bound.
+- **Drain, concurrency 8, 0 ms:** 700 msg/s. Per job 11 round trips and
+  4 commits: claim; process heartbeat (current job); the relay's `get_job`;
+  the queue's backoff config (read even on success); `BEGIN`, delete,
+  delete events, a no-op cooldown update, `COMMIT`; process heartbeat
+  (clear).
+- **JSONB parsing** costs about 3.3 µs per KiB of payload text on the server
+  (a 128 KiB hex text row: 0.85 ms); base64 is 0.67× the size of hex.
+- **Wake path:** one `NOTIFY` per enqueue, each waking one idle worker.
+- **The 64 KiB tail.** At 64 KiB the new build writes WAL at about
+  200 MB/s; with the stock `max_wal_size = 1GB` that forces a checkpoint
+  every few seconds (15 requested checkpoints in a 25 s profile), and those
+  checkpoints are the long p99 at 64 clients. A larger `max_wal_size` is a
+  server setting, outside the relay.
+
+The new build, same tooling:
+
+- **Ingress, 1 KiB, 64 clients** (15,600 req/s while profiled): 34,093
+  insert statements for about 190,000 requests (≈ 5.5 requests per commit,
+  0.15 ms each on the server), 5,608 wake statements (one per ≈ 6 commits),
+  20,100 WAL syncs (≈ 1.7 commits per flush). Postgres 1.1–1.5 cores,
+  relay 60 % and client 44 % of a core.
+- **Drain, concurrency 32, 0 ms** (7,600 msg/s while profiled): 1,878
+  claims and 1,876 deletes for 30,000 jobs (16 per statement), no other
+  per-job statement. Postgres 0.5–1.3 cores, relay 16 % of a core.
+
+## What limits throughput now
+
+- **Ingress** is bound by Postgres doing the inserts (JSONB parsing, index
+  maintenance on 9 indexes, WAL) and by the host the client and relay share:
+  Postgres uses 1–1.5 cores, the relay and client most of another. Large
+  bodies are bound by WAL volume and the checkpoints it forces.
+- **Delivery** is bound per route by its worker's cycle: one claim and one
+  delete per batch (overlapped) plus the destination's latency. With a fast
+  destination it scales with `concurrency` (527 / 1,079 / 3,168 msg/s at
+  2 / 8 / 32 in the loaded matrix, 3,042 and 11,480 at 8 and 32 in the
+  rounds); with a 50 ms destination it sits at 92 % of the
+  `concurrency / latency` ceiling.
+- **Combined**, closed-loop ingress at these rates outruns any delivery
+  setting with a slow destination; that is the queue doing its job.
+
+## Tuning measurements
+
+Single runs, back to back, one instance, an earlier build of this branch
+(before the deferred wake, which does not change one-instance numbers).
+
+`ingress_batch_window_ms` × `ingress_max_connections`, 1 KiB (req/s, p99 ms):
+
+| window | pool | 16 clients | 64 clients |
+|---|---|---|---|
+| 0 | 4 | 8,645 (3.4) | 23,298 (4.5) |
+| 0 | 8 | 6,467 (3.2) | 22,811 (4.0) |
+| 0 | 16 | 4,173 (4.7) | 14,756 (5.5) |
+| 2 ms | 4 | 3,098 (7.6) | 11,248 (8.1) |
+| 2 ms | 8 | 3,054 (7.6) | 10,616 (8.3) |
+| 2 ms | 16 | 3,046 (7.8) | 10,640 (8.5) |
+
+Pool 4 against 8, two interleaved repetitions (req/s): 1 KiB ×16
+9,277 / 8,182 vs 6,966 / 6,952; 1 KiB ×64 25,596 / 25,543 vs 23,024 /
+22,752; 64 KiB ×16 1,861 / 1,511 vs 2,350 / 2,408; 64 KiB ×64 2,098 /
+2,075 vs 2,682 / 2,838. Smaller pools win on small bodies and lose on large
+ones, so the default stays 8.
+
+`delivery_claim_batch`, drain 1 KiB, 0 ms (msg/s):
+
+| claim batch | concurrency 8 | concurrency 32 |
+|---|---|---|
+| 1 | 1,178 | 1,170 |
+| 8 | 4,079 | 6,806 |
+| 32 | 3,142 | 10,578 |
 
 ## Method
 
@@ -160,37 +337,31 @@ delivery is a `2xx` from the destination followed by the job row's deletion.
   database is dropped afterwards. Bodies are JSON padded with pseudo-random
   text, so storage compression does not flatter them. Every client
   measurement has a 2 s warm-up and a 10 s window.
-- **Ingress.** Deliveries are paused (`paused` on the route's queue) and the
-  clients run closed loop: each sends its next request when the previous
-  answer arrives. Accepted req/s counts the `200`s started inside the
-  window; latency is the client's request time.
+- **Ingress.** Deliveries are paused and the clients run closed loop: each
+  sends its next request when the previous answer arrives. Accepted req/s
+  counts the `200`s started inside the window; latency is the client's
+  request time. *Quiet* ingress is paced at 50 req/s from 4 clients.
 - **Drain.** Ingress is stopped. A backlog is enqueued directly while paused
   (the same stored payload ingress writes), then the queue is unpaused.
   Delivered msg/s is measured from the first delivery for up to 10 s, or
-  until the backlog is empty. Backlogs are sized so the window does not run
-  dry at the expected rate, capped at 30,000 rows or 256 MiB of bodies.
-  *Ramp* is the time from unpausing to the first delivery (Forge's
-  supervisor ticks every second).
+  until the backlog is empty, capped at 30,000 rows or 256 MiB of bodies.
+  *Ramp* is the time from unpausing to the first delivery.
 - **Combined.** Ingress and delivery run at once from an empty queue, after
-  6 s for Forge's rebalancer to settle the worker shares. Ingress is closed
-  loop in the main sweep and paced to a total rate in a supplement.
-  *Backlog rows/s* is the change in queue rows over the window: a positive
-  value means delivery is not keeping up.
-- **Defaults.** Every relay uses `database_max_connections = 10` (the
-  default) and retries of 1–5 s. Route concurrency is the regional total,
-  which Forge splits across the instances.
+  6 s for Forge's rebalancer to settle the worker shares, closed loop or
+  paced to a total rate. *Backlog rows/s* is the change in queue rows over
+  the window: positive means delivery is not keeping up.
+- **Durability.** `fsync` and `synchronous_commit` are on in every table
+  except the one labelled otherwise.
 
 ## Machine
 
 | | |
 |---|---|
-| host | Apple M5 Max, 18 cores (6 performance + 12 efficiency), 48 GiB RAM |
-| OS | macOS 27.2.1; `uname -a`: `Darwin 27.2.0 Darwin Kernel Version 27.2.0: Wed Oct 14 23:47:58 PDT 2026; root:xnu-13432.41.4~25/RELEASE_ARM64_T6050 arm64` |
+| host | Apple M5 Max, 18 cores (6 performance + 12 efficiency), 48 GiB RAM, macOS 27.2.1 |
 | VM | colima (macOS Virtualization.Framework, virtiofs), aarch64, 14 vCPU, 24 GiB, Ubuntu 24.04.4, kernel 6.8.0-117, Docker 29.5.2 |
-| Postgres | `postgres:16` image, PostgreSQL 16.16 (Debian 16.16-1.pgdg13+1), data on the VM's overlay disk (no host mount) |
-| Postgres container limits | none (`NanoCpus=0`, `CpuQuota=0`, `Memory=0`, `shm` 64 MiB): bounded only by the VM |
-| Postgres settings | stock: `fsync=on`, `synchronous_commit=on`, `wal_sync_method=fdatasync`, `full_page_writes=on`, `shared_buffers=128MB`, `max_connections=100` |
-| relay | release profile (`lto = "thin"`, `codegen-units = 1`), rustc 1.98.0, running natively on the host |
+| Postgres | `postgres:16` image, PostgreSQL 16.16, data on the VM's overlay disk, no container limits |
+| Postgres settings | stock: `fsync=on`, `synchronous_commit=on`, `wal_sync_method=fdatasync`, `full_page_writes=on`, `shared_buffers=128MB`, `max_wal_size=1GB`, `max_connections=100` |
+| relay | release profile (`lto = "thin"`, `codegen-units = 1`), rustc 1.98.0, native on the host |
 
 ## Commands
 
@@ -202,283 +373,217 @@ cargo build --release -p forge-relay --bin forge-relay --example relay-bench
 export BENCH_DATABASE_URL=postgres://postgres:postgres@127.0.0.1:55433/postgres
 B=target/release/examples/relay-bench
 
-# main sweep: every table under "Results"
+# before/after, one round (repeat three times, alternating the two builds;
+# the baseline build comes from a worktree at 51ba836)
+BENCH_MODES=ingress BENCH_INSTANCES=1 $B
+BENCH_MODES=ingress BENCH_INSTANCES=1 BENCH_BODY_BYTES=1024 BENCH_CLIENTS=4 BENCH_RATE=50 $B
+BENCH_MODES=drain BENCH_INSTANCES=1 BENCH_BODY_BYTES=1024 BENCH_ROUTE_CONCURRENCY=8,32 $B
+for rate in 1000 2000; do
+  BENCH_MODES=combined BENCH_INSTANCES=1 BENCH_BODY_BYTES=1024 BENCH_CLIENTS=16 \
+    BENCH_ROUTE_CONCURRENCY=8 BENCH_LATENCY_MS=0 BENCH_RATE=$rate $B
+done
+
+# full matrix
 $B
 
-# supplements
-BENCH_DB_POOL=40 BENCH_MODES=ingress BENCH_INSTANCES=1 $B
-BENCH_DB_POOL=40 BENCH_MODES=drain BENCH_ROUTE_CONCURRENCY=8,32 $B
-BENCH_DB_POOL=40 BENCH_MODES=combined BENCH_BODY_BYTES=1024 BENCH_INSTANCES=1 \
-  BENCH_ROUTE_CONCURRENCY=8,32 BENCH_CLIENTS=16 $B
-BENCH_RATE=200 BENCH_MODES=combined BENCH_INSTANCES=1 BENCH_CLIENTS=16 $B
-BENCH_RATE=500 BENCH_MODES=combined BENCH_BODY_BYTES=1024 BENCH_CLIENTS=16 $B
-BENCH_SYNC_COMMIT=off BENCH_MODES=ingress BENCH_INSTANCES=1 $B
-BENCH_SYNC_COMMIT=off BENCH_MODES=drain BENCH_INSTANCES=1 \
-  BENCH_ROUTE_CONCURRENCY=8 BENCH_LATENCY_MS=0 $B
-
-# interleaved repetitions: three rounds, each running ingress then drain for
-# (sync on, pool 10), (sync off, pool 10), (sync on, pool 40)
-export BENCH_BODY_BYTES=1024 BENCH_INSTANCES=1 BENCH_CLIENTS=16 \
-  BENCH_ROUTE_CONCURRENCY=32 BENCH_LATENCY_MS=0
-for round in 1 2 3; do
-  for v in "on 10" "off 10" "on 40"; do
-    set -- $v
-    for mode in ingress drain; do
-      BENCH_SYNC_COMMIT=$1 BENCH_DB_POOL=$2 BENCH_MODES=$mode $B
-    done
-  done
+# paced steady state
+for rate in 500 2000 5000 10000; do
+  BENCH_RATE=$rate BENCH_MODES=combined BENCH_BODY_BYTES=1024 BENCH_INSTANCES=1,2 \
+    BENCH_CLIENTS=64 BENCH_ROUTE_CONCURRENCY=8,32 $B
 done
+BENCH_RATE=500 BENCH_MODES=combined BENCH_BODY_BYTES=65536 BENCH_INSTANCES=1 \
+  BENCH_CLIENTS=16 BENCH_ROUTE_CONCURRENCY=8,32 $B
+
+# not durable, for comparison
+BENCH_SYNC_COMMIT=off BENCH_MODES=ingress BENCH_INSTANCES=1 $B
+
+# knobs: BENCH_INGRESS_POOL, BENCH_DELIVERY_POOL, BENCH_BATCH_WINDOW_MS,
+# BENCH_BATCH_MAX, BENCH_CLAIM_BATCH set the relay keys of the same names
 
 docker rm -f relay-bench-pg
 ```
 
-## Results (main sweep: `fsync` on, `synchronous_commit` on, pool 10)
+## Full matrix (after; `fsync` and `synchronous_commit` on, defaults)
+
+Ran 13:29–13:54 EST, partly while another process held a core: read rows
+against each other.
 
 ### Ingress (deliveries paused)
 
 | body | instances | clients | accepted req/s | p50 ms | p95 ms | p99 ms | non-200 |
 |---|---|---|---|---|---|---|---|
-| 1 KiB | 1 | 16 | 1926 | 8.2 | 10.0 | 11.3 | 0 |
-| 1 KiB | 1 | 64 | 1935 | 32.6 | 37.6 | 40.4 | 0 |
-| 1 KiB | 2 | 16 | 2786 | 5.6 | 7.2 | 8.3 | 0 |
-| 1 KiB | 2 | 64 | 2728 | 22.4 | 26.9 | 32.0 | 0 |
-| 64 KiB | 1 | 16 | 859 | 16.4 | 35.0 | 47.8 | 0 |
-| 64 KiB | 1 | 64 | 914 | 64.7 | 83.8 | 165.6 | 0 |
-| 64 KiB | 2 | 16 | 1060 | 11.2 | 16.3 | 63.5 | 0 |
-| 64 KiB | 2 | 64 | 1133 | 47.4 | 68.3 | 248.2 | 0 |
+| 1 KiB | 1 | 16 | 7514 | 2.1 | 2.8 | 3.1 | 0 |
+| 1 KiB | 1 | 64 | 19982 | 3.1 | 4.3 | 4.9 | 0 |
+| 1 KiB | 2 | 16 | 5166 | 3.0 | 4.0 | 4.6 | 0 |
+| 1 KiB | 2 | 64 | 15261 | 4.1 | 5.5 | 6.5 | 0 |
+| 64 KiB | 1 | 16 | 1819 | 7.2 | 16.1 | 25.5 | 0 |
+| 64 KiB | 1 | 64 | 1708 | 25.6 | 109.2 | 186.1 | 0 |
+| 64 KiB | 2 | 16 | 1669 | 8.6 | 12.9 | 27.1 | 0 |
+| 64 KiB | 2 | 64 | 1762 | 24.9 | 80.8 | 173.3 | 0 |
 
 ### Drain (ingress stopped, prefilled backlog)
 
 | body | instances | route concurrency | destination latency | backlog | delivered msg/s | ramp s |
 |---|---|---|---|---|---|---|
-| 1 KiB | 1 | 2 | 0 ms | 30000 | 242 | 0.1 |
-| 1 KiB | 1 | 2 | 50 ms | 800 | 33 | 0.2 |
-| 1 KiB | 1 | 8 | 0 ms | 30000 | 642 | 0.7 |
-| 1 KiB | 1 | 8 | 50 ms | 2600 | 126 | 0.2 |
-| 1 KiB | 1 | 32 | 0 ms | 30000 | 644 | 0.9 |
-| 1 KiB | 1 | 32 | 50 ms | 9800 | 478 | 0.2 |
-| 1 KiB | 2 | 2 | 0 ms | 30000 | 320 | 0.1 |
-| 1 KiB | 2 | 2 | 50 ms | 800 | 34 | 0.2 |
-| 1 KiB | 2 | 8 | 0 ms | 30000 | 835 | 0.4 |
-| 1 KiB | 2 | 8 | 50 ms | 2600 | 129 | 0.1 |
-| 1 KiB | 2 | 32 | 0 ms | 30000 | 1126 | 0.5 |
-| 1 KiB | 2 | 32 | 50 ms | 9800 | 529 | 0.2 |
-| 64 KiB | 1 | 2 | 0 ms | 4096 | 252 | 0.1 |
-| 64 KiB | 1 | 2 | 50 ms | 800 | 33 | 0.2 |
-| 64 KiB | 1 | 8 | 0 ms | 4096 | 572 | 0.1 |
-| 64 KiB | 1 | 8 | 50 ms | 2600 | 128 | 0.1 |
-| 64 KiB | 1 | 32 | 0 ms | 4096 | 567 | 0.1 |
-| 64 KiB | 1 | 32 | 50 ms | 4096 | 498 | 0.2 |
-| 64 KiB | 2 | 2 | 0 ms | 4096 | 246 | 0.1 |
-| 64 KiB | 2 | 2 | 50 ms | 800 | 33 | 0.1 |
-| 64 KiB | 2 | 8 | 0 ms | 4096 | 594 | 0.1 |
-| 64 KiB | 2 | 8 | 50 ms | 2600 | 130 | 0.1 |
-| 64 KiB | 2 | 32 | 0 ms | 4096 | 784 | 0.1 |
-| 64 KiB | 2 | 32 | 50 ms | 4096 | 505 | 0.2 |
+| 1 KiB | 1 | 2 | 0 ms | 30000 | 527 | 0.9 |
+| 1 KiB | 1 | 2 | 50 ms | 800 | 36 | 0.4 |
+| 1 KiB | 1 | 8 | 0 ms | 30000 | 1079 | 0.5 |
+| 1 KiB | 1 | 8 | 50 ms | 2600 | 134 | 0.5 |
+| 1 KiB | 1 | 32 | 0 ms | 30000 | 3168 | 0.4 |
+| 1 KiB | 1 | 32 | 50 ms | 9800 | 526 | 0.5 |
+| 1 KiB | 2 | 2 | 0 ms | 30000 | 545 | 0.1 |
+| 1 KiB | 2 | 2 | 50 ms | 800 | 35 | 0.5 |
+| 1 KiB | 2 | 8 | 0 ms | 30000 | 1388 | 0.4 |
+| 1 KiB | 2 | 8 | 50 ms | 2600 | 143 | 0.5 |
+| 1 KiB | 2 | 32 | 0 ms | 30000 | 4848 | 0.1 |
+| 1 KiB | 2 | 32 | 50 ms | 9800 | 574 | 0.4 |
+| 64 KiB | 1 | 2 | 0 ms | 4096 | 332 | 0.3 |
+| 64 KiB | 1 | 2 | 50 ms | 800 | 35 | 0.5 |
+| 64 KiB | 1 | 8 | 0 ms | 4096 | 643 | 0.4 |
+| 64 KiB | 1 | 8 | 50 ms | 2600 | 143 | 0.3 |
+| 64 KiB | 1 | 32 | 0 ms | 4096 | 1810 | 0.3 |
+| 64 KiB | 1 | 32 | 50 ms | 4096 | 554 | 0.4 |
+| 64 KiB | 2 | 2 | 0 ms | 4096 | 675 | 0.3 |
+| 64 KiB | 2 | 2 | 50 ms | 800 | 36 | 0.4 |
+| 64 KiB | 2 | 8 | 0 ms | 4096 | 921 | 0.3 |
+| 64 KiB | 2 | 8 | 50 ms | 2600 | 143 | 0.4 |
+| 64 KiB | 2 | 32 | 0 ms | 4096 | 2342 | 0.2 |
+| 64 KiB | 2 | 32 | 50 ms | 4096 | 567 | 0.3 |
 
 ### Combined (closed-loop ingress and delivery at once, from empty)
 
 | body | instances | route concurrency | clients | destination latency | ingress req/s | ingress p99 ms | delivered msg/s | backlog rows/s | backlog at end |
 |---|---|---|---|---|---|---|---|---|---|
-| 1 KiB | 1 | 2 | 16 | 0 ms | 1970 | 10.2 | 85 | +1884 | 22749 |
-| 1 KiB | 1 | 2 | 16 | 50 ms | 2190 | 9.1 | 27 | +2161 | 25951 |
-| 1 KiB | 1 | 2 | 64 | 0 ms | 2208 | 33.6 | 23 | +2182 | 26271 |
-| 1 KiB | 1 | 2 | 64 | 50 ms | 2199 | 35.1 | 14 | +2182 | 26349 |
-| 1 KiB | 1 | 8 | 16 | 0 ms | 1554 | 12.4 | 266 | +1287 | 15489 |
-| 1 KiB | 1 | 8 | 16 | 50 ms | 1966 | 10.3 | 106 | +1860 | 22361 |
-| 1 KiB | 1 | 8 | 64 | 0 ms | 1994 | 39.0 | 84 | +1909 | 23043 |
-| 1 KiB | 1 | 8 | 64 | 50 ms | 2056 | 36.9 | 55 | +1999 | 23920 |
-| 1 KiB | 1 | 32 | 16 | 0 ms | 787 | 25.1 | 532 | +255 | 3078 |
-| 1 KiB | 1 | 32 | 16 | 50 ms | 1259 | 18.4 | 359 | +899 | 10885 |
-| 1 KiB | 1 | 32 | 64 | 0 ms | 1418 | 62.4 | 238 | +1179 | 14417 |
-| 1 KiB | 1 | 32 | 64 | 50 ms | 1741 | 44.4 | 198 | +1541 | 18588 |
-| 1 KiB | 2 | 2 | 16 | 0 ms | 2790 | 7.3 | 125 | +2661 | 31966 |
-| 1 KiB | 2 | 2 | 16 | 50 ms | 2761 | 12.6 | 29 | +2730 | 32852 |
-| 1 KiB | 2 | 2 | 64 | 0 ms | 3068 | 27.8 | 32 | +3033 | 36572 |
-| 1 KiB | 2 | 2 | 64 | 50 ms | 3096 | 26.1 | 18 | +3076 | 36908 |
-| 1 KiB | 2 | 8 | 16 | 0 ms | 2017 | 10.3 | 355 | +1660 | 20005 |
-| 1 KiB | 2 | 8 | 16 | 50 ms | 2464 | 9.0 | 113 | +2349 | 28269 |
-| 1 KiB | 2 | 8 | 64 | 0 ms | 2508 | 29.7 | 106 | +2399 | 28722 |
-| 1 KiB | 2 | 8 | 64 | 50 ms | 2594 | 34.5 | 64 | +2527 | 30529 |
-| 1 KiB | 2 | 32 | 16 | 0 ms | 976 | 21.2 | 667 | +309 | 3725 |
-| 1 KiB | 2 | 32 | 16 | 50 ms | 1744 | 12.8 | 410 | +1333 | 16230 |
-| 1 KiB | 2 | 32 | 64 | 0 ms | 1869 | 70.5 | 315 | +1552 | 18646 |
-| 1 KiB | 2 | 32 | 64 | 50 ms | 2428 | 32.4 | 247 | +2179 | 26312 |
-| 64 KiB | 1 | 2 | 16 | 0 ms | 805 | 42.7 | 41 | +763 | 9459 |
-| 64 KiB | 1 | 2 | 16 | 50 ms | 896 | 31.7 | 21 | +875 | 10549 |
-| 64 KiB | 1 | 2 | 64 | 0 ms | 992 | 77.1 | 11 | +980 | 11914 |
-| 64 KiB | 1 | 2 | 64 | 50 ms | 996 | 111.1 | 8 | +989 | 12040 |
-| 64 KiB | 1 | 8 | 16 | 0 ms | 796 | 24.5 | 159 | +637 | 7624 |
-| 64 KiB | 1 | 8 | 16 | 50 ms | 842 | 26.0 | 81 | +760 | 9323 |
-| 64 KiB | 1 | 8 | 64 | 0 ms | 919 | 94.9 | 40 | +878 | 10585 |
-| 64 KiB | 1 | 8 | 64 | 50 ms | 931 | 77.0 | 32 | +899 | 10989 |
-| 64 KiB | 1 | 32 | 16 | 0 ms | 458 | 41.2 | 336 | +120 | 1473 |
-| 64 KiB | 1 | 32 | 16 | 50 ms | 598 | 32.7 | 262 | +335 | 4065 |
-| 64 KiB | 1 | 32 | 64 | 0 ms | 825 | 87.8 | 144 | +682 | 8234 |
-| 64 KiB | 1 | 32 | 64 | 50 ms | 834 | 111.5 | 117 | +717 | 8648 |
-| 64 KiB | 2 | 2 | 16 | 0 ms | 1306 | 18.9 | 79 | +1225 | 15097 |
-| 64 KiB | 2 | 2 | 16 | 50 ms | 1341 | 21.6 | 24 | +1303 | 16238 |
-| 64 KiB | 2 | 2 | 64 | 0 ms | 1386 | 58.2 | 16 | +1369 | 16322 |
-| 64 KiB | 2 | 2 | 64 | 50 ms | 1438 | 194.7 | 11 | +1426 | 17407 |
-| 64 KiB | 2 | 8 | 16 | 0 ms | 1081 | 20.7 | 241 | +841 | 10164 |
-| 64 KiB | 2 | 8 | 16 | 50 ms | 1325 | 17.6 | 98 | +1227 | 14857 |
-| 64 KiB | 2 | 8 | 64 | 0 ms | 1373 | 120.7 | 62 | +1311 | 15960 |
-| 64 KiB | 2 | 8 | 64 | 50 ms | 1331 | 72.7 | 42 | +1287 | 15910 |
-| 64 KiB | 2 | 32 | 16 | 0 ms | 521 | 49.4 | 400 | +120 | 1470 |
-| 64 KiB | 2 | 32 | 16 | 50 ms | 693 | 50.5 | 290 | +402 | 4969 |
-| 64 KiB | 2 | 32 | 64 | 0 ms | 831 | 152.3 | 147 | +681 | 8328 |
-| 64 KiB | 2 | 32 | 64 | 50 ms | 700 | 183.2 | 101 | +597 | 7543 |
+| 1 KiB | 1 | 2 | 16 | 0 ms | 4067 | 5.9 | 415 | +3628 | 44351 |
+| 1 KiB | 1 | 2 | 16 | 50 ms | 4462 | 5.4 | 37 | +4407 | 53148 |
+| 1 KiB | 1 | 2 | 64 | 0 ms | 10636 | 11.3 | 327 | +9301 | 122516 |
+| 1 KiB | 1 | 2 | 64 | 50 ms | 12418 | 9.9 | 33 | +11084 | 152108 |
+| 1 KiB | 1 | 8 | 16 | 0 ms | 3203 | 8.4 | 1145 | +2041 | 24294 |
+| 1 KiB | 1 | 8 | 16 | 50 ms | 3444 | 8.9 | 142 | +3211 | 40576 |
+| 1 KiB | 1 | 8 | 64 | 0 ms | 8753 | 13.6 | 914 | +6921 | 93169 |
+| 1 KiB | 1 | 8 | 64 | 50 ms | 9083 | 13.0 | 131 | +8045 | 106506 |
+| 1 KiB | 1 | 32 | 16 | 0 ms | 3343 | 8.4 | 2876 | +350 | 2683 |
+| 1 KiB | 1 | 32 | 16 | 50 ms | 4090 | 6.5 | 564 | +3379 | 42557 |
+| 1 KiB | 1 | 32 | 64 | 0 ms | 10719 | 10.7 | 2734 | +6936 | 85213 |
+| 1 KiB | 1 | 32 | 64 | 50 ms | 10992 | 10.9 | 515 | +9331 | 123326 |
+| 1 KiB | 2 | 2 | 16 | 0 ms | 2932 | 18.0 | 500 | +2371 | 27642 |
+| 1 KiB | 2 | 2 | 16 | 50 ms | 2852 | 24.4 | 34 | +2787 | 29664 |
+| 1 KiB | 2 | 2 | 64 | 0 ms | 7333 | 29.9 | 399 | +6529 | 85234 |
+| 1 KiB | 2 | 2 | 64 | 50 ms | 5282 | 23.9 | 32 | +4965 | 59843 |
+| 1 KiB | 2 | 8 | 16 | 0 ms | 2555 | 20.3 | 834 | +1693 | 18476 |
+| 1 KiB | 2 | 8 | 16 | 50 ms | 2906 | 17.1 | 138 | +2724 | 35172 |
+| 1 KiB | 2 | 8 | 64 | 0 ms | 5503 | 38.2 | 610 | +4581 | 56479 |
+| 1 KiB | 2 | 8 | 64 | 50 ms | 9800 | 11.5 | 134 | +8838 | 115529 |
+| 1 KiB | 2 | 32 | 16 | 0 ms | 3387 | 8.4 | 2993 | +268 | 1825 |
+| 1 KiB | 2 | 32 | 16 | 50 ms | 3462 | 7.6 | 567 | +2814 | 35344 |
+| 1 KiB | 2 | 32 | 64 | 0 ms | 8841 | 13.1 | 2534 | +5463 | 69360 |
+| 1 KiB | 2 | 32 | 64 | 50 ms | 9338 | 12.0 | 518 | +7842 | 107660 |
+| 64 KiB | 1 | 2 | 16 | 0 ms | 676 | 170.8 | 133 | +540 | 7320 |
+| 64 KiB | 1 | 2 | 16 | 50 ms | 1215 | 76.6 | 32 | +1180 | 14208 |
+| 64 KiB | 1 | 2 | 64 | 0 ms | 1607 | 296.5 | 243 | +1362 | 17817 |
+| 64 KiB | 1 | 2 | 64 | 50 ms | 2032 | 255.5 | 34 | +1995 | 25798 |
+| 64 KiB | 1 | 8 | 16 | 0 ms | 1774 | 23.6 | 1078 | +695 | 8337 |
+| 64 KiB | 1 | 8 | 16 | 50 ms | 2150 | 17.0 | 140 | +2008 | 24327 |
+| 64 KiB | 1 | 8 | 64 | 0 ms | 2150 | 142.8 | 812 | +1341 | 16355 |
+| 64 KiB | 1 | 8 | 64 | 50 ms | 2504 | 105.9 | 133 | +2365 | 28647 |
+| 64 KiB | 1 | 32 | 16 | 0 ms | 1651 | 19.8 | 1651 | -1 | 0 |
+| 64 KiB | 1 | 32 | 16 | 50 ms | 1939 | 18.8 | 525 | +1413 | 16800 |
+| 64 KiB | 1 | 32 | 64 | 0 ms | 1920 | 94.7 | 1853 | +68 | 672 |
+| 64 KiB | 1 | 32 | 64 | 50 ms | 2352 | 94.3 | 481 | +1870 | 22753 |
+| 64 KiB | 2 | 2 | 16 | 0 ms | 2234 | 20.5 | 494 | +1737 | 21145 |
+| 64 KiB | 2 | 2 | 16 | 50 ms | 2576 | 15.0 | 35 | +2538 | 30787 |
+| 64 KiB | 2 | 2 | 64 | 0 ms | 2697 | 109.9 | 341 | +2353 | 28799 |
+| 64 KiB | 2 | 2 | 64 | 50 ms | 2898 | 110.5 | 33 | +2851 | 35153 |
+| 64 KiB | 2 | 8 | 16 | 0 ms | 2081 | 16.1 | 944 | +1134 | 13710 |
+| 64 KiB | 2 | 8 | 16 | 50 ms | 2463 | 16.0 | 135 | +2325 | 28443 |
+| 64 KiB | 2 | 8 | 64 | 0 ms | 2594 | 88.5 | 627 | +1966 | 24067 |
+| 64 KiB | 2 | 8 | 64 | 50 ms | 2929 | 102.0 | 128 | +2796 | 34318 |
+| 64 KiB | 2 | 32 | 16 | 0 ms | 1656 | 21.5 | 1656 | -3 | 0 |
+| 64 KiB | 2 | 32 | 16 | 50 ms | 1515 | 49.8 | 458 | +1056 | 14485 |
+| 64 KiB | 2 | 32 | 64 | 0 ms | 1403 | 175.7 | 940 | +461 | 5941 |
+| 64 KiB | 2 | 32 | 64 | 50 ms | 1616 | 107.3 | 370 | +1244 | 15949 |
 
-## Supplements
+With two instances and few clients, each instance's batches are smaller, so
+the same load makes more, smaller commits; one instance with 16 clients
+batches better than two with 8 each. Ingress is not a reason to add
+instances on one database; delivery capacity and availability are.
 
-### `database_max_connections = 40`
+## Paced steady state (open loop)
 
-Run right after the main sweep.
+Does the backlog stay flat at a given total rate? 1 KiB bodies, 64 clients:
+
+| body | instances | route concurrency | clients | destination latency | ingress req/s | ingress p99 ms | delivered msg/s | backlog rows/s | backlog at end |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 KiB | 1 | 8 | 64 | 0 ms | 499 | 19.2 | 499 | -1 | 15 |
+| 1 KiB | 1 | 8 | 64 | 50 ms | 499 | 23.8 | 134 | +365 | 4421 |
+| 1 KiB | 1 | 32 | 64 | 0 ms | 499 | 5.6 | 499 | +0 | 0 |
+| 1 KiB | 1 | 32 | 64 | 50 ms | 499 | 21.9 | 499 | +0 | 32 |
+| 1 KiB | 2 | 8 | 64 | 0 ms | 499 | 13.7 | 499 | +0 | 0 |
+| 1 KiB | 2 | 8 | 64 | 50 ms | 499 | 12.6 | 147 | +352 | 4256 |
+| 1 KiB | 2 | 32 | 64 | 0 ms | 499 | 13.9 | 499 | +0 | 0 |
+| 1 KiB | 2 | 32 | 64 | 50 ms | 499 | 6.0 | 499 | +0 | 0 |
+| 1 KiB | 1 | 8 | 64 | 0 ms | 1997 | 4.9 | 1675 | +319 | 3215 |
+| 1 KiB | 1 | 8 | 64 | 50 ms | 1997 | 5.3 | 149 | +1845 | 22224 |
+| 1 KiB | 1 | 32 | 64 | 0 ms | 1997 | 5.3 | 1995 | +0 | 0 |
+| 1 KiB | 1 | 32 | 64 | 50 ms | 1997 | 21.1 | 542 | +1452 | 17418 |
+| 1 KiB | 2 | 8 | 64 | 0 ms | 1997 | 19.1 | 2266 | -272 | 0 |
+| 1 KiB | 2 | 8 | 64 | 50 ms | 1997 | 5.7 | 148 | +1845 | 22216 |
+| 1 KiB | 2 | 32 | 64 | 0 ms | 1997 | 5.6 | 1993 | +0 | 0 |
+| 1 KiB | 2 | 32 | 64 | 50 ms | 1997 | 5.9 | 594 | +1399 | 16864 |
+| 1 KiB | 1 | 8 | 64 | 0 ms | 4998 | 5.0 | 2343 | +2604 | 28671 |
+| 1 KiB | 1 | 8 | 64 | 50 ms | 4998 | 5.1 | 149 | +4827 | 58232 |
+| 1 KiB | 1 | 32 | 64 | 0 ms | 4998 | 4.9 | 4820 | +125 | 825 |
+| 1 KiB | 1 | 32 | 64 | 50 ms | 5005 | 4.9 | 595 | +4385 | 52864 |
+| 1 KiB | 2 | 8 | 64 | 0 ms | 4998 | 5.9 | 2755 | +2223 | 26359 |
+| 1 KiB | 2 | 8 | 64 | 50 ms | 4998 | 5.5 | 149 | +4833 | 58240 |
+| 1 KiB | 2 | 32 | 64 | 0 ms | 4998 | 6.0 | 4992 | -4 | 0 |
+| 1 KiB | 2 | 32 | 64 | 50 ms | 4998 | 5.9 | 597 | +4395 | 52896 |
+| 1 KiB | 1 | 8 | 64 | 0 ms | 9997 | 5.1 | 2000 | +7809 | 93616 |
+| 1 KiB | 1 | 8 | 64 | 50 ms | 9997 | 5.0 | 148 | +9692 | 118184 |
+| 1 KiB | 1 | 32 | 64 | 0 ms | 9997 | 5.3 | 4483 | +5304 | 57184 |
+| 1 KiB | 1 | 32 | 64 | 50 ms | 9997 | 5.1 | 591 | +9239 | 112736 |
+| 1 KiB | 2 | 8 | 64 | 0 ms | 9993 | 6.2 | 1642 | +8145 | 98698 |
+| 1 KiB | 2 | 8 | 64 | 50 ms | 9997 | 5.2 | 147 | +9684 | 118184 |
+| 1 KiB | 2 | 32 | 64 | 0 ms | 9997 | 5.7 | 4206 | +5576 | 62537 |
+| 1 KiB | 2 | 32 | 64 | 50 ms | 9997 | 5.9 | 590 | +9237 | 112743 |
+
+At 500 req/s of 64 KiB bodies, one instance, 16 clients:
+
+| body | instances | route concurrency | clients | destination latency | ingress req/s | ingress p99 ms | delivered msg/s | backlog rows/s | backlog at end |
+|---|---|---|---|---|---|---|---|---|---|
+| 64 KiB | 1 | 8 | 16 | 0 ms | 499 | 15.7 | 499 | +0 | 0 |
+| 64 KiB | 1 | 8 | 16 | 50 ms | 499 | 14.6 | 146 | +353 | 4248 |
+| 64 KiB | 1 | 32 | 16 | 0 ms | 499 | 17.7 | 500 | -1 | 0 |
+| 64 KiB | 1 | 32 | 16 | 50 ms | 499 | 14.9 | 501 | -2 | 16 |
+
+## `synchronous_commit = off` (not durable: a crash can lose acknowledged requests)
+
+Set on the scenario databases only, right after the paced runs:
 
 | body | instances | clients | accepted req/s | p50 ms | p95 ms | p99 ms | non-200 |
 |---|---|---|---|---|---|---|---|
-| 1 KiB | 1 | 16 | 2093 | 7.4 | 9.7 | 11.7 | 0 |
-| 1 KiB | 1 | 64 | 2535 | 23.1 | 38.0 | 58.1 | 0 |
-| 64 KiB | 1 | 16 | 666 | 22.1 | 35.2 | 72.1 | 0 |
-| 64 KiB | 1 | 64 | 810 | 75.4 | 115.8 | 138.4 | 0 |
+| 1 KiB | 1 | 16 | 7945 | 2.0 | 2.6 | 2.9 | 0 |
+| 1 KiB | 1 | 64 | 23643 | 2.7 | 3.6 | 3.9 | 0 |
+| 64 KiB | 1 | 16 | 2418 | 5.8 | 11.1 | 13.8 | 0 |
+| 64 KiB | 1 | 64 | 2832 | 19.6 | 50.0 | 85.4 | 0 |
 
-| body | instances | route concurrency | destination latency | backlog | delivered msg/s | ramp s |
-|---|---|---|---|---|---|---|
-| 1 KiB | 1 | 8 | 0 ms | 30000 | 455 | 0.9 |
-| 1 KiB | 1 | 8 | 50 ms | 2600 | 126 | 0.6 |
-| 1 KiB | 1 | 32 | 0 ms | 30000 | 1134 | 0.6 |
-| 1 KiB | 1 | 32 | 50 ms | 9800 | 460 | 0.6 |
-| 1 KiB | 2 | 8 | 0 ms | 30000 | 524 | 0.6 |
-| 1 KiB | 2 | 8 | 50 ms | 2600 | 125 | 0.6 |
-| 1 KiB | 2 | 32 | 0 ms | 30000 | 1051 | 1.0 |
-| 1 KiB | 2 | 32 | 50 ms | 9800 | 461 | 0.6 |
-| 64 KiB | 1 | 8 | 0 ms | 4096 | 295 | 0.5 |
-| 64 KiB | 1 | 8 | 50 ms | 2600 | 122 | 0.7 |
-| 64 KiB | 1 | 32 | 0 ms | 4096 | 594 | 0.5 |
-| 64 KiB | 1 | 32 | 50 ms | 4096 | 375 | 0.7 |
-| 64 KiB | 2 | 8 | 0 ms | 4096 | 336 | 0.6 |
-| 64 KiB | 2 | 8 | 50 ms | 2600 | 118 | 0.6 |
-| 64 KiB | 2 | 32 | 0 ms | 4096 | 408 | 0.5 |
-| 64 KiB | 2 | 32 | 50 ms | 4096 | 379 | 0.6 |
+Against the durable ingress in the rounds (6,816 / 21,459 / 2,165 /
+2,731 req/s), turning durability off gains 4–17 %: commit flushes are
+shared by the batches and are no longer the cost. The relay's measured
+configuration keeps it on.
 
-| body | instances | route concurrency | clients | destination latency | ingress req/s | ingress p99 ms | delivered msg/s | backlog rows/s | backlog at end |
-|---|---|---|---|---|---|---|---|---|---|
-| 1 KiB | 1 | 8 | 16 | 0 ms | 1683 | 21.4 | 306 | +1375 | 17365 |
-| 1 KiB | 1 | 8 | 16 | 50 ms | 1905 | 16.2 | 105 | +1795 | 22137 |
-| 1 KiB | 1 | 32 | 16 | 0 ms | 1000 | 25.4 | 706 | +292 | 3683 |
-| 1 KiB | 1 | 32 | 16 | 50 ms | 1621 | 19.0 | 395 | +1220 | 15083 |
+## Caveats
 
-### Paced ingress (open loop), default pool
-
-Does the backlog grow at a given steady rate? At 200 req/s in total, on one
-instance:
-
-| body | instances | route concurrency | clients | destination latency | ingress req/s | ingress p99 ms | delivered msg/s | backlog rows/s | backlog at end |
-|---|---|---|---|---|---|---|---|---|---|
-| 1 KiB | 1 | 2 | 16 | 0 ms | 200 | 19.8 | 168 | +30 | 349 |
-| 1 KiB | 1 | 2 | 16 | 50 ms | 200 | 11.5 | 33 | +166 | 2002 |
-| 1 KiB | 1 | 8 | 16 | 0 ms | 200 | 35.1 | 200 | -2 | 0 |
-| 1 KiB | 1 | 8 | 16 | 50 ms | 200 | 15.4 | 126 | +73 | 908 |
-| 1 KiB | 1 | 32 | 16 | 0 ms | 200 | 41.8 | 200 | -1 | 0 |
-| 1 KiB | 1 | 32 | 16 | 50 ms | 200 | 39.3 | 201 | -1 | 0 |
-| 64 KiB | 1 | 2 | 16 | 0 ms | 186 | 211.1 | 60 | +125 | 1498 |
-| 64 KiB | 1 | 2 | 16 | 50 ms | 198 | 136.6 | 24 | +174 | 2086 |
-| 64 KiB | 1 | 8 | 16 | 0 ms | 200 | 115.7 | 164 | +35 | 356 |
-| 64 KiB | 1 | 8 | 16 | 50 ms | 200 | 104.9 | 92 | +109 | 1305 |
-| 64 KiB | 1 | 32 | 16 | 0 ms | 193 | 158.8 | 175 | +17 | 166 |
-| 64 KiB | 1 | 32 | 16 | 50 ms | 193 | 166.0 | 170 | +23 | 249 |
-
-At 500 req/s in total, with 1 KiB bodies:
-
-| body | instances | route concurrency | clients | destination latency | ingress req/s | ingress p99 ms | delivered msg/s | backlog rows/s | backlog at end |
-|---|---|---|---|---|---|---|---|---|---|
-| 1 KiB | 1 | 2 | 16 | 0 ms | 499 | 31.0 | 123 | +374 | 4492 |
-| 1 KiB | 1 | 2 | 16 | 50 ms | 499 | 27.1 | 30 | +468 | 5633 |
-| 1 KiB | 1 | 8 | 16 | 0 ms | 494 | 55.4 | 255 | +238 | 2709 |
-| 1 KiB | 1 | 8 | 16 | 50 ms | 493 | 57.9 | 116 | +376 | 4536 |
-| 1 KiB | 1 | 32 | 16 | 0 ms | 444 | 70.9 | 301 | +142 | 1646 |
-| 1 KiB | 1 | 32 | 16 | 50 ms | 497 | 45.2 | 295 | +202 | 2228 |
-| 1 KiB | 2 | 2 | 16 | 0 ms | 499 | 35.7 | 135 | +364 | 4321 |
-| 1 KiB | 2 | 2 | 16 | 50 ms | 499 | 14.4 | 31 | +468 | 5628 |
-| 1 KiB | 2 | 8 | 16 | 0 ms | 499 | 14.5 | 423 | +76 | 799 |
-| 1 KiB | 2 | 8 | 16 | 50 ms | 499 | 9.6 | 125 | +374 | 4504 |
-| 1 KiB | 2 | 32 | 16 | 0 ms | 499 | 28.9 | 499 | -2 | 0 |
-| 1 KiB | 2 | 32 | 16 | 50 ms | 499 | 17.7 | 447 | +51 | 576 |
-
-### `synchronous_commit = off` (not durable: a crash can lose acknowledged requests)
-
-Set on the scenario databases only; everything else is as in the main sweep.
-These ran late in the session, so compare them with the interleaved
-repetitions below, not with the main sweep.
-
-| body | instances | clients | accepted req/s | p50 ms | p95 ms | p99 ms | non-200 |
-|---|---|---|---|---|---|---|---|
-| 1 KiB | 1 | 16 | 1437 | 10.9 | 13.5 | 15.5 | 0 |
-| 1 KiB | 1 | 64 | 1331 | 44.8 | 69.2 | 93.5 | 0 |
-| 64 KiB | 1 | 16 | 542 | 25.2 | 52.1 | 103.5 | 0 |
-| 64 KiB | 1 | 64 | 582 | 105.9 | 143.1 | 219.5 | 0 |
-
-| body | instances | route concurrency | destination latency | backlog | delivered msg/s | ramp s |
-|---|---|---|---|---|---|---|
-| 1 KiB | 1 | 8 | 0 ms | 30000 | 547 | 0.7 |
-| 64 KiB | 1 | 8 | 0 ms | 4096 | 339 | 0.5 |
-
-### Interleaved repetitions (the comparisons that matter)
-
-1 KiB bodies, one instance, 16 clients, route concurrency 32, 0 ms
-destination latency. Ingress is in accepted req/s and drain in delivered
-msg/s. Each round runs the three variants back to back, so host drift
-affects them alike.
-
-| round | ingress: sync on, pool 10 | ingress: sync off, pool 10 | ingress: sync on, pool 40 | drain: sync on, pool 10 | drain: sync off, pool 10 | drain: sync on, pool 40 |
-|---|---|---|---|---|---|---|
-| 1 | 1267 | 1471 | 1996 | 480 | 492 | 1054 |
-| 2 | 1342 | 1392 | 1939 | 461 | 475 | 1047 |
-| 3 | 1378 | 1400 | 2068 | 455 | 500 | 1110 |
-
-## What limits the numbers
-
-1. **The relay's connection pool: the bottleneck found.** Ingress and every
-   delivery worker of a process share one Forge pool
-   (`database_max_connections`, default 10), and a delivery costs several
-   short round trips (claim, heartbeats, the job read, finalize). With 32
-   slots on one instance and the default pool, drain stays at about
-   460 msg/s, no more than with 8 slots; with 40 connections it reaches
-   about 1,070, consistently across the three rounds. Ingress on one
-   instance is flat from 16 to 64 clients at the default pool and rises
-   about 50 % with 40 connections. In the combined runs the two sides
-   starve each other: under saturating ingress, 2 delivery slots deliver
-   8–85 msg/s where a pure drain gets 33–250, and 32 slots take connections
-   away from ingress. This is configuration, not a code defect, so the code is
-   unchanged. The crate README's "Sizing the pool" section says to size the
-   pool to the instance's share of delivery slots plus ingress headroom,
-   keeping the total under the server's `max_connections`.
-2. **Commit latency matters less than expected.** `synchronous_commit = off`
-   moved ingress by about 7 % and drain by about 5 % in the repetitions. At
-   these rates the pool, not the WAL flush, is the limit, and Postgres groups
-   concurrent commits into one flush.
-3. **Destination latency.** With a 50 ms destination, drain approaches the
-   ceiling `concurrency / latency`: 2 slots give 33 of 40 msg/s, 8 give about
-   126 of 160, and 32 give about 480 of 640 until the pool caps them.
-4. **Body size.** 64 KiB bodies halve ingress (stored as hex, about 128 KiB
-   of JSONB per row, plus TOAST) and lower drain at high concurrency.
-5. **A second instance** brings a second pool and runtime: ingress rises
-   about 40 % (1 KiB) and drain up to about 75 % at concurrency 32, on the
-   same database.
-6. **One host for everything.** Clients, mock, relays and the Postgres VM
-   compete for the same cores, the host carried other load, and the loopback
-   and virtio hops are far cheaper than a real network.
-
-## Reading it
-
-- **Ingress** at the defaults commits about 1,300–1,950 req/s of 1 KiB per
-  instance on this laptop (p99 11–21 ms with 16 clients) and about
-  860–1,130 req/s of 64 KiB, with no request refused.
-- **Delivery** at the defaults reaches about 640 msg/s per instance for a
-  fast destination at concurrency 8, and `concurrency / latency` for a slow
-  one.
-- **Steady state:** at 200 req/s of 1 KiB, one instance keeps the backlog
-  flat with concurrency 8 and a fast destination, or with concurrency 32 and
-  a 50 ms one. At 500 req/s it takes two instances with concurrency 32. Below
-  those settings the backlog grows by the difference and drains later, which
-  is the queue doing its job, not a failure.
+- One host for everything: clients, mock, relays and the Postgres VM share
+  the same cores, and the host ran other work (one process at a full core,
+  load average 4–10). Loopback and virtio hops are far cheaper than a real
+  network; with a real network round trip every per-batch cost grows, which
+  makes batching matter more, not less.
+- The disk's `fdatasync` rate (16,569/s, `pg_test_fsync`) is far above
+  every commit rate measured here, so this machine says little about a
+  slow-disk server. With group commit the relay needs about one flush per
+  1–2 commits and several requests per commit.
+- Postgres ran with its stock settings; 64 KiB tails are checkpoint-bound
+  (see above).
+- The mock destination answers instantly or after a fixed sleep; real
+  destinations vary.

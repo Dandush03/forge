@@ -48,30 +48,53 @@ It is not:
 ```text
                        ┌──────────────────────── one relay process ─────────────────────────┐
   sender               │                                                                     │
-  POST <route.path> ──►│ public listener ─► body limit ─► verifier ─► enqueue ──► 200        │
-  GET  <route.path> ──►│   (routes,          (413)         (403)       │ (503 if not       │
-                       │   /livez, /readyz)                            │  committed)        │
+  POST <route.path> ──►│ public listener ─► body limit ─► verifier ─► batcher ──► 200        │
+  GET  <route.path> ──►│   (routes,          (413)         (403)    (group commit:  (503 if  │
+                       │   /livez, /readyz)                         one INSERT)  │ not done) │
                        │                                               ▼                    │
                        │                                  ┌── Postgres (this region) ──┐    │
                        │                                  │ sync_queue: one row per    │    │
                        │                                  │ request, on the route's    │    │
                        │                                  │ queue                      │    │
                        │                                  └────────────┬───────────────┘    │
-                       │                                               │ claim (LISTEN/NOTIFY│
-                       │  Forge workers (route concurrency, split      │  wake + poll)      │
-                       │  across the region's live instances) ◄────────┘                    │
+                       │                                               │ batched claim      │
+                       │  Forge workers (route concurrency, split      │ (LISTEN/NOTIFY     │
+                       │  across the region's live instances) ◄────────┘  wake + poll)      │
                        │       │ POST exact bytes + stored headers, Host = forward_host     │
                        │       ▼                                                            │
                        │  destination_url (fixed per route)                                 │
-                       │       2xx ─► row deleted in the finalize transaction               │
+                       │       2xx ─► row deleted (batched, under the ownership guard)      │
                        │       else ─► row rescheduled (backoff, Retry-After, never dead)   │
                        │                                                                     │
                        │ ops listener (optional, private): GET /metrics with a bearer token  │
                        └─────────────────────────────────────────────────────────────────────┘
 ```
 
-Each process serves ingress and runs workers. Every process of a region
-shares that region's database and nothing else; regions never exchange rows.
+Each process serves ingress and runs workers, each side on its own connection
+pool. Every process of a region shares that region's database and nothing
+else; regions never exchange rows.
+
+- **Ingress group commit.** Verified requests queue for the batcher, which
+  writes everything waiting as one multi-row `INSERT` in one transaction (one
+  round trip, one WAL flush) and answers every request in it with `200` only
+  after that commit. A request that arrives alone is written alone, at once;
+  batches form only while earlier ones are in flight (at most
+  `ingress_max_connections` at a time), so batching adds no wait at low load.
+  If the database refuses the batch, every request in it gets `503` and none
+  is stored. A request whose batch has not committed within
+  `enqueue_timeout_secs` gets `503` (its row may still commit; the sender's
+  retry then makes a duplicate, which delivery already tolerates). The batch
+  commits without `NOTIFY` and the route's wake follows in a statement of its
+  own: Postgres holds a database-wide lock from a notifying transaction's
+  commit through its WAL flush, which would make concurrent batches (and
+  instances) commit one at a time.
+- **Batched delivery.** Each route has one worker per process that keeps up
+  to the instance's share of `concurrency` deliveries in flight. It claims as
+  many jobs as it has free slots (at most `delivery_claim_batch`) in one
+  statement, heartbeats every held job in one statement, and deletes the
+  delivered ones together in one statement guarded by ownership, overlapped
+  with the next claim. A failed delivery is rescheduled on its own, as
+  before.
 
 ## Run
 
@@ -138,8 +161,13 @@ verifier = { kind = "bearer", secret_env = "BILLING_TOKEN" }
 |-----|---------|------------|---------|
 | `listen` | `0.0.0.0:8080` | a socket address; `FORGE_RELAY_LISTEN` overrides | public listener: the routes, `/livez`, `/readyz` |
 | `database_url_env` | — | the URL is required: from `FORGE_RELAY_DATABASE_URL`, else from the variable this names | this region's Postgres |
-| `database_max_connections` | `10` | positive | Forge storage pool of this process, shared by ingress and every worker (see [Sizing the pool](#sizing-the-pool)) |
-| `enqueue_timeout_secs` | `5` | positive | ingress answers `503` when the enqueue has not committed by then |
+| `ingress_max_connections` | `8` | positive | ingress pool of this process; also the most ingress batches in flight at once (see [Pools and the connection budget](#pools-and-the-connection-budget)) |
+| `delivery_max_connections` | `8` | at least 2 | delivery pool of this process: claims, heartbeats, deletes and retries of every route |
+| `delivery_claim_batch` | `32` | 1–64 | most jobs one claim takes; a claim never takes more than the route's free slots on this instance |
+| `ingress_batch_window_ms` | `0` | at most 1000 | how long the batcher waits for more requests before writing a batch; `0` writes what is waiting at once (see [Tuning](#tuning)) |
+| `ingress_batch_max_requests` | `128` | 1–10000 | most requests in one ingress commit |
+| `ingress_batch_max_bytes` | `4194304` | positive | most body bytes in one ingress commit (a single larger request is still written, alone) |
+| `enqueue_timeout_secs` | `5` | positive | ingress answers `503` when the request's batch has not committed by then |
 | `readiness_timeout_secs` | `2` | — | deadline of the `/readyz` probe (and of acquiring its connection) |
 | `shutdown_timeout_secs` | `30` | — | how long shutdown waits for in-flight deliveries |
 | `ops_listen` | unset | a socket address; `FORGE_RELAY_OPS_LISTEN` overrides | private listener for `/metrics` |
@@ -227,15 +255,18 @@ One Forge job per request, kind `forge_relay.request`, on the queue named
 after the route:
 
 ```json
-{"v": 2, "body_hex": "<the exact bytes, lower-case hex>",
- "headers": [{"name": "content-type", "value_hex": "…"},
-             {"name": "x-signature", "value_hex": "…"}]}
+{"v": 3, "body_b64": "<the exact bytes, standard padded base64>",
+ "headers": [{"name": "content-type", "value_b64": "…"},
+             {"name": "x-signature", "value_b64": "…"}]}
 ```
 
 Only the headers in `forward_headers` are stored, in that order, one entry per
-value (a repeated header keeps every value). Hex is lossless for any byte
+value (a repeated header keeps every value). Base64 is lossless for any byte
 sequence (header values included) and decodes to the identical bytes; it
-doubles the stored size for as long as the job is undelivered.
+grows the stored size by a third (hex, version 2, doubled it), which is also
+a third less JSON for Postgres to parse on every insert. Decoding is strict
+(canonical padded base64 only). Version 2 rows (`body_hex`, `value_hex`)
+are still read and delivered.
 
 ### Forwarding and destination answers
 
@@ -264,8 +295,8 @@ A `Retry-After` delays only that job; the queue is never cooled down. No
 attempt count or age discards a job: every route's queue has the Forge
 policy `delete_on_success().never_dead()`. The queue's own Forge backoff
 (used when Forge's reaper revives a job whose worker died) is set to the same
-`retry.base_secs`–`retry.max_secs`. A job whose row cannot be re-read is
-retried after 5 s (`job_read`); one left on the queue of a removed route is
+`retry.base_secs`–`retry.max_secs`. A job is delivered from the row its
+claim returned, without re-reading it; one left on the queue of a removed route is
 kept and retried every 15 minutes with an error log (`route_unknown`) until
 the route returns.
 
@@ -336,19 +367,34 @@ processed-message archive of its own.
   queues. Put a health-aware router in front that sends new traffic only to
   instances whose `/readyz` passes, preferring one region.
 
-### Sizing the pool
+### Pools and the connection budget
 
-Every worker and every in-flight ingress request uses a connection from the
-process's one Forge pool (`database_max_connections`, default 10). A worker
-makes several short round trips per delivery (claim, heartbeats, the job
-read, finalize). With more delivery slots on an instance than connections in
-its pool, workers queue for connections and delivery stops scaling: in the
-benchmark below, 32 slots on one instance delivered about 460 msg/s with the
-default pool of 10 (no more than 8 slots) and about 1,070 msg/s with 40, and
-ingress rose about 50 % with the larger pool. Size the pool to at least
-the instance's share of the routes' `concurrency` plus headroom for ingress,
-and keep the sum over every instance (plus 2 readiness connections each)
-under the server's `max_connections`.
+Ingress and delivery have separate pools on the same database, so a flood of
+requests cannot starve deliveries of connections and a deep backlog cannot
+starve ingress.
+
+- **Ingress** (`ingress_max_connections`, default 8): one connection per
+  batch in flight, and at most that many batches in flight. More connections
+  mean more, smaller batches; fewer mean fewer, larger ones.
+- **Delivery** (`delivery_max_connections`, default 8): a route's worker uses
+  one connection to claim, one to delete (concurrently with the claim), one
+  for the heartbeat every few seconds, plus one per rescheduled failure and a
+  few short reads by Forge's supervisor, rebalancer and reaper. Delivery
+  slots do not each hold a connection: the HTTP request runs without one. Add
+  about two connections per route beyond the first when many routes are busy
+  at once.
+
+Each process also holds one `LISTEN` connection per pool and up to 2 for
+`/readyz`. The budget of a process is therefore
+
+```text
+ingress_max_connections + delivery_max_connections + 2 (LISTEN) + 2 (readiness)
+```
+
+20 at the defaults. Keep the sum over every instance of a region, plus
+anything else on that server, under its `max_connections` (100 by default).
+Ten instances at the defaults need 200: raise `max_connections` or lower the
+pools.
 
 ### Failure boundaries
 
@@ -375,13 +421,51 @@ under the server's `max_connections`.
   chosen provider; two DNS address records alone are not a health-aware
   failover contract.
 
+## Tuning
+
+The defaults favour durability and low latency at low load; nothing here
+changes what a `200` means (the row is committed, with `synchronous_commit`
+as the server sets it).
+
+- **Latency against throughput on ingress.** With `ingress_batch_window_ms =
+  0` a batch is written as soon as a connection is free, so a quiet request
+  costs one round trip and one commit, and under load requests wait only for
+  the batch ahead of them. A window above 0 holds every batch open that long:
+  it adds the window to every request's latency and, with closed-loop senders,
+  *lowered* throughput in the benchmark (about 3,000 req/s against 6,500–
+  9,000 at 0 with 16 clients). Raise it only when the database's commit rate,
+  not latency, is the constraint and senders are many and independent.
+- **`ingress_max_connections`.** Fewer connections make larger batches: 4
+  beat 8 by 15–30 % with 1 KiB bodies, 8 beat 4 by 25–35 % with 64 KiB
+  bodies (there the bytes, not the commits, are the cost). Keep 8 unless
+  payloads are uniformly small.
+- **`ingress_batch_max_bytes`** bounds one statement's memory and WAL burst;
+  `ingress_batch_max_requests` bounds its row count. The defaults (4 MiB, 128)
+  were not the limit in any benchmark.
+- **Delivery.** Throughput per instance follows `concurrency / (destination
+  latency + about two round trips)`: raise `concurrency` for a slow
+  destination. `delivery_claim_batch` below the instance's share of
+  `concurrency` adds claims; at 1, one worker claiming one job per round trip
+  caps a route at about 1,200 msg/s here.
+- **Postgres.** Large bodies at high rates write WAL fast enough (about
+  200 MB/s at 64 KiB) to force a checkpoint every few seconds with the stock
+  `max_wal_size = 1GB`; those checkpoints, not the relay, are the long p99
+  tail at 64 KiB. Raise `max_wal_size` on a server that takes such traffic.
+
 ## Upgrade notes
 
-- **Payload version.** Stored jobs carry `"v": 2`. A release that changes the
-  layout bumps the version; a process that reads a version it does not know
-  keeps the job and retries it every `retry.client_error_secs` with
-  `payload_invalid`. Drain the queues before rolling to a release with a new
-  payload version, or roll out a release that reads both first.
+- **Payload version 3.** New jobs carry `"v": 3` (base64). This release still
+  reads `"v": 2` (hex), so it can be rolled out over a queue that holds
+  version 2 rows. The previous release does **not** read version 3: before
+  rolling back past this release, drain the queues (or let them drain) with
+  every instance on this release. A process that reads a version it does not
+  know keeps the job and retries it every `retry.client_error_secs` with
+  `payload_invalid`.
+- **`database_max_connections` is gone.** It is refused at startup with a
+  message naming its replacements, `ingress_max_connections` and
+  `delivery_max_connections`. The new defaults open 16 pool connections per
+  process where the old one opened 10: check the server's budget (see
+  [Pools and the connection budget](#pools-and-the-connection-budget)).
 - **Queue policy.** Forge does not persist queue policies. Every process that
   opens a regional database (each relay instance, and any operator tool built
   on forge-jobs) must register `forge_relay::relay_policy()` on every route's
@@ -459,27 +543,26 @@ BENCH_DATABASE_URL=postgres://postgres:postgres@127.0.0.1:55433/postgres \
   target/release/examples/relay-bench
 ```
 
-Summary from one laptop (Apple M5 Max; Postgres 16 in a colima VM; `fsync`
-and `synchronous_commit` on; client, destination and relay on the same host,
-which also carried other load). The full tables, with 64 KiB bodies, 2/8/32
-delivery slots, 16/64 clients, 0/50 ms destinations, one and two instances,
-a paced steady-state run and a `synchronous_commit = off` comparison, are in
-the linked file.
+Before → after on one laptop (Apple M5 Max; Postgres 16 in a colima VM;
+`fsync` and `synchronous_commit` on; client, destination and relay on the
+same host, which also carried other load), one instance at the defaults,
+medians of three interleaved rounds against the first release (`51ba836`):
 
-| measure (1 KiB bodies, default pool of 10) | 1 instance | 2 instances |
+| measure (1 KiB unless stated) | before | after |
 |---|---|---|
-| ingress, deliveries paused, 16 clients | 1,926 req/s (p50 8.2 ms, p99 11.3 ms) | 2,786 req/s (p99 8.3 ms) |
-| ingress, 64 KiB bodies, 16 clients | 859 req/s (p99 47.8 ms) | 1,060 req/s |
-| drain, concurrency 8, 0 ms destination | 642 msg/s | 835 msg/s |
-| drain, concurrency 32, 0 ms destination | 644 msg/s (≈ 1,070 with a pool of 40) | 1,126 msg/s |
-| drain, concurrency 8 / 32, 50 ms destination | 126 / 478 msg/s | 129 / 529 msg/s |
-| steady state with a flat backlog | 200 req/s with concurrency 8 (0 ms) or 32 (50 ms) | 500 req/s with concurrency 32 (0 ms) |
+| ingress, 16 clients | 2,169 req/s, p99 9.0 ms | 6,816 req/s, p99 3.3 ms |
+| ingress, 64 clients | 2,210 req/s, p99 33.3 ms | 21,459 req/s, p99 4.4 ms |
+| ingress 64 KiB, 16 / 64 clients | 1,045 / 1,072 req/s | 2,165 / 2,731 req/s |
+| quiet ingress (50 req/s), p50 / p99 | 3.2 / 4.2 ms | 1.6 / 2.1 ms |
+| drain, concurrency 8 / 32, 0 ms destination | 774 / 791 msg/s | 3,042 / 11,480 msg/s |
+| drain, concurrency 8 / 32, 50 ms destination | 130 / 526 msg/s | 148 / 592 msg/s (ceilings 160 / 640) |
+| paced 1,000 req/s, concurrency 8 | 461 msg/s delivered, backlog +538 rows/s | 999 msg/s, flat |
+| highest flat paced rate, 0 ms destination | below 1,000 req/s | 2,000 req/s (1 instance, c32); 5,000 (2 instances) |
 
-The bottleneck found is the per-process connection pool shared by ingress and
-the delivery workers (see [Sizing the pool](#sizing-the-pool));
-`synchronous_commit = off` gained only 5–7 %. Repeated runs drifted about 30 %
-over the session, so read the figures as an order of magnitude for this
-machine.
+Ingress is now bound by Postgres doing the inserts (and, at 64 KiB, by WAL
+volume and checkpoints); delivery by each route's claim/delete cycle plus the
+destination's latency. The linked file has the full matrix, the profiling
+behind each change and the tuning measurements.
 
 ## Tests
 

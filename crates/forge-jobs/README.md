@@ -62,6 +62,17 @@ reproducibility during this window.
   prove a retry would also fail (`thread_not_found`, 404, deleted
   upstream resource) skip the retry budget entirely. No more burning
   five attempts × backoff curve for a permanently-gone resource.
+- **Opt-in batched queues** for high-volume, short jobs:
+  `QueueRuntime::with_claim_batch(queue, n)` runs one worker per process
+  that keeps the queue's share of `max_workers` jobs in flight, claims up
+  to `n` at a time in one statement (`JobQueue::claim_batch`, only for free
+  slots), heartbeats every held job in one statement
+  (`JobQueue::heartbeat_jobs`) and, on a `delete_on_success` queue, deletes
+  successes together under the ownership guard
+  (`JobQueue::finalize_delete_batch`). A crash leaves the held rows to the
+  reaper, as for per-slot workers. Handlers can override
+  `JobHandler::run_claimed` to read the claimed row without a `get_job`.
+  `SQLite` implements the batch calls as loops over the single-job ones.
 
 ## What it doesn't give you
 
@@ -157,6 +168,15 @@ claims, `LISTEN/NOTIFY` for instant wake-up on enqueue, and per-host
 process registry rows with heartbeat-based liveness. The cron / cleanup
 / metrics loops gate their work behind a `cron_leader` lease so N pods
 don't each redundantly run them.
+
+An enqueue without a dedupe key (single or bulk) is one statement: a
+multi-row `INSERT` that also sends the wake. Postgres serializes the commits
+of notifying transactions (a database-wide lock is held through the WAL
+flush), so a producer that commits from many connections at once can call
+`PostgresStorage::defer_wakes()`: its inserts then commit without `NOTIFY`
+and a background task sends the wake right after, in a statement of its
+own, coalescing concurrent ones. `enqueue` then returns before the wake is
+sent; idle workers still poll if a wake is lost.
 
 ## Configuration
 
