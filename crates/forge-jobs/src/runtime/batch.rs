@@ -105,7 +105,6 @@ pub(super) async fn batch_worker_loop(
         while let Some(done) = running.try_join_next() {
             collect(done, &mut delivered);
         }
-        flush(&env, &process_id, &held, &mut delivered).await;
         if cancel.is_cancelled() {
             break;
         }
@@ -114,14 +113,23 @@ pub(super) async fn batch_worker_loop(
             .min(WORKER_CAP)
             .saturating_sub(running.len());
         let want = free.min(env.max_claim);
+        // The delete of the last completions and the claim for the slots
+        // they freed touch different rows: one round trip, not two.
+        let claim = async {
+            if want == 0 {
+                return None;
+            }
+            Some(
+                env.storage
+                    .jobs
+                    .claim_batch(&env.queue_name, &process_id, want)
+                    .await,
+            )
+        };
+        let ((), claimed) = tokio::join!(flush(&env, &process_id, &held, &mut delivered), claim);
         let mut got = 0;
-        if want > 0 {
-            match env
-                .storage
-                .jobs
-                .claim_batch(&env.queue_name, &process_id, want)
-                .await
-            {
+        if let Some(claimed) = claimed {
+            match claimed {
                 Ok(jobs) => {
                     got = jobs.len();
                     for job in jobs {
