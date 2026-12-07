@@ -66,10 +66,10 @@ pub use postgres::PostgresStorage;
 #[cfg(feature = "sqlite")]
 pub use sqlite::SqliteStorage;
 pub use types::{
-    CronScheduleRecord, EnqueueOutcome, EnqueueRequest, FinalizeOutcome, JobId, JobLatency,
-    JobRecord, JobStatus, MetricBucket, NewCronSchedule, NewJob, PROCESS_WIDE_QUEUE, PodRecord,
-    ProcessRecord, QueueConfigRow, QueueCounts, SlotAssignment, TimelineEvent, TimelineEventType,
-    metric,
+    ClaimPosition, CronScheduleRecord, EnqueueOutcome, EnqueueRequest, FinalizeOutcome, JobId,
+    JobLatency, JobRecord, JobStatus, MetricBucket, NewCronSchedule, NewJob, PROCESS_WIDE_QUEUE,
+    PodRecord, ProcessRecord, QueueConfigRow, QueueCounts, SlotAssignment, TimelineEvent,
+    TimelineEventType, metric,
 };
 
 use std::sync::Arc;
@@ -236,6 +236,31 @@ pub trait JobQueue: Send + Sync + std::fmt::Debug {
             }
         }
         Ok(out)
+    }
+
+    /// [`Self::claim_batch`] that only looks at rows after `after` in claim
+    /// order, so the scan skips the head of the queue's claim index.
+    ///
+    /// Under steady claim and delete churn that head is mostly index
+    /// entries of rows already claimed or deleted (they stay until vacuum),
+    /// and walking them dominates the claim. A row ahead of `after` (one
+    /// committed late with an earlier `scheduled_at`, a higher priority, or
+    /// one skipped while another claim held its lock) is not returned: a
+    /// caller using this must also claim with [`Self::claim_batch`]
+    /// regularly, which sees every eligible row.
+    ///
+    /// The default implementation ignores `after` and calls
+    /// [`Self::claim_batch`].
+    #[must_use = "claim_batch_after has already transitioned the rows to in_progress; dropping the result strands the claims until the reaper revives them"]
+    async fn claim_batch_after(
+        &self,
+        queue: &str,
+        process_id: &str,
+        max: usize,
+        after: &ClaimPosition,
+    ) -> Result<Vec<JobRecord>> {
+        let _ = after;
+        self.claim_batch(queue, process_id, max).await
     }
 
     /// [`Self::heartbeat_job`] for many rows owned by `process_id`: one

@@ -55,10 +55,10 @@ use super::error::{Result, StorageError};
 use super::event_buffer::{EventBuffer, EventRecord};
 use super::policy::{QueuePolicies, QueuePolicy};
 use super::types::{
-    CronScheduleRecord, EnqueueOutcome, EnqueueRequest, ErrorHistoryEntry, FinalizeOutcome, JobId,
-    JobLatency, JobRecord, JobStatus, MetricBucket, NewCronSchedule, PodRecord, ProcessRecord,
-    QueueConfigRow, QueueCounts, SlotAssignment, TimelineEvent, TimelineEventType, decode_queues,
-    encode_queues, metric,
+    ClaimPosition, CronScheduleRecord, EnqueueOutcome, EnqueueRequest, ErrorHistoryEntry,
+    FinalizeOutcome, JobId, JobLatency, JobRecord, JobStatus, MetricBucket, NewCronSchedule,
+    PodRecord, ProcessRecord, QueueConfigRow, QueueCounts, SlotAssignment, TimelineEvent,
+    TimelineEventType, decode_queues, encode_queues, metric,
 };
 use super::{
     CronStorage, DeleteOutcome, ERROR_HISTORY_CAP, HeartbeatStatus, JobQueue, ProcessRegistry,
@@ -186,6 +186,120 @@ async fn deferred_wake_loop(pool: PgPool, wake: Arc<DeferredWake>, cancel: Cance
 impl Drop for PostgresStorage {
     fn drop(&mut self) {
         self.listener_cancel.cancel();
+    }
+}
+
+/// `claim_batch`'s statement, with `$after` added to the candidate scan
+/// (empty for a full scan).
+macro_rules! claim_batch_sql {
+    ($after:literal) => {
+        concat!(
+            r"WITH cand AS (
+                   SELECT id, dedupe_key FROM sync_queue
+                    WHERE queue_name = $3
+                      AND status IN ('pending', 'failed')
+                      AND scheduled_at <= $2",
+            $after,
+            r"
+                      AND NOT EXISTS (
+                          SELECT 1 FROM queue q
+                           WHERE q.name = $3 AND q.throttled_until > $2
+                      )
+                      AND (
+                          dedupe_key IS NULL OR NOT EXISTS (
+                              SELECT 1 FROM sync_queue dup
+                               WHERE dup.dedupe_key = sync_queue.dedupe_key
+                                 AND dup.id != sync_queue.id
+                                 AND dup.status IN ('pending', 'in_progress')
+                          )
+                      )
+                    ORDER BY priority ASC, scheduled_at ASC, id ASC
+                    LIMIT $4
+                    FOR UPDATE SKIP LOCKED
+               ),
+               pick AS (
+                   SELECT c.id FROM cand c
+                    WHERE c.dedupe_key IS NULL
+                       OR NOT EXISTS (
+                           SELECT 1 FROM cand c2
+                            WHERE c2.dedupe_key = c.dedupe_key AND c2.id < c.id
+                       )
+               )
+               UPDATE sync_queue
+                  SET status              = 'in_progress',
+                      process_id          = $1,
+                      started_at          = $2,
+                      heartbeat_at        = $2,
+                      attempts            = attempts + 1,
+                      cancel_requested_at = NULL
+                 FROM pick
+                WHERE sync_queue.id = pick.id
+               RETURNING sync_queue.*"
+        )
+    };
+}
+
+impl PostgresStorage {
+    /// `claim_batch`, or `claim_batch_after` when `after` is set: the same
+    /// statement, whose candidate scan then starts after `after` in claim
+    /// order (an index range bound on `jq_claim_ready`).
+    async fn claim_batch_from(
+        &self,
+        queue: &str,
+        process_id: &str,
+        max: usize,
+        after: Option<&ClaimPosition>,
+    ) -> Result<Vec<JobRecord>> {
+        if max == 0 {
+            return Ok(Vec::new());
+        }
+        let _t = OpTimer::write(&self.db_recorder);
+        let now = Utc::now();
+        let limit = i64::try_from(max).unwrap_or(i64::MAX);
+        // `claim_next`'s eligibility, ordering and SKIP LOCKED, with LIMIT
+        // `max`. `pick` keeps one row per dedupe key out of the candidates
+        // (the oldest), because flipping two `failed` rows that share a key
+        // to `in_progress` in one statement would trip `jq_dedupe`.
+        let claim = |sql| {
+            sqlx::query(sql)
+                .bind(process_id)
+                .bind(now)
+                .bind(queue)
+                .bind(limit)
+        };
+        let query = after.map_or_else(
+            || claim(claim_batch_sql!("")),
+            |after| {
+                claim(claim_batch_sql!(
+                    "
+                      AND (priority, scheduled_at, id) > ($5, $6, $7)"
+                ))
+                .bind(after.priority)
+                .bind(after.scheduled_at)
+                .bind(after.id.as_str())
+            },
+        );
+        let rows = query.fetch_all(&self.pool).await.map_err(map_sqlx_err)?;
+
+        let mut jobs = rows.iter().map(row_to_job).collect::<Result<Vec<_>>>()?;
+        // RETURNING has no order: restore the claim order.
+        jobs.sort_by(|a, b| {
+            (a.priority, a.scheduled_at, a.id.as_str()).cmp(&(
+                b.priority,
+                b.scheduled_at,
+                b.id.as_str(),
+            ))
+        });
+        self.events.push_all(jobs.iter().map(|job| {
+            EventRecord::new(
+                now,
+                &job.kind,
+                &job.queue_name,
+                Some(job.id.as_str()),
+                "started",
+            )
+        }));
+        Ok(jobs)
     }
 }
 
@@ -581,84 +695,18 @@ impl JobQueue for PostgresStorage {
         process_id: &str,
         max: usize,
     ) -> Result<Vec<JobRecord>> {
-        if max == 0 {
-            return Ok(Vec::new());
-        }
-        let _t = OpTimer::write(&self.db_recorder);
-        let now = Utc::now();
-        let limit = i64::try_from(max).unwrap_or(i64::MAX);
-        // `claim_next`'s eligibility, ordering and SKIP LOCKED, with LIMIT
-        // `max`. `pick` keeps one row per dedupe key out of the candidates
-        // (the oldest), because flipping two `failed` rows that share a key
-        // to `in_progress` in one statement would trip `jq_dedupe`.
-        let rows = sqlx::query(
-            r"WITH cand AS (
-                   SELECT id, dedupe_key FROM sync_queue
-                    WHERE queue_name = $3
-                      AND status IN ('pending', 'failed')
-                      AND scheduled_at <= $2
-                      AND NOT EXISTS (
-                          SELECT 1 FROM queue q
-                           WHERE q.name = $3 AND q.throttled_until > $2
-                      )
-                      AND (
-                          dedupe_key IS NULL OR NOT EXISTS (
-                              SELECT 1 FROM sync_queue dup
-                               WHERE dup.dedupe_key = sync_queue.dedupe_key
-                                 AND dup.id != sync_queue.id
-                                 AND dup.status IN ('pending', 'in_progress')
-                          )
-                      )
-                    ORDER BY priority ASC, scheduled_at ASC, id ASC
-                    LIMIT $4
-                    FOR UPDATE SKIP LOCKED
-               ),
-               pick AS (
-                   SELECT c.id FROM cand c
-                    WHERE c.dedupe_key IS NULL
-                       OR NOT EXISTS (
-                           SELECT 1 FROM cand c2
-                            WHERE c2.dedupe_key = c.dedupe_key AND c2.id < c.id
-                       )
-               )
-               UPDATE sync_queue
-                  SET status              = 'in_progress',
-                      process_id          = $1,
-                      started_at          = $2,
-                      heartbeat_at        = $2,
-                      attempts            = attempts + 1,
-                      cancel_requested_at = NULL
-                 FROM pick
-                WHERE sync_queue.id = pick.id
-               RETURNING sync_queue.*",
-        )
-        .bind(process_id)
-        .bind(now)
-        .bind(queue)
-        .bind(limit)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(map_sqlx_err)?;
+        self.claim_batch_from(queue, process_id, max, None).await
+    }
 
-        let mut jobs = rows.iter().map(row_to_job).collect::<Result<Vec<_>>>()?;
-        // RETURNING has no order: restore the claim order.
-        jobs.sort_by(|a, b| {
-            (a.priority, a.scheduled_at, a.id.as_str()).cmp(&(
-                b.priority,
-                b.scheduled_at,
-                b.id.as_str(),
-            ))
-        });
-        self.events.push_all(jobs.iter().map(|job| {
-            EventRecord::new(
-                now,
-                &job.kind,
-                &job.queue_name,
-                Some(job.id.as_str()),
-                "started",
-            )
-        }));
-        Ok(jobs)
+    async fn claim_batch_after(
+        &self,
+        queue: &str,
+        process_id: &str,
+        max: usize,
+        after: &ClaimPosition,
+    ) -> Result<Vec<JobRecord>> {
+        self.claim_batch_from(queue, process_id, max, Some(after))
+            .await
     }
 
     async fn heartbeat_jobs(

@@ -462,6 +462,8 @@ impl QueueRuntime {
                         running_jobs: self.running_jobs.clone(),
                         rate_limit: self.rate_limit.clone(),
                         max_claim,
+                        cursor: std::sync::Mutex::default(),
+                        job_micros: std::sync::atomic::AtomicU64::new(0),
                     }),
                     shutdown.clone(),
                 ));

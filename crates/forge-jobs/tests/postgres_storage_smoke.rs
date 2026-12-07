@@ -43,8 +43,12 @@ use forge_jobs::PostgresStorage;
 use forge_jobs::QueuePolicy;
 use forge_jobs::TimelineEventType;
 use forge_jobs::storage::{
-    CronStorage, DeleteOutcome, EnqueueOutcome, EnqueueRequest, FinalizeOutcome, HeartbeatStatus,
-    JobQueue, JobStatus, NewCronSchedule, ProcessRegistry, QueueConfig,
+    ClaimPosition, CronStorage, DeleteOutcome, EnqueueOutcome, EnqueueRequest, FinalizeOutcome,
+    HeartbeatStatus, JobQueue, JobStatus, NewCronSchedule, ProcessRegistry, QueueConfig,
+};
+use forge_jobs::{
+    DefaultRouter, HandlerRegistry, JobCtx, JobHandler, JobId, JobOutcome, QueueHandle,
+    QueueRuntime, Storage,
 };
 use serde_json::json;
 use sqlx::postgres::PgPoolOptions;
@@ -67,6 +71,9 @@ use ulid::Ulid;
 /// listener task) drops first, before the guard drops the database.
 struct Bootstrapped {
     storage: Arc<PostgresStorage>,
+    /// The test database's URL, for a second handle on it (another
+    /// "process").
+    url: String,
     _guard: TestDbGuard,
 }
 
@@ -140,6 +147,7 @@ async fn bootstrap_container() -> Bootstrapped {
     );
     Bootstrapped {
         storage,
+        url,
         _guard: TestDbGuard::Container(container),
     }
 }
@@ -174,6 +182,7 @@ async fn bootstrap_external(admin_url: &str) -> Bootstrapped {
     );
     Bootstrapped {
         storage,
+        url,
         _guard: TestDbGuard::External {
             admin_url: admin_url.to_owned(),
             db,
@@ -1277,4 +1286,254 @@ async fn finalize_delete_batch_removes_rows_and_their_events() {
     );
     let counts = b.storage.count_by_status("relay").await.unwrap();
     assert_eq!((counts.pending, counts.in_progress, counts.done), (0, 0, 0));
+}
+
+// ── Batched claims that resume after a position ───────────────────────
+
+async fn enqueue_n(storage: &PostgresStorage, queue: &'static str, n: usize) -> Vec<JobId> {
+    let mut ids = Vec::new();
+    for i in 0..n {
+        let req = EnqueueRequest::new("k", json!({ "n": i })).on_queue(queue);
+        ids.push(storage.enqueue(req).await.unwrap().id().clone());
+    }
+    ids
+}
+
+fn ids_of(jobs: &[forge_jobs::JobRecord]) -> Vec<JobId> {
+    jobs.iter().map(|j| j.id.clone()).collect()
+}
+
+#[tokio::test]
+async fn claim_batch_after_skips_to_the_position_and_a_full_claim_still_sees_what_it_skipped() {
+    let b = bootstrap().await;
+    let ids = enqueue_n(&b.storage, "gh", 6).await;
+    let all = b
+        .storage
+        .list_by_status(Some("gh"), JobStatus::Pending, 100)
+        .await;
+    let rows = all.unwrap();
+    let third = rows.iter().find(|j| j.id == ids[3]).unwrap();
+
+    let after = b
+        .storage
+        .claim_batch_after("gh", "w-0", 10, &ClaimPosition::of(third))
+        .await
+        .unwrap();
+    assert_eq!(ids_of(&after), ids[4..], "only the rows after the position");
+    assert!(after.iter().all(|j| j.status == JobStatus::InProgress
+        && j.process_id.as_deref() == Some("w-0")
+        && j.attempts == 1));
+
+    let head = b.storage.claim_batch("gh", "w-1", 10).await.unwrap();
+    assert_eq!(
+        ids_of(&head),
+        ids[..4],
+        "a full claim sees every row it skipped"
+    );
+    assert!(
+        b.storage
+            .claim_batch_after("gh", "w-2", 10, &ClaimPosition::of(third))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn claim_batch_after_honours_max_order_and_a_row_scheduled_before_the_position() {
+    let b = bootstrap().await;
+    let ids = enqueue_n(&b.storage, "gh", 4).await;
+    let first = b.storage.claim_batch("gh", "w-0", 2).await.unwrap();
+    assert_eq!(ids_of(&first), ids[..2]);
+    let position = ClaimPosition::of(&first[1]);
+
+    // Committed after the claim, scheduled before the position: behind
+    // the cursor, so only a full claim finds it.
+    let mut late = EnqueueRequest::new("k", json!({ "late": true })).on_queue("gh");
+    late.run_at = Some(first[0].scheduled_at - chrono::Duration::seconds(5));
+    let late = b.storage.enqueue(late).await.unwrap().id().clone();
+
+    let next = b
+        .storage
+        .claim_batch_after("gh", "w-0", 1, &position)
+        .await
+        .unwrap();
+    assert_eq!(
+        ids_of(&next),
+        [ids[2].clone()],
+        "max respected, in claim order"
+    );
+    let full = b.storage.claim_batch("gh", "w-0", 10).await.unwrap();
+    assert_eq!(ids_of(&full), [late, ids[3].clone()]);
+}
+
+#[tokio::test]
+async fn a_revived_row_is_claimed_again_after_the_position() {
+    let b = bootstrap().await;
+    let ids = enqueue_n(&b.storage, "plain", 4).await;
+    // w-0 dies holding the first two; w-1 claims the rest.
+    let crashed = b.storage.claim_batch("plain", "w-0", 2).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let cutoff = Utc::now();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let live = b.storage.claim_batch("plain", "w-1", 2).await.unwrap();
+    assert_eq!(ids_of(&live), ids[2..]);
+    let position = ClaimPosition::of(&live[1]);
+
+    assert_eq!(b.storage.revive_stale(cutoff).await.unwrap(), 2);
+    let again = b
+        .storage
+        .claim_batch_after("plain", "w-2", 10, &position)
+        .await
+        .unwrap();
+    assert_eq!(
+        ids_of(&again),
+        ids_of(&crashed),
+        "revived rows are rescheduled after the position"
+    );
+    assert!(again.iter().all(|j| j.attempts == 2));
+    b.storage
+        .finalize_delete_batch(&ids_of(&again), "w-0")
+        .await
+        .unwrap();
+    assert_eq!(
+        b.storage
+            .count_by_status("plain")
+            .await
+            .unwrap()
+            .in_progress,
+        4,
+        "the dead owner deletes nothing"
+    );
+}
+
+#[tokio::test]
+async fn finalize_delete_batch_deletes_only_in_progress_rows_of_its_owner() {
+    let b = bootstrap().await;
+    let ids = enqueue_n(&b.storage, "relay", 3).await;
+    let held = b.storage.claim_batch("relay", "w-0", 3).await.unwrap();
+    assert_eq!(held.len(), 3);
+    // ids[0]: no longer in progress, though still naming w-0.
+    sqlx::query("UPDATE sync_queue SET status = 'pending' WHERE id = $1")
+        .bind(ids[0].as_str())
+        .execute(b.storage.pool())
+        .await
+        .unwrap();
+    b.storage.finalize_delete_batch(&ids, "w-9").await.unwrap();
+    for id in &ids {
+        assert!(b.storage.get_job(id).await.unwrap().is_some(), "not w-9's");
+    }
+    b.storage.finalize_delete_batch(&ids, "w-0").await.unwrap();
+    let left = b.storage.get_job(&ids[0]).await.unwrap().unwrap();
+    assert_eq!(left.status, JobStatus::Pending, "the status guard holds");
+    assert!(b.storage.get_job(&ids[1]).await.unwrap().is_none());
+    assert!(b.storage.get_job(&ids[2]).await.unwrap().is_none());
+}
+
+// ── Batched workers of two processes on one database ──────────────────
+
+/// Records every job id it runs.
+#[derive(Debug, Default)]
+struct Recorder(std::sync::Mutex<Vec<String>>);
+
+#[derive(Debug)]
+struct RecordingHandler(Arc<Recorder>);
+
+#[async_trait::async_trait]
+impl JobHandler for RecordingHandler {
+    fn kind(&self) -> &'static str {
+        "k"
+    }
+
+    async fn run(&self, ctx: JobCtx<'_>, _payload: serde_json::Value) -> JobOutcome {
+        self.0
+            .0
+            .lock()
+            .unwrap()
+            .push(ctx.job_id.as_str().to_owned());
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        JobOutcome::Done
+    }
+}
+
+async fn batched_process(url: &str, recorder: &Arc<Recorder>) -> QueueHandle {
+    let storage = Storage::from_one(Arc::new(PostgresStorage::open(url, 8).await.unwrap()));
+    let mut handlers = HandlerRegistry::new();
+    handlers.register(RecordingHandler(recorder.clone()));
+    QueueRuntime::new(storage, handlers, Arc::new(DefaultRouter))
+        .with_queues(["relay".to_owned()])
+        .with_claim_batch("relay", 8)
+        .with_queue_policy("relay", QueuePolicy::new().delete_on_success().never_dead())
+        .unwrap()
+        .start()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn two_batched_processes_deliver_each_job_once_and_respect_a_pause() {
+    let b = bootstrap().await;
+    b.storage.ensure_queue("relay", 16).await.unwrap();
+    b.storage.set_max_workers("relay", 16).await.unwrap();
+    b.storage.set_paused("relay", true).await.unwrap();
+    b.storage
+        .set_queue_policy("relay", QueuePolicy::new().delete_on_success().never_dead())
+        .unwrap();
+    let (r1, r2) = (Arc::new(Recorder::default()), Arc::new(Recorder::default()));
+    let p1 = batched_process(&b.url, &r1).await;
+    let p2 = batched_process(&b.url, &r2).await;
+    let ran = |r: &Arc<Recorder>| r.0.lock().unwrap().len();
+
+    let mut expected = enqueue_n(&b.storage, "relay", 600).await;
+
+    // Paused: two supervisor ticks and the wakes claim nothing.
+    tokio::time::sleep(Duration::from_millis(2_500)).await;
+    assert_eq!(ran(&r1) + ran(&r2), 0, "paused: nothing runs");
+    assert_eq!(
+        b.storage.count_by_status("relay").await.unwrap().pending,
+        600
+    );
+
+    b.storage.set_paused("relay", false).await.unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while ran(&r1) < 20 || ran(&r2) < 20 {
+        assert!(std::time::Instant::now() < deadline, "no deliveries");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // Behind both processes' cursors by now: scheduled in the past, and a
+    // higher priority. Only their periodic full claims find these.
+    let mut late = EnqueueRequest::new("k", json!({ "late": true })).on_queue("relay");
+    late.run_at = Some(Utc::now() - chrono::Duration::minutes(5));
+    expected.push(b.storage.enqueue(late).await.unwrap().id().clone());
+    let urgent = EnqueueRequest::new("k", json!({}))
+        .on_queue("relay")
+        .with_priority(-1);
+    expected.push(b.storage.enqueue(urgent).await.unwrap().id().clone());
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let counts = b.storage.count_by_status("relay").await.unwrap();
+        if counts.pending + counts.in_progress + counts.failed == 0 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "not drained: {counts:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    p1.shutdown_graceful(Duration::from_secs(5)).await;
+    p2.shutdown_graceful(Duration::from_secs(5)).await;
+
+    let mut ran: Vec<String> = [r1, r2]
+        .iter()
+        .flat_map(|r| r.0.lock().unwrap().clone())
+        .collect();
+    ran.sort();
+    let mut want: Vec<String> = expected.iter().map(|id| id.as_str().to_owned()).collect();
+    want.sort();
+    assert_eq!(ran, want, "every job ran exactly once");
+    for id in &expected {
+        assert!(b.storage.get_job(id).await.unwrap().is_none(), "deleted");
+    }
 }

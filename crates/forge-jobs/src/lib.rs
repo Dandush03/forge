@@ -148,9 +148,9 @@ pub use runtime::{
 #[cfg(feature = "postgres")]
 pub use storage::PostgresStorage;
 pub use storage::{
-    CronScheduleRecord, CronStorage, DeleteOutcome, DrainedSamples, EnqueueOutcome, EnqueueRequest,
-    FinalizeOutcome, HeartbeatStatus, JobId, JobLatency, JobQueue, JobRecord, JobStatus,
-    MetricBucket, NewCronSchedule, NewJob, PROCESS_WIDE_QUEUE, PodRecord, ProcessRecord,
+    ClaimPosition, CronScheduleRecord, CronStorage, DeleteOutcome, DrainedSamples, EnqueueOutcome,
+    EnqueueRequest, FinalizeOutcome, HeartbeatStatus, JobId, JobLatency, JobQueue, JobRecord,
+    JobStatus, MetricBucket, NewCronSchedule, NewJob, PROCESS_WIDE_QUEUE, PodRecord, ProcessRecord,
     ProcessRegistry, QueueConfig, QueueConfigRow, QueueCounts, QueuePolicy, RateLimitOutcome,
     RateLimitStorage, SlotAssignment, Storage, StorageError, StorageInfo, TimelineEvent,
     TimelineEventType, metric,

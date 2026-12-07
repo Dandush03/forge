@@ -99,6 +99,37 @@ impl JobStatus {
 // JobRecord — what the queue stores per job
 // ────────────────────────────────────────────────────────────────────
 
+/// A row's place in claim order, `(priority, scheduled_at, id)`: where
+/// [`crate::JobQueue::claim_batch_after`] resumes a scan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaimPosition {
+    /// The row's `priority` (lower is claimed first).
+    pub priority: i32,
+    /// The row's `scheduled_at`.
+    pub scheduled_at: DateTime<Utc>,
+    /// The row's id (ULID: insertion order within one timestamp).
+    pub id: JobId,
+}
+
+impl ClaimPosition {
+    /// The claim-order position of `job`.
+    #[must_use]
+    pub fn of(job: &JobRecord) -> Self {
+        Self {
+            priority: job.priority,
+            scheduled_at: job.scheduled_at,
+            id: job.id.clone(),
+        }
+    }
+
+    /// Whether `self` comes after `other` in claim order.
+    #[must_use]
+    pub fn is_after(&self, other: &Self) -> bool {
+        (self.priority, self.scheduled_at, self.id.as_str())
+            > (other.priority, other.scheduled_at, other.id.as_str())
+    }
+}
+
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[cfg_attr(feature = "ts", ts(export))]
 /// One row in the queue. Returned by `JobQueue::get` /

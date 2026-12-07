@@ -20,13 +20,33 @@
 //!   ([`crate::JobQueue::finalize_delete_batch`]); every other outcome is
 //!   finalized on its own, exactly as by a per-slot worker.
 //!
+//! Two things keep the claims few and cheap under a backlog:
+//!
+//! - **Claims resume after the last row this process claimed**
+//!   ([`crate::JobQueue::claim_batch_after`]), so they skip the head of the
+//!   claim index, where the entries of rows already claimed and deleted
+//!   pile up until vacuum. A full claim from the head runs at least every
+//!   [`FULL_SCAN_EVERY`] (and whenever there is no position yet), so a row
+//!   that committed late with an earlier `scheduled_at`, a higher-priority
+//!   row, or one skipped under another claim's lock waits at most that much
+//!   longer.
+//! - **A claim takes a full batch when jobs are quick.** While the last
+//!   claim came back full, jobs are still running and they usually take
+//!   less time than a claim, a worker with fewer free slots than a batch
+//!   waits up to one claim's time ([`LINGER_MAX`] at most) for the rest to
+//!   finish before claiming. Without that, the claim for the first freed
+//!   slot runs while the others free up, and claims alternate between a
+//!   few rows and the rest: half a batch on average, so half the throughput
+//!   when the destination is fast. Jobs slower than a claim never wait.
+//!
 //! Lowering the share (or pausing the queue) stops new claims; jobs already
 //! running finish. A crash leaves every held row `in_progress` until its
 //! heartbeat goes stale and the reaper revives it, as for a per-slot worker.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::watch;
 use tokio::task::{JoinError, JoinSet};
@@ -37,7 +57,7 @@ use super::{
     HEARTBEAT_INTERVAL, IDLE_POLL, RateLimiter, Router, RunningJobs, WORKER_CAP,
     deregister_running_job, idle_wait, log_handler_outcome, register_running_job, settle,
 };
-use crate::storage::types::{FinalizeOutcome, JobId, JobRecord};
+use crate::storage::types::{ClaimPosition, FinalizeOutcome, JobId, JobRecord};
 use crate::storage::{HeartbeatStatus, Storage};
 
 /// Everything a queue's batched worker and its job tasks share.
@@ -51,6 +71,66 @@ pub(super) struct BatchEnv {
     pub rate_limit: Arc<RateLimiter>,
     /// Most jobs one claim may take.
     pub max_claim: usize,
+    /// Where the queue's claims resume.
+    pub cursor: Mutex<ClaimCursor>,
+    /// Smoothed run time of the queue's jobs, in microseconds.
+    pub job_micros: AtomicU64,
+}
+
+/// Fold `sample` into the smoothed value `into` (weight 1/8).
+fn smooth(into: Duration, sample: Duration) -> Duration {
+    (into * 7 + sample.min(Duration::from_secs(60))) / 8
+}
+
+/// Longest time between two full claims (from the head of the claim
+/// order) of one queue in one process.
+pub(super) const FULL_SCAN_EVERY: Duration = Duration::from_millis(200);
+
+/// Longest a worker waits for more of its jobs to finish before a claim
+/// smaller than a batch.
+pub(super) const LINGER_MAX: Duration = Duration::from_millis(5);
+
+/// The claim-order position after which a queue's next claim scans, and
+/// when its last full claim started.
+#[derive(Debug, Default)]
+pub(super) struct ClaimCursor {
+    after: Option<ClaimPosition>,
+    full_at: Option<Instant>,
+}
+
+impl ClaimCursor {
+    /// Where the next claim starts: after the cursor, or (`None`) from the
+    /// head when there is no position yet or the last full claim is
+    /// [`FULL_SCAN_EVERY`] old. Choosing a full claim restarts that clock.
+    fn next_claim(&mut self, now: Instant) -> Option<ClaimPosition> {
+        let fresh = self
+            .full_at
+            .is_some_and(|at| now.saturating_duration_since(at) < FULL_SCAN_EVERY);
+        match &self.after {
+            Some(after) if fresh => Some(after.clone()),
+            _ => {
+                self.full_at = Some(now);
+                None
+            }
+        }
+    }
+
+    /// Move the cursor up to `claimed`'s last row, never back.
+    fn advance(&mut self, claimed: &[JobRecord]) {
+        if let Some(last) = claimed.last() {
+            self.advance_to(ClaimPosition::of(last));
+        }
+    }
+
+    fn advance_to(&mut self, position: ClaimPosition) {
+        if self
+            .after
+            .as_ref()
+            .is_none_or(|after| position.is_after(after))
+        {
+            self.after = Some(position);
+        }
+    }
 }
 
 /// Jobs this worker holds (claimed and not yet finalized), with their
@@ -100,6 +180,12 @@ pub(super) async fn batch_worker_loop(
     let mut running: JoinSet<Option<JobId>> = JoinSet::new();
     let mut delivered: Vec<JobId> = Vec::new();
     let mut capacity_open = true;
+    // The last claim came back full: more work is likely waiting.
+    let mut backlog = false;
+    // This pass already waited for more jobs to finish before claiming.
+    let mut lingered = false;
+    // Smoothed time of one claim (with the delete beside it).
+    let mut claim_time = LINGER_MAX / 4;
 
     loop {
         while let Some(done) = running.try_join_next() {
@@ -109,24 +195,51 @@ pub(super) async fn batch_worker_loop(
             break;
         }
 
-        let free = (*capacity.borrow())
-            .min(WORKER_CAP)
-            .saturating_sub(running.len());
+        let slots = (*capacity.borrow()).min(WORKER_CAP);
+        let free = slots.saturating_sub(running.len());
         let want = free.min(env.max_claim);
+        let batch = slots.min(env.max_claim);
+        let job_time = Duration::from_micros(env.job_micros.load(Ordering::Relaxed));
+        if backlog
+            && !lingered
+            && want > 0
+            && want < batch
+            && !running.is_empty()
+            && job_time < claim_time
+        {
+            // See the module docs: wait (once, up to one claim's time) for
+            // a full batch of free slots rather than claim a few rows now.
+            lingered = true;
+            let until = tokio::time::Instant::now() + claim_time;
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => {}
+                () = async {
+                    while let Some(done) = running.join_next().await {
+                        collect(done, &mut delivered);
+                        if slots.saturating_sub(running.len()) >= batch {
+                            break;
+                        }
+                    }
+                } => {}
+                () = tokio::time::sleep_until(until) => {}
+            }
+            continue;
+        }
+        lingered = false;
         // The delete of the last completions and the claim for the slots
         // they freed touch different rows: one round trip, not two.
         let claim = async {
             if want == 0 {
                 return None;
             }
-            Some(
-                env.storage
-                    .jobs
-                    .claim_batch(&env.queue_name, &process_id, want)
-                    .await,
-            )
+            Some(claim(&env, &process_id, want).await)
         };
+        let started = Instant::now();
         let ((), claimed) = tokio::join!(flush(&env, &process_id, &held, &mut delivered), claim);
+        if want > 0 {
+            claim_time = smooth(claim_time, started.elapsed()).min(LINGER_MAX);
+        }
         let mut got = 0;
         if let Some(claimed) = claimed {
             match claimed {
@@ -146,6 +259,7 @@ pub(super) async fn batch_worker_loop(
                     continue;
                 }
             }
+            backlog = got == want;
             if got == want {
                 // A full claim: more work may be waiting for the slots
                 // still free.
@@ -195,6 +309,36 @@ pub(super) async fn batch_worker_loop(
         tracing::warn!(?e, %process_id, "batch worker: deregister failed on exit");
     }
     tracing::debug!(%process_id, "batch worker: stop");
+}
+
+/// Claim up to `want` jobs, after the queue's cursor or from the head (see
+/// [`ClaimCursor::next_claim`]), and advance the cursor.
+async fn claim(
+    env: &BatchEnv,
+    process_id: &str,
+    want: usize,
+) -> crate::storage::Result<Vec<JobRecord>> {
+    let after = lock_cursor(env).next_claim(Instant::now());
+    let jobs = match &after {
+        Some(after) => {
+            env.storage
+                .jobs
+                .claim_batch_after(&env.queue_name, process_id, want, after)
+                .await?
+        }
+        None => {
+            env.storage
+                .jobs
+                .claim_batch(&env.queue_name, process_id, want)
+                .await?
+        }
+    };
+    lock_cursor(env).advance(&jobs);
+    Ok(jobs)
+}
+
+fn lock_cursor(env: &BatchEnv) -> std::sync::MutexGuard<'_, ClaimCursor> {
+    env.cursor.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// A finished job task: `Some(id)` is a success to delete in the next
@@ -266,6 +410,7 @@ async fn run_job(
     job_cancel: CancellationToken,
     job: JobRecord,
 ) -> Option<JobId> {
+    let started = Instant::now();
     let outcome = match env.handlers.get(&job.kind) {
         Some(handler) => {
             let ctx = JobCtx {
@@ -281,6 +426,14 @@ async fn run_job(
         }
         None => JobOutcome::Failed(format!("no handler registered for kind: {}", job.kind)),
     };
+    let took = smooth(
+        Duration::from_micros(env.job_micros.load(Ordering::Relaxed)),
+        started.elapsed(),
+    );
+    env.job_micros.store(
+        u64::try_from(took.as_micros()).unwrap_or(u64::MAX),
+        Ordering::Relaxed,
+    );
     deregister_running_job(&env.running_jobs, &job.id);
     let user_cancelled = !worker_cancel.is_cancelled() && job_cancel.is_cancelled();
     let finalize = settle(&env.storage, &env.queue_name, &job, outcome, user_cancelled).await;
@@ -353,5 +506,85 @@ async fn heartbeat_loop(storage: Storage, process_id: String, held: Held, stop: 
         {
             tracing::warn!(?e, %process_id, "heartbeat: process update failed");
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "test assertions")]
+mod tests {
+    use chrono::{TimeZone, Utc};
+
+    use super::*;
+
+    fn at(priority: i32, second: u32, id: &str) -> ClaimPosition {
+        ClaimPosition {
+            priority,
+            scheduled_at: Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, second).unwrap(),
+            id: JobId::new(id),
+        }
+    }
+
+    #[test]
+    fn claim_order_is_priority_then_schedule_then_id() {
+        assert!(at(0, 1, "a").is_after(&at(0, 0, "z")));
+        assert!(at(0, 0, "b").is_after(&at(0, 0, "a")));
+        assert!(at(1, 0, "a").is_after(&at(0, 9, "z")));
+        assert!(!at(0, 0, "a").is_after(&at(0, 0, "a")));
+    }
+
+    #[test]
+    fn the_first_claim_is_full_then_claims_resume_after_the_cursor() {
+        let mut cursor = ClaimCursor::default();
+        let t0 = Instant::now();
+        assert_eq!(cursor.next_claim(t0), None, "no position yet: full");
+        cursor.advance_to(at(0, 5, "e"));
+        assert_eq!(cursor.next_claim(t0), Some(at(0, 5, "e")));
+        assert_eq!(
+            cursor.next_claim(
+                t0 + FULL_SCAN_EVERY
+                    .checked_sub(Duration::from_millis(1))
+                    .unwrap()
+            ),
+            Some(at(0, 5, "e"))
+        );
+    }
+
+    #[test]
+    fn a_full_claim_runs_every_interval_and_restarts_the_clock() {
+        let mut cursor = ClaimCursor::default();
+        let t0 = Instant::now();
+        assert_eq!(cursor.next_claim(t0), None);
+        cursor.advance_to(at(0, 5, "e"));
+        let t1 = t0 + FULL_SCAN_EVERY;
+        assert_eq!(cursor.next_claim(t1), None, "interval passed: full");
+        assert_eq!(
+            cursor.next_claim(t1 + Duration::from_millis(1)),
+            Some(at(0, 5, "e")),
+            "the full claim restarted the clock"
+        );
+    }
+
+    #[test]
+    fn the_cursor_never_moves_back() {
+        let mut cursor = ClaimCursor::default();
+        cursor.advance_to(at(0, 5, "e"));
+        // A full claim that found a late row before the cursor.
+        cursor.advance_to(at(0, 2, "b"));
+        let t0 = Instant::now();
+        let _ = cursor.next_claim(t0);
+        assert_eq!(cursor.next_claim(t0), Some(at(0, 5, "e")));
+        cursor.advance_to(at(0, 7, "g"));
+        assert_eq!(cursor.next_claim(t0), Some(at(0, 7, "g")));
+    }
+
+    #[test]
+    fn smoothing_moves_an_eighth_of_the_way() {
+        let s = smooth(Duration::from_millis(8), Duration::from_millis(16));
+        assert_eq!(s, Duration::from_millis(9));
+        assert_eq!(
+            smooth(Duration::ZERO, Duration::from_secs(3600)),
+            Duration::from_secs(60) / 8,
+            "a hung job counts as at most a minute"
+        );
     }
 }
