@@ -1003,6 +1003,42 @@ async fn enqueue_bulk_is_all_or_nothing_and_keeps_order() {
 }
 
 #[tokio::test]
+async fn deferred_wakes_still_wake_the_queue_after_the_commit() {
+    let b = bootstrap().await;
+    b.storage.defer_wakes();
+    b.storage.defer_wakes(); // idempotent
+    for round in 0..3 {
+        let waiter = {
+            let s = b.storage.clone();
+            tokio::spawn(async move { s.wait_for_work("deferred", Duration::from_secs(10)).await })
+        };
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        b.storage
+            .enqueue_bulk(vec![
+                EnqueueRequest::new("k", json!({})).on_queue("deferred"),
+                EnqueueRequest::new("k", json!({})).on_queue("deferred"),
+            ])
+            .await
+            .unwrap();
+        let started = std::time::Instant::now();
+        assert!(
+            waiter.await.unwrap().unwrap(),
+            "round {round}: woken by the deferred wake"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "round {round}: the wake came from the sender, not a poll"
+        );
+    }
+    let rows = b
+        .storage
+        .claim_batch("deferred", "w", 10)
+        .await
+        .expect("claim");
+    assert_eq!(rows.len(), 6, "every committed row is there to claim");
+}
+
+#[tokio::test]
 async fn enqueue_bulk_wakes_the_queue_once_committed() {
     let b = bootstrap().await;
     let waiter = {

@@ -121,6 +121,66 @@ pub struct PostgresStorage {
     /// storage handle (e.g. a torn-down test container) doesn't leak its
     /// listener connection.
     listener_cancel: CancellationToken,
+    /// Set by [`PostgresStorage::defer_wakes`]: plain enqueues commit
+    /// without `NOTIFY` and this sender wakes their queues just after.
+    deferred_wake: std::sync::OnceLock<Arc<DeferredWake>>,
+}
+
+/// Queues whose plain enqueues committed and whose wake has not been sent
+/// yet, plus the kick of the task that sends it (see
+/// [`PostgresStorage::defer_wakes`]).
+#[derive(Default)]
+struct DeferredWake {
+    dirty: std::sync::Mutex<std::collections::BTreeSet<String>>,
+    kick: Notify,
+}
+
+impl DeferredWake {
+    fn mark(&self, queues: &[String]) {
+        self.dirty
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend(queues.iter().cloned());
+        self.kick.notify_one();
+    }
+
+    fn take(&self) -> Vec<String> {
+        std::mem::take(
+            &mut *self
+                .dirty
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+        .into_iter()
+        .collect()
+    }
+}
+
+/// Send the wake of every queue marked since the last pass, in one
+/// statement of its own. Every mark is followed by a pass that starts after
+/// it (the kick keeps a permit), so a wake always follows the commit it
+/// announces. A failed send is logged and dropped: idle workers find the
+/// rows on their next poll.
+async fn deferred_wake_loop(pool: PgPool, wake: Arc<DeferredWake>, cancel: CancellationToken) {
+    loop {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => return,
+            () = wake.kick.notified() => {}
+        }
+        let queues = wake.take();
+        if queues.is_empty() {
+            continue;
+        }
+        if let Err(e) = sqlx::query("SELECT count(pg_notify($1, q)) FROM unnest($2::text[]) q")
+            .bind(WAKE_CHANNEL)
+            .bind(&queues)
+            .execute(&pool)
+            .await
+        {
+            tracing::warn!(?e, ?queues, "deferred wake failed; idle workers will poll");
+        }
+    }
 }
 
 impl Drop for PostgresStorage {
@@ -275,7 +335,35 @@ impl PostgresStorage {
             policies,
             wake,
             listener_cancel,
+            deferred_wake: std::sync::OnceLock::new(),
         })
+    }
+
+    /// Opt in to deferred wakes for enqueues without a dedupe key: the
+    /// insert commits without `NOTIFY`, and a background task sends the
+    /// queues' wake in a statement of its own right after (several
+    /// commits' wakes coalesce into one).
+    ///
+    /// Postgres holds a database-wide lock from a notifying transaction's
+    /// commit until its WAL flush completes, so concurrent notifying
+    /// inserts commit one at a time. A wake sent on its own writes no WAL
+    /// and holds that lock only briefly, so concurrent inserts again share
+    /// flushes. The cost: `enqueue` returns before the wake is sent (one
+    /// round trip later, as a rule; if it fails, idle workers find the row
+    /// on their next poll). Enqueues with a dedupe key are unchanged.
+    ///
+    /// Call it once, inside a Tokio runtime, before enqueueing; later calls
+    /// do nothing.
+    pub fn defer_wakes(&self) {
+        self.deferred_wake.get_or_init(|| {
+            let wake = Arc::new(DeferredWake::default());
+            tokio::spawn(deferred_wake_loop(
+                self.pool.clone(),
+                wake.clone(),
+                self.listener_cancel.clone(),
+            ));
+            wake
+        });
     }
 
     /// Generate the next monotonic ULID for an enqueue. Same shape as
@@ -1523,7 +1611,9 @@ impl PostgresStorage {
         }
         // The scalar subqueries make Postgres run the INSERT and the
         // notifications; NOTIFY is transactional, so listeners only hear
-        // about rows that committed.
+        // about rows that committed. With deferred wakes ($10 false) the
+        // statement notifies nobody and the wake is sent after the commit.
+        let deferred = self.deferred_wake.get();
         let (inserted, _notified): (i64, i64) = sqlx::query_as(
             r"WITH ins AS (
                    INSERT INTO sync_queue (
@@ -1540,7 +1630,8 @@ impl PostgresStorage {
                )
                SELECT (SELECT count(*) FROM ins) AS inserted,
                       (SELECT count(pg_notify($9, q.queue_name))
-                         FROM (SELECT DISTINCT queue_name FROM ins) q) AS notified",
+                         FROM (SELECT DISTINCT queue_name FROM ins) q
+                        WHERE $10) AS notified",
         )
         .bind(&ids)
         .bind(&queues)
@@ -1551,6 +1642,7 @@ impl PostgresStorage {
         .bind(&scheduled)
         .bind(&max_attempts)
         .bind(WAKE_CHANNEL)
+        .bind(deferred.is_none())
         .fetch_one(&self.pool)
         .await
         .map_err(map_sqlx_err)?;
@@ -1558,6 +1650,9 @@ impl PostgresStorage {
             return Err(StorageError::Backend(format!(
                 "enqueue: inserted {inserted} of {n} rows"
             )));
+        }
+        if let Some(wake) = deferred {
+            wake.mark(&queues);
         }
         // Events only after the commit, as in the per-row path.
         self.events
