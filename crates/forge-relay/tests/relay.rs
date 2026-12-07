@@ -555,8 +555,13 @@ async fn a_valid_request_is_acknowledged_with_one_pending_row_holding_the_exact_
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].queue, SIGNED);
     assert_eq!(rows[0].status, "pending");
-    assert_eq!(rows[0].payload["v"], 2);
-    let stored = Envelope::from_payload(rows[0].payload.clone()).unwrap();
+    assert_eq!(rows[0].payload["v"], 3);
+    assert_eq!(
+        rows[0].payload["body_b64"],
+        forge_relay::codec::encode_base64(&body),
+        "stored as base64"
+    );
+    let stored = Envelope::from_payload(&rows[0].payload).unwrap();
     assert_eq!(stored.body, body, "exact bytes are stored");
     assert_eq!(
         stored_headers(&stored),
@@ -667,7 +672,7 @@ async fn a_bearer_route_needs_its_token_and_never_forwards_it() {
     );
     let row = rows(&pool).await.remove(0);
     assert_eq!(row.queue, TOKEN);
-    let stored = Envelope::from_payload(row.payload).unwrap();
+    let stored = Envelope::from_payload(&row.payload).unwrap();
     assert_eq!(
         stored_headers(&stored),
         pairs(&[
@@ -947,7 +952,7 @@ async fn a_request_on_one_route_never_reaches_another_routes_queue_or_destinatio
     let stored = rows(&pool).await;
     assert_eq!(stored.len(), 8);
     for row in &stored {
-        let body = Envelope::from_payload(row.payload.clone()).unwrap().body;
+        let body = Envelope::from_payload(&row.payload).unwrap().body;
         let expected = if signed_bodies.contains(&body) {
             SIGNED
         } else {
@@ -1401,6 +1406,6 @@ async fn cleanup_at_large_ages_never_removes_undelivered_jobs() {
     assert_eq!(report.dead_deleted, 1, "only the control job is swept");
     assert_eq!(rows(&pool).await.len(), 3, "undelivered relay jobs remain");
     for row in rows(&pool).await {
-        assert_eq!(Envelope::from_payload(row.payload).unwrap(), envelope);
+        assert_eq!(Envelope::from_payload(&row.payload).unwrap(), envelope);
     }
 }

@@ -1,25 +1,34 @@
 //! The job payload: a request's exact bytes and its allow-listed headers.
 //!
-//! Forge stores job payloads as JSON, and a body or a header value is
-//! arbitrary bytes, so both are carried as lower-case hex. Hex is lossless
-//! for every byte sequence and decodes back to the identical bytes; it costs
-//! twice the size in the row, which is only held until delivery. Header
-//! names are lower case, in the order they were received. The relay never
-//! parses the body.
+//! Forge stores job payloads as JSON (a `jsonb` column), and a body or a
+//! header value is arbitrary bytes, so both are carried as standard base64
+//! (RFC 4648, padded). Base64 is lossless for every byte sequence and
+//! decodes back to the identical bytes; it costs a third more than the raw
+//! size in the row, which is only held until delivery. Header names are
+//! lower case, in the order they were received. The relay never parses the
+//! body.
 //!
 //! ```json
-//! {"v": 2, "body_hex": "7b226f626a656374223a…",
-//!  "headers": [{"name": "content-type", "value_hex": "6170…"},
-//!              {"name": "x-signature", "value_hex": "7368…"}]}
+//! {"v": 3, "body_b64": "eyJvYmplY3QiOi…",
+//!  "headers": [{"name": "content-type", "value_b64": "YXBw…"},
+//!              {"name": "x-signature", "value_b64": "c2hh…"}]}
 //! ```
+//!
+//! Version 2 (the same layout in lower-case hex: `body_hex`, `value_hex`) is
+//! still read, so rows written by an earlier build are delivered after an
+//! upgrade. Only version 3 is written.
 
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
+use serde_json::{Map, Value};
 
-use crate::codec::{decode_hex, encode_hex};
+use crate::codec::{decode_base64, decode_hex, encode_base64};
 
-/// Version tag of the payload layout.
-pub const ENVELOPE_VERSION: u8 = 2;
+/// Version tag of the payload layout this build writes.
+pub const ENVELOPE_VERSION: u8 = 3;
+
+/// The hex layout of the previous version, still read.
+const ENVELOPE_VERSION_HEX: u8 = 2;
 
 /// One request as received: its exact bytes and the headers its route keeps.
 #[derive(Clone, PartialEq, Eq)]
@@ -48,17 +57,26 @@ impl std::fmt::Debug for Envelope {
     }
 }
 
-#[derive(Serialize, Deserialize)]
-struct Wire {
+/// Either stored layout, read without copying its strings.
+#[derive(Deserialize)]
+struct Wire<'a> {
     v: u8,
-    body_hex: String,
-    headers: Vec<WireHeader>,
+    #[serde(borrow, default)]
+    body_b64: Option<&'a str>,
+    #[serde(borrow, default)]
+    body_hex: Option<&'a str>,
+    #[serde(borrow)]
+    headers: Vec<WireHeader<'a>>,
 }
 
-#[derive(Serialize, Deserialize)]
-struct WireHeader {
-    name: String,
-    value_hex: String,
+#[derive(Deserialize)]
+struct WireHeader<'a> {
+    #[serde(borrow)]
+    name: &'a str,
+    #[serde(borrow, default)]
+    value_b64: Option<&'a str>,
+    #[serde(borrow, default)]
+    value_hex: Option<&'a str>,
 }
 
 /// A stored payload that is not an [`Envelope`]. It carries no content.
@@ -82,43 +100,59 @@ impl Envelope {
         Self { body, headers }
     }
 
-    /// The JSON job payload for this request.
+    /// The JSON job payload for this request (version 3).
     #[must_use]
-    pub fn to_payload(&self) -> serde_json::Value {
-        let wire = Wire {
-            v: ENVELOPE_VERSION,
-            body_hex: encode_hex(&self.body),
-            headers: self
-                .headers
-                .iter()
-                .map(|(n, v)| WireHeader {
-                    name: n.as_str().to_owned(),
-                    value_hex: encode_hex(v.as_bytes()),
-                })
-                .collect(),
-        };
-        serde_json::to_value(wire).unwrap_or(serde_json::Value::Null)
+    pub fn to_payload(&self) -> Value {
+        let headers = self
+            .headers
+            .iter()
+            .map(|(n, v)| {
+                let mut h = Map::with_capacity(2);
+                h.insert("name".to_owned(), Value::String(n.as_str().to_owned()));
+                h.insert(
+                    "value_b64".to_owned(),
+                    Value::String(encode_base64(v.as_bytes())),
+                );
+                Value::Object(h)
+            })
+            .collect();
+        let mut wire = Map::with_capacity(3);
+        wire.insert("v".to_owned(), Value::from(ENVELOPE_VERSION));
+        wire.insert(
+            "body_b64".to_owned(),
+            Value::String(encode_base64(&self.body)),
+        );
+        wire.insert("headers".to_owned(), Value::Array(headers));
+        Value::Object(wire)
     }
 
-    /// Decode a job payload written by [`Self::to_payload`].
-    pub fn from_payload(payload: serde_json::Value) -> Result<Self, EnvelopeError> {
-        let wire: Wire = serde_json::from_value(payload).map_err(|_| EnvelopeError)?;
-        if wire.v != ENVELOPE_VERSION {
-            return Err(EnvelopeError);
-        }
+    /// Decode a job payload written by [`Self::to_payload`] (version 3) or
+    /// by an earlier build (version 2). The payload's strings are read in
+    /// place, not copied.
+    pub fn from_payload(payload: &Value) -> Result<Self, EnvelopeError> {
+        let wire = Wire::deserialize(payload).map_err(|_| EnvelopeError)?;
+        let bytes: fn(&str) -> Option<Vec<u8>> = match wire.v {
+            ENVELOPE_VERSION => decode_base64,
+            ENVELOPE_VERSION_HEX => decode_hex,
+            _ => return Err(EnvelopeError),
+        };
+        let v3 = wire.v == ENVELOPE_VERSION;
         let headers = wire
             .headers
-            .into_iter()
+            .iter()
             .map(|h| {
                 let name = HeaderName::from_bytes(h.name.as_bytes()).map_err(|_| EnvelopeError)?;
-                let value = decode_hex(&h.value_hex)
+                let value = if v3 { h.value_b64 } else { h.value_hex }
+                    .and_then(bytes)
                     .and_then(|b| HeaderValue::from_bytes(&b).ok())
                     .ok_or(EnvelopeError)?;
                 Ok((name, value))
             })
             .collect::<Result<_, _>>()?;
         Ok(Self {
-            body: decode_hex(&wire.body_hex).ok_or(EnvelopeError)?,
+            body: if v3 { wire.body_b64 } else { wire.body_hex }
+                .and_then(bytes)
+                .ok_or(EnvelopeError)?,
             headers,
         })
     }
@@ -144,8 +178,34 @@ mod tests {
                 ),
             ],
         };
-        assert_eq!(e.to_payload()["v"], 2);
-        assert_eq!(Envelope::from_payload(e.to_payload()), Ok(e));
+        assert_eq!(e.to_payload()["v"], 3);
+        assert_eq!(Envelope::from_payload(&e.to_payload()), Ok(e));
+    }
+
+    #[test]
+    fn version_3_is_base64_and_version_2_hex_still_decodes() {
+        let e = Envelope {
+            body: b"{\"a\":1}\x00\xff".to_vec(),
+            headers: vec![(
+                HeaderName::from_static("x-signature"),
+                HeaderValue::from_static("sha256=00ff"),
+            )],
+        };
+        let v3 = e.to_payload();
+        assert_eq!(
+            v3,
+            serde_json::json!({
+                "v": 3,
+                "body_b64": "eyJhIjoxfQD/",
+                "headers": [{"name": "x-signature", "value_b64": "c2hhMjU2PTAwZmY="}],
+            })
+        );
+        let v2 = serde_json::json!({
+            "v": 2,
+            "body_hex": "7b2261223a317d00ff",
+            "headers": [{"name": "x-signature", "value_hex": "7368613235363d30306666"}],
+        });
+        assert_eq!(Envelope::from_payload(&v2), Ok(e));
     }
 
     #[test]
@@ -172,15 +232,24 @@ mod tests {
     #[test]
     fn foreign_payloads_are_rejected_and_debug_hides_the_content() {
         assert_eq!(
-            Envelope::from_payload(serde_json::json!({})),
+            Envelope::from_payload(&serde_json::json!({})),
             Err(EnvelopeError)
         );
         let bad = serde_json::json!({"v": 2, "body_hex": "zz", "headers": []});
-        assert_eq!(Envelope::from_payload(bad), Err(EnvelopeError));
+        assert_eq!(Envelope::from_payload(&bad), Err(EnvelopeError));
+        let bad = serde_json::json!({"v": 3, "body_b64": "Zg", "headers": []});
+        assert_eq!(Envelope::from_payload(&bad), Err(EnvelopeError));
+        // The field names must match the version.
+        let mixed = serde_json::json!({"v": 3, "body_hex": "00", "headers": []});
+        assert_eq!(Envelope::from_payload(&mixed), Err(EnvelopeError));
+        let mixed = serde_json::json!({"v": 2, "body_b64": "AA==", "headers": []});
+        assert_eq!(Envelope::from_payload(&mixed), Err(EnvelopeError));
+        let v4 = serde_json::json!({"v": 4, "body_b64": "", "headers": []});
+        assert_eq!(Envelope::from_payload(&v4), Err(EnvelopeError));
         let v1 = serde_json::json!({"v": 1, "body_hex": "", "headers": []});
-        assert_eq!(Envelope::from_payload(v1), Err(EnvelopeError));
+        assert_eq!(Envelope::from_payload(&v1), Err(EnvelopeError));
         let bad_name = serde_json::json!({"v": 2, "body_hex": "", "headers": [{"name": "a b", "value_hex": ""}]});
-        assert_eq!(Envelope::from_payload(bad_name), Err(EnvelopeError));
+        assert_eq!(Envelope::from_payload(&bad_name), Err(EnvelopeError));
         let e = Envelope {
             body: b"+5215550001111".to_vec(),
             headers: vec![(

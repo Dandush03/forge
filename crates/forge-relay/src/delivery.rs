@@ -246,7 +246,7 @@ impl JobHandler for DeliveryHandler {
             };
         };
         let attempt = job.attempts;
-        let outcome = match Envelope::from_payload(payload) {
+        let outcome = match Envelope::from_payload(&payload) {
             Ok(envelope) => route.forwarder.deliver(envelope, attempt).await,
             Err(_) => Attempt::Retry {
                 class: RetryClass::Payload,
