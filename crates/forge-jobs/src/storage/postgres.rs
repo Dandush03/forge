@@ -714,10 +714,20 @@ impl JobQueue for PostgresStorage {
         // one commit): the guarded row delete, the deleted jobs' timeline
         // rows, and `clear_queue_cooldown` for each queue a job was deleted
         // from. Data-modifying CTEs run together and commit atomically.
+        //
+        // The status guard is written `status || ''` on purpose: it keeps
+        // the planner on the primary key. As a plain `status = …` the
+        // generic plan ANDs the primary key with `jq_inflight_heartbeat`,
+        // whose `in_progress` range also holds every index entry of the
+        // rows claimed since the last vacuum; under steady claim/delete
+        // churn that is tens of thousands of entries read per delete
+        // (measured: 32,000 per statement, 1.6 ms mean and spikes of
+        // 270 ms, the delivery bottleneck under combined load).
         let deleted: Vec<String> = sqlx::query_scalar(
             r"WITH d AS (
                    DELETE FROM sync_queue
-                    WHERE id = ANY($1) AND process_id = $2 AND status = 'in_progress'
+                    WHERE id = ANY($1) AND process_id = $2
+                      AND status || '' = 'in_progress'
                    RETURNING id, queue_name
                ),
                e AS (
