@@ -600,6 +600,20 @@ async fn drive(
 
 // ─── phases ───────────────────────────────────────────────────────────
 
+/// Print the measured window as Unix milliseconds on stderr (`window <from>
+/// <to>`), so an outside sampler (CPU, memory) can keep only its samples.
+fn mark_window(started: Instant, ended: Instant) {
+    let now = Instant::now();
+    let unix_ms = |at: Instant| {
+        let back = now.saturating_duration_since(at);
+        std::time::SystemTime::now()
+            .checked_sub(back)
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_millis())
+    };
+    eprintln!("window {} {}", unix_ms(started), unix_ms(ended));
+}
+
 fn kib(bytes: usize) -> String {
     format!("{} KiB", bytes / 1024)
 }
@@ -616,6 +630,7 @@ async fn ingress_phase(
     sc.paused(true).await?;
     tokio::time::sleep(Duration::from_secs(2)).await;
     mock.delivered.store(0, Ordering::Relaxed);
+    let started = Instant::now() + s.warmup;
     let stats = drive(
         &sc.addrs(),
         clients,
@@ -625,6 +640,7 @@ async fn ingress_phase(
         s.duration,
     )
     .await?;
+    mark_window(started, started + s.duration);
     let rate = stats.ok as f64 / s.duration.as_secs_f64();
     let row = format!(
         "| {} | {instances} | {clients} | {rate:.0} | {:.1} | {:.1} | {:.1} | {} |",
@@ -714,6 +730,7 @@ async fn drain_phase(
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     let elapsed = first.elapsed().as_secs_f64();
+    mark_window(first, Instant::now());
     let delivered = mock.delivered() - base;
     let rate = delivered as f64 / elapsed;
     let row = format!(
@@ -763,6 +780,7 @@ async fn combined_phase(
             let (d0, b0) = (mock.delivered(), count(pool.clone()).await?);
             tokio::time::sleep(duration).await;
             let (d1, b1) = (mock.delivered(), count(pool).await?);
+            mark_window(t0, Instant::now());
             Ok::<_, sqlx::Error>((t0.elapsed(), d1 - d0, b0, b1))
         })
     };
