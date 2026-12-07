@@ -1,0 +1,1406 @@
+//! End-to-end tests of the relay against a real Postgres.
+//!
+//! Every test runs the relay with two routes: `signed`, an `hmac_sha256`
+//! route with a `query_echo` challenge, and `token`, a `bearer` route. Each test gets its own database. Provide a server with
+//! `TEST_DATABASE_URL` (as forge-jobs' CI does), or leave it unset to start
+//! a `testcontainers` Postgres per test (needs a Docker daemon; set
+//! `DOCKER_HOST` for colima).
+//!
+//! ```text
+//! TEST_DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5433/postgres \
+//!   cargo test -p forge-relay
+//! ```
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::too_many_lines,
+    clippy::significant_drop_tightening,
+    reason = "integration tests fail loudly on setup and assertion errors"
+)]
+
+use std::collections::VecDeque;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::Router;
+use axum::body::Bytes;
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri};
+use axum::response::{IntoResponse, Response};
+use chrono::{DateTime, Utc};
+use forge_jobs::{PostgresStorage, Storage};
+use forge_relay::app::{self, RunningRelay};
+use forge_relay::codec::encode_hex;
+use forge_relay::config::Config;
+use forge_relay::envelope::Envelope;
+use forge_relay::ingress;
+use forge_relay::verifier::hmac_sha256;
+use sqlx::Row as _;
+use sqlx::postgres::{PgPool, PgPoolOptions};
+use testcontainers_modules::postgres::Postgres;
+use testcontainers_modules::testcontainers::ContainerAsync;
+use testcontainers_modules::testcontainers::runners::AsyncRunner;
+
+const SIGNED: &str = "signed";
+const TOKEN: &str = "token";
+const SIGNED_SECRET: &str = "test-signed-secret-not-real";
+const HANDSHAKE_TOKEN: &str = "test-handshake-token-not-real";
+const ROUTE_TOKEN: &str = "test-route-token-not-real";
+const OPS_TOKEN: &str = "test-ops-token-0123456789";
+const PUBLIC_HOST: &str = "relay-public.example.test";
+const SIGNED_DEST_PATH: &str = "/signed/in";
+const TOKEN_DEST_PATH: &str = "/token/in";
+
+// ─── database per test ─────────────────────────────────────────────────
+
+struct TestDb {
+    url: String,
+    admin_url: String,
+    name: String,
+    _container: Option<ContainerAsync<Postgres>>,
+}
+
+impl Drop for TestDb {
+    fn drop(&mut self) {
+        let admin = self.admin_url.clone();
+        let name = self.name.clone();
+        let _ = std::thread::spawn(move || {
+            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return;
+            };
+            rt.block_on(async move {
+                if let Ok(pool) = PgPoolOptions::new().connect(&admin).await {
+                    let _ =
+                        sqlx::query(&format!("DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE)"))
+                            .execute(&pool)
+                            .await;
+                    pool.close().await;
+                }
+            });
+        })
+        .join();
+    }
+}
+
+/// Distinguishes databases created within the same clock tick.
+static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+async fn test_db() -> TestDb {
+    let (admin_url, container) = match std::env::var("TEST_DATABASE_URL") {
+        Ok(url) if !url.trim().is_empty() => (url, None),
+        _ => {
+            let c = Postgres::default().start().await.expect("start postgres");
+            let port = c.get_host_port_ipv4(5432).await.expect("port");
+            (
+                format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres"),
+                Some(c),
+            )
+        }
+    };
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let name = format!("relay_test_{nanos}_{}_{seq}", std::process::id());
+    let admin = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&admin_url)
+        .await
+        .expect("connect admin");
+    sqlx::query(&format!("CREATE DATABASE \"{name}\""))
+        .execute(&admin)
+        .await
+        .expect("create database");
+    admin.close().await;
+    let url = with_database(&admin_url, &name);
+    TestDb {
+        url,
+        admin_url,
+        name,
+        _container: container,
+    }
+}
+
+fn with_database(base: &str, db: &str) -> String {
+    let (pre, query) = base
+        .split_once('?')
+        .map_or((base, None), |(p, q)| (p, Some(q)));
+    let slash = pre.rfind('/').expect("url path");
+    let mut out = format!("{}/{db}", &pre[..slash]);
+    if let Some(q) = query {
+        out.push('?');
+        out.push_str(q);
+    }
+    out
+}
+
+impl TestDb {
+    async fn pool(&self) -> PgPool {
+        PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&self.url)
+            .await
+            .expect("test pool")
+    }
+
+    /// Storage with the relay policy registered on every route's queue, as
+    /// every process sharing the database must have it.
+    async fn storage(&self, config: &Config) -> Storage {
+        let pg = PostgresStorage::open(&self.url, 3).await.expect("storage");
+        let storage = Storage::from_one(Arc::new(pg));
+        app::prepare_queues(&storage, config)
+            .await
+            .expect("prepare");
+        storage
+    }
+
+    /// Make the database refuse every connection, and cut the open ones.
+    async fn make_unavailable(&self) {
+        let admin = PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&self.admin_url)
+            .await
+            .unwrap();
+        sqlx::query(&format!(
+            "ALTER DATABASE \"{}\" ALLOW_CONNECTIONS false",
+            self.name
+        ))
+        .execute(&admin)
+        .await
+        .unwrap();
+        sqlx::query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1")
+            .bind(&self.name)
+            .execute(&admin)
+            .await
+            .unwrap();
+        admin.close().await;
+    }
+}
+
+/// The routes file the tests run with. The secrets are named, never inline.
+fn routes_toml(signed_dest: &str, token_dest: &str) -> String {
+    format!(
+        r#"
+listen = "127.0.0.1:0"
+database_url_env = "TEST_RELAY_DATABASE_URL"
+database_max_connections = 5
+enqueue_timeout_secs = 2
+readiness_timeout_secs = 2
+shutdown_timeout_secs = 5
+ops_listen = "127.0.0.1:0"
+ops_token_env = "TEST_RELAY_OPS_TOKEN"
+
+[[route]]
+name = "{SIGNED}"
+path = "/in/signed"
+destination_url = "{signed_dest}"
+forward_host = "{PUBLIC_HOST}"
+forward_headers = ["content-type", "x-signature"]
+max_body_bytes = 65536
+concurrency = 2
+connect_timeout_secs = 1
+request_timeout_secs = 5
+retry = {{ base_secs = 1, max_secs = 1, client_error_secs = 600 }}
+verifier = {{ kind = "hmac_sha256", header = "x-signature", prefix = "sha256=", encoding = "hex", secret_env = "TEST_SIGNED_SECRET" }}
+challenge = {{ kind = "query_echo", method = "GET", require = {{ "handshake.mode" = "subscribe" }}, token_param = "handshake.token", token_env = "TEST_HANDSHAKE_TOKEN", echo_param = "handshake.echo" }}
+
+[[route]]
+name = "{TOKEN}"
+path = "/in/token"
+destination_url = "{token_dest}"
+forward_headers = ["content-type", "x-event-type"]
+max_body_bytes = 65536
+concurrency = 1
+connect_timeout_secs = 1
+request_timeout_secs = 5
+retry = {{ base_secs = 1, max_secs = 1, client_error_secs = 600 }}
+verifier = {{ kind = "bearer", secret_env = "TEST_ROUTE_TOKEN" }}
+"#
+    )
+}
+
+fn test_env(db: &TestDb) -> Vec<(&'static str, String)> {
+    vec![
+        ("TEST_RELAY_DATABASE_URL", db.url.clone()),
+        ("TEST_RELAY_OPS_TOKEN", OPS_TOKEN.to_owned()),
+        ("TEST_SIGNED_SECRET", SIGNED_SECRET.to_owned()),
+        ("TEST_HANDSHAKE_TOKEN", HANDSHAKE_TOKEN.to_owned()),
+        ("TEST_ROUTE_TOKEN", ROUTE_TOKEN.to_owned()),
+    ]
+}
+
+fn config2(db: &TestDb, signed_dest: &str, token_dest: &str) -> Config {
+    let env = test_env(db);
+    Config::from_toml(&routes_toml(signed_dest, token_dest), |name| {
+        env.iter().find(|(k, _)| *k == name).map(|(_, v)| v.clone())
+    })
+    .expect("test config is valid")
+}
+
+/// Both routes; the token route's destination is unused.
+fn config(db: &TestDb, signed_dest: &str) -> Config {
+    config2(db, signed_dest, "http://127.0.0.1:9/unused")
+}
+
+/// Hold a route's workers at zero so a test can inspect pending rows.
+async fn pause(storage: &Storage, route: &str, paused: bool) {
+    storage.config.set_paused(route, paused).await.unwrap();
+}
+
+async fn pause_all(storage: &Storage, paused: bool) {
+    pause(storage, SIGNED, paused).await;
+    pause(storage, TOKEN, paused).await;
+}
+
+// ─── mock destination ──────────────────────────────────────────────────
+
+#[derive(Clone, Debug)]
+enum Reply {
+    Status(u16, Vec<(&'static str, String)>),
+    Hang,
+}
+
+#[derive(Clone, Debug)]
+struct Seen {
+    path: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl Seen {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+#[derive(Clone, Default)]
+struct Mock {
+    script: Arc<Mutex<VecDeque<Reply>>>,
+    seen: Arc<Mutex<Vec<Seen>>>,
+}
+
+impl Mock {
+    fn then(&self, reply: Reply) -> &Self {
+        self.script.lock().unwrap().push_back(reply);
+        self
+    }
+
+    fn seen(&self) -> Vec<Seen> {
+        self.seen.lock().unwrap().clone()
+    }
+
+    fn serve_on(&self, listener: tokio::net::TcpListener) -> SocketAddr {
+        let addr = listener.local_addr().unwrap();
+        let mock = self.clone();
+        let app = Router::new().fallback(move |uri: Uri, headers: HeaderMap, body: Bytes| {
+            let mock = mock.clone();
+            async move { mock.handle(&uri, &headers, body).await }
+        });
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        addr
+    }
+
+    async fn spawn(&self) -> SocketAddr {
+        self.serve_on(tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap())
+    }
+
+    async fn handle(&self, uri: &Uri, headers: &HeaderMap, body: Bytes) -> Response {
+        self.seen.lock().unwrap().push(Seen {
+            path: uri.path().to_owned(),
+            headers: headers
+                .iter()
+                .map(|(k, v)| (k.as_str().to_owned(), v.to_str().unwrap().to_owned()))
+                .collect(),
+            body: body.to_vec(),
+        });
+        let reply = self
+            .script
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or(Reply::Status(200, vec![]));
+        match reply {
+            Reply::Hang => std::future::pending().await,
+            Reply::Status(code, headers) => {
+                let mut resp = (StatusCode::from_u16(code).unwrap(), "mock body").into_response();
+                for (k, v) in headers {
+                    resp.headers_mut().insert(k, v.parse().unwrap());
+                }
+                resp
+            }
+        }
+    }
+}
+
+fn signed_destination(addr: SocketAddr) -> String {
+    format!("http://{addr}{SIGNED_DEST_PATH}")
+}
+
+fn token_destination(addr: SocketAddr) -> String {
+    format!("http://{addr}{TOKEN_DEST_PATH}")
+}
+
+// ─── helpers ───────────────────────────────────────────────────────────
+
+fn client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap()
+}
+
+fn sample_body(marker: &str) -> Vec<u8> {
+    // Non-ASCII, escaped and odd whitespace: any re-serialisation would change it.
+    format!(
+        "{{\"event\":\"created\",  \"items\":[{{\"id\":\"{marker}\",\"text\":\"ñandú \\u00e9 \\/ 😀\"}}]}}\n"
+    )
+    .into_bytes()
+}
+
+fn sign(body: &[u8]) -> String {
+    format!(
+        "sha256={}",
+        encode_hex(&hmac_sha256(SIGNED_SECRET.as_bytes(), body))
+    )
+}
+
+async fn post(
+    relay: &RunningRelay,
+    path: &str,
+    body: &[u8],
+    headers: &[(&str, &str)],
+) -> StatusCode {
+    let mut req = client()
+        .post(format!("http://{}{path}", relay.public_addr()))
+        .body(body.to_vec());
+    for (k, v) in headers {
+        req = req.header(*k, *v);
+    }
+    req.send().await.unwrap().status()
+}
+
+/// A JSON post on the signed route, plus a header the route does not keep.
+async fn post_on_signed(relay: &RunningRelay, body: &[u8], signature: Option<&str>) -> StatusCode {
+    let mut headers = vec![
+        ("content-type", "application/json"),
+        ("x-not-forwarded", "dropped"),
+    ];
+    if let Some(sig) = signature {
+        headers.push(("x-signature", sig));
+    }
+    post(relay, "/in/signed", body, &headers).await
+}
+
+async fn post_signed(relay: &RunningRelay, body: &[u8]) -> StatusCode {
+    post_on_signed(relay, body, Some(&sign(body))).await
+}
+
+async fn post_on_token(relay: &RunningRelay, body: &[u8], token: Option<&str>) -> StatusCode {
+    let bearer = token.map(|t| format!("Bearer {t}"));
+    let mut headers = vec![
+        ("content-type", "application/vnd.example+json"),
+        ("x-event-type", "order.created"),
+    ];
+    if let Some(b) = &bearer {
+        headers.push(("authorization", b));
+    }
+    post(relay, "/in/token", body, &headers).await
+}
+
+async fn get(url: String) -> (StatusCode, String, Option<String>) {
+    let resp = client().get(url).send().await.unwrap();
+    let status = resp.status();
+    let ct = resp
+        .headers()
+        .get("content-type")
+        .map(|v| v.to_str().unwrap().to_owned());
+    (status, resp.text().await.unwrap(), ct)
+}
+
+async fn metrics(relay: &RunningRelay) -> String {
+    client()
+        .get(format!("http://{}/metrics", relay.ops_addr().unwrap()))
+        .bearer_auth(OPS_TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap()
+}
+
+#[derive(Debug, Clone)]
+struct Row {
+    id: String,
+    queue: String,
+    status: String,
+    attempts: i32,
+    last_error: Option<String>,
+    scheduled_at: DateTime<Utc>,
+    payload: serde_json::Value,
+}
+
+/// Every row on any relay route's queue, oldest first.
+async fn rows(pool: &PgPool) -> Vec<Row> {
+    sqlx::query(
+        "SELECT id, queue_name, status, attempts, last_error, scheduled_at, payload::text AS payload
+           FROM sync_queue WHERE queue_name = ANY($1) ORDER BY enqueued_at",
+    )
+    .bind(vec![SIGNED, TOKEN])
+    .fetch_all(pool)
+    .await
+    .unwrap()
+    .iter()
+    .map(|r| Row {
+        id: r.get("id"),
+        queue: r.get("queue_name"),
+        status: r.get("status"),
+        attempts: r.get("attempts"),
+        last_error: r.get("last_error"),
+        scheduled_at: r.get("scheduled_at"),
+        payload: serde_json::from_str(r.get::<&str, _>("payload")).unwrap(),
+    })
+    .collect()
+}
+
+fn stored_headers(envelope: &Envelope) -> Vec<(String, String)> {
+    envelope
+        .headers
+        .iter()
+        .map(|(n, v)| (n.as_str().to_owned(), v.to_str().unwrap().to_owned()))
+        .collect()
+}
+
+fn pairs(list: &[(&str, &str)]) -> Vec<(String, String)> {
+    list.iter()
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect()
+}
+
+async fn wait_for<F, Fut>(what: &str, timeout: Duration, mut check: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    while !check().await {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for: {what}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+async fn start(config: Config) -> RunningRelay {
+    app::start(config).await.expect("relay starts")
+}
+
+/// A unique file under the system temp directory, removed on drop.
+struct TempFile(std::path::PathBuf);
+
+impl TempFile {
+    fn with(contents: &str) -> Self {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "forge-relay-test-{}-{nanos}-{seq}.toml",
+            std::process::id()
+        ));
+        std::fs::write(&path, contents).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+// ─── ingress ───────────────────────────────────────────────────────────
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_valid_request_is_acknowledged_with_one_pending_row_holding_the_exact_bytes_and_headers()
+{
+    let db = test_db().await;
+    let cfg = config(&db, "http://127.0.0.1:9/unused");
+    let storage = db.storage(&cfg).await;
+    pause_all(&storage, true).await;
+    let relay = start(cfg).await;
+    let pool = db.pool().await;
+
+    let body = sample_body("ingress-1");
+    let sig = sign(&body);
+    assert_eq!(
+        post_on_signed(&relay, &body, Some(&sig)).await,
+        StatusCode::OK
+    );
+
+    let rows = rows(&pool).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].queue, SIGNED);
+    assert_eq!(rows[0].status, "pending");
+    assert_eq!(rows[0].payload["v"], 2);
+    let stored = Envelope::from_payload(rows[0].payload.clone()).unwrap();
+    assert_eq!(stored.body, body, "exact bytes are stored");
+    assert_eq!(
+        stored_headers(&stored),
+        pairs(&[("content-type", "application/json"), ("x-signature", &sig)]),
+        "exactly the allow-listed headers are stored"
+    );
+
+    let text = metrics(&relay).await;
+    assert!(
+        text.contains("forge_relay_requests_accepted_total{route=\"signed\"} 1"),
+        "{text}"
+    );
+    assert!(
+        text.contains("forge_relay_requests_accepted_total{route=\"token\"} 0"),
+        "{text}"
+    );
+    assert!(
+        text.contains("forge_relay_queue_jobs{route=\"signed\",status=\"pending\"} 1"),
+        "{text}"
+    );
+    assert!(
+        text.contains("forge_relay_queue_jobs{route=\"token\",status=\"pending\"} 0"),
+        "{text}"
+    );
+    let unauth = client()
+        .get(format!("http://{}/metrics", relay.ops_addr().unwrap()))
+        .bearer_auth("wrong-token-0123456789")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+    let (status, _, _) = get(format!("http://{}/metrics", relay.public_addr())).await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "nothing operational on the public listener"
+    );
+    relay.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bad_or_missing_signature_is_refused_and_nothing_is_enqueued() {
+    let db = test_db().await;
+    let relay = start(config(&db, "http://127.0.0.1:9/unused")).await;
+    let pool = db.pool().await;
+    let body = sample_body("forged");
+
+    let wrong_key = format!(
+        "sha256={}",
+        encode_hex(&hmac_sha256(b"not-the-route-secret", &body))
+    );
+    let other_body = sign(b"{}");
+    for sig in [
+        Some(wrong_key.as_str()),
+        Some(other_body.as_str()),
+        Some("sha256=00"),
+        None,
+    ] {
+        assert_eq!(
+            post_on_signed(&relay, &body, sig).await,
+            StatusCode::FORBIDDEN,
+            "{sig:?}"
+        );
+    }
+    assert!(rows(&pool).await.is_empty());
+    let text = metrics(&relay).await;
+    assert!(
+        text.contains(
+            "forge_relay_requests_rejected_total{route=\"signed\",reason=\"unauthenticated\"} 4"
+        ),
+        "{text}"
+    );
+    relay.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bearer_route_needs_its_token_and_never_forwards_it() {
+    let db = test_db().await;
+    let mock = Mock::default();
+    let dest = mock.spawn().await;
+    let cfg = config2(&db, "http://127.0.0.1:9/unused", &token_destination(dest));
+    let storage = db.storage(&cfg).await;
+    pause_all(&storage, true).await;
+    let relay = start(cfg).await;
+    let pool = db.pool().await;
+    let body = sample_body("token-1");
+
+    for token in [None, Some("wrong"), Some("")] {
+        assert_eq!(
+            post_on_token(&relay, &body, token).await,
+            StatusCode::FORBIDDEN,
+            "{token:?}"
+        );
+    }
+    let raw = post(
+        &relay,
+        "/in/token",
+        &body,
+        &[("authorization", ROUTE_TOKEN)],
+    )
+    .await;
+    assert_eq!(raw, StatusCode::FORBIDDEN, "the Bearer scheme is required");
+    assert!(rows(&pool).await.is_empty());
+
+    assert_eq!(
+        post_on_token(&relay, &body, Some(ROUTE_TOKEN)).await,
+        StatusCode::OK
+    );
+    let row = rows(&pool).await.remove(0);
+    assert_eq!(row.queue, TOKEN);
+    let stored = Envelope::from_payload(row.payload).unwrap();
+    assert_eq!(
+        stored_headers(&stored),
+        pairs(&[
+            ("content-type", "application/vnd.example+json"),
+            ("x-event-type", "order.created")
+        ])
+    );
+
+    pause(&storage, TOKEN, false).await;
+    wait_for("token route delivery", Duration::from_secs(20), || async {
+        rows(&pool).await.is_empty() && mock.seen().len() == 1
+    })
+    .await;
+    let seen = mock.seen().remove(0);
+    assert_eq!(seen.path, TOKEN_DEST_PATH);
+    assert_eq!(seen.body, body);
+    assert_eq!(
+        seen.header("content-type"),
+        Some("application/vnd.example+json")
+    );
+    assert_eq!(seen.header("x-event-type"), Some("order.created"));
+    assert_eq!(
+        seen.header("authorization"),
+        None,
+        "the relay's token stays"
+    );
+    assert_eq!(
+        seen.header("host"),
+        Some(dest.to_string().as_str()),
+        "no forward_host: the destination's own host"
+    );
+    let text = metrics(&relay).await;
+    assert!(
+        text.contains(
+            "forge_relay_requests_rejected_total{route=\"token\",reason=\"unauthenticated\"} 4"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("forge_relay_deliveries_total{route=\"token\"} 1"),
+        "{text}"
+    );
+    relay.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_body_over_the_limit_is_refused_with_413_and_nothing_is_enqueued() {
+    let db = test_db().await;
+    let cfg = config(&db, "http://127.0.0.1:9/unused");
+    let storage = db.storage(&cfg).await;
+    pause_all(&storage, true).await;
+    let limit = cfg.routes[0].max_body_bytes;
+    let relay = start(cfg).await;
+    let pool = db.pool().await;
+
+    let too_big = vec![b' '; limit + 1];
+    assert_eq!(
+        post_signed(&relay, &too_big).await,
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+    assert!(rows(&pool).await.is_empty());
+
+    let at_limit = vec![b' '; limit];
+    assert_eq!(post_signed(&relay, &at_limit).await, StatusCode::OK);
+    assert_eq!(rows(&pool).await.len(), 1);
+    assert!(
+        metrics(&relay).await.contains(
+            "forge_relay_requests_rejected_total{route=\"signed\",reason=\"oversize\"} 1"
+        )
+    );
+    relay.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn storage_unavailable_answers_503_and_readiness_fails_while_liveness_holds() {
+    let db = test_db().await;
+    let relay = start(config(&db, "http://127.0.0.1:9/unused")).await;
+    let base = format!("http://{}", relay.public_addr());
+    assert_eq!(get(format!("{base}/readyz")).await.0, StatusCode::OK);
+
+    db.make_unavailable().await;
+
+    let body = sample_body("db-down");
+    assert_eq!(
+        post_signed(&relay, &body).await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        post_on_token(&relay, &body, Some(ROUTE_TOKEN)).await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        get(format!("{base}/readyz")).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(get(format!("{base}/livez")).await.0, StatusCode::OK);
+    let text = metrics(&relay).await;
+    assert!(
+        text.contains("forge_relay_enqueue_failed_total{route=\"signed\"} 1"),
+        "{text}"
+    );
+    assert!(
+        text.contains("forge_relay_queue_up{route=\"signed\"} 0"),
+        "{text}"
+    );
+    // Shutdown would wait on the dead database; the test runtime ends instead.
+    drop(relay);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_query_echo_challenge_needs_the_required_params_and_the_token() {
+    let db = test_db().await;
+    let relay = start(config(&db, "http://127.0.0.1:9/unused")).await;
+    let url = |path: &str, mode: &str, token: &str, challenge: Option<&str>| {
+        let mut u = format!(
+            "http://{}{path}?handshake.mode={mode}&handshake.token={token}",
+            relay.public_addr()
+        );
+        if let Some(c) = challenge {
+            u.push_str("&handshake.echo=");
+            u.push_str(c);
+        }
+        u
+    };
+    let signed = "/in/signed";
+
+    let (status, body, ct) = get(url(
+        signed,
+        "subscribe",
+        HANDSHAKE_TOKEN,
+        Some("1158201444"),
+    ))
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, "1158201444");
+    assert!(ct.unwrap().starts_with("text/plain"));
+    // Percent-encoded parameter names and values decode before matching.
+    let encoded = format!(
+        "http://{}{signed}?handshake%2Emode=subscribe&handshake.token={HANDSHAKE_TOKEN}&handshake.echo=a%20b",
+        relay.public_addr()
+    );
+    assert_eq!(get(encoded).await.1, "a b");
+    let repeated = format!(
+        "{}&handshake.echo=2",
+        url(signed, "subscribe", HANDSHAKE_TOKEN, Some("1"))
+    );
+    assert_eq!(
+        get(repeated).await.0,
+        StatusCode::FORBIDDEN,
+        "a repeated parameter is refused"
+    );
+
+    for (mode, token, challenge) in [
+        ("subscribe", "wrong", Some("1")),
+        ("unsubscribe", HANDSHAKE_TOKEN, Some("1")),
+        ("subscribe", HANDSHAKE_TOKEN, None),
+    ] {
+        assert_eq!(
+            get(url(signed, mode, token, challenge)).await.0,
+            StatusCode::FORBIDDEN
+        );
+    }
+    // A route without a challenge does not answer GET.
+    assert_eq!(
+        get(url("/in/token", "subscribe", HANDSHAKE_TOKEN, Some("1")))
+            .await
+            .0,
+        StatusCode::METHOD_NOT_ALLOWED
+    );
+    relay.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_binary_refuses_an_invalid_routes_file_with_a_clear_message() {
+    let bad = routes_toml("http://127.0.0.1:9/a", "http://127.0.0.1:9/b")
+        .replace("path = \"/in/token\"", "path = \"/readyz\"");
+    let file = TempFile::with(&bad);
+    let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_forge-relay"))
+        .env("FORGE_RELAY_CONFIG", &file.0)
+        .env(
+            "TEST_RELAY_DATABASE_URL",
+            "postgres://u:db-password-not-real@127.0.0.1:9/x",
+        )
+        .env("TEST_RELAY_OPS_TOKEN", OPS_TOKEN)
+        .env("TEST_SIGNED_SECRET", SIGNED_SECRET)
+        .env("TEST_HANDSHAKE_TOKEN", HANDSHAKE_TOKEN)
+        .env("TEST_ROUTE_TOKEN", ROUTE_TOKEN)
+        .env("RUST_LOG", "info")
+        .output()
+        .await
+        .unwrap();
+    assert!(!out.status.success());
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(text.contains("invalid configuration"), "{text}");
+    assert!(text.contains("route[token].path"), "{text}");
+    assert!(text.contains("reserved"), "{text}");
+    for secret in [
+        SIGNED_SECRET,
+        ROUTE_TOKEN,
+        OPS_TOKEN,
+        "db-password-not-real",
+    ] {
+        assert!(!text.contains(secret), "{secret} leaked: {text}");
+    }
+
+    let missing = TempFile::with(&routes_toml("http://127.0.0.1:9/a", "http://127.0.0.1:9/b"));
+    let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_forge-relay"))
+        .env("FORGE_RELAY_CONFIG", &missing.0)
+        .env("TEST_RELAY_DATABASE_URL", "postgres://u:p@127.0.0.1:9/x")
+        .env("TEST_RELAY_OPS_TOKEN", OPS_TOKEN)
+        .env_remove("TEST_SIGNED_SECRET")
+        .output()
+        .await
+        .unwrap();
+    assert!(!out.status.success());
+    let text =
+        String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+    assert!(text.contains("route[signed].verifier.secret_env"), "{text}");
+    assert!(text.contains("TEST_SIGNED_SECRET"), "{text}");
+}
+
+// ─── routing isolation ─────────────────────────────────────────────────
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_on_one_route_never_reaches_another_routes_queue_or_destination() {
+    let db = test_db().await;
+    let signed_mock = Mock::default();
+    let token_mock = Mock::default();
+    let signed_dest = signed_mock.spawn().await;
+    let token_dest = token_mock.spawn().await;
+    let cfg = config2(
+        &db,
+        &signed_destination(signed_dest),
+        &token_destination(token_dest),
+    );
+    let storage = db.storage(&cfg).await;
+    pause_all(&storage, true).await;
+    let relay = start(cfg).await;
+    let pool = db.pool().await;
+
+    let mut signed_bodies = Vec::new();
+    let mut token_bodies = Vec::new();
+    for i in 0..4 {
+        let m = sample_body(&format!("iso-signed-{i}"));
+        let p = sample_body(&format!("iso-token-{i}"));
+        assert_eq!(post_signed(&relay, &m).await, StatusCode::OK);
+        assert_eq!(
+            post_on_token(&relay, &p, Some(ROUTE_TOKEN)).await,
+            StatusCode::OK
+        );
+        signed_bodies.push(m);
+        token_bodies.push(p);
+    }
+    // Each route's credentials are worthless on the other route.
+    let crossed = sample_body("crossed");
+    let sig = sign(&crossed);
+    let bearer = format!("Bearer {ROUTE_TOKEN}");
+    assert_eq!(
+        post(&relay, "/in/token", &crossed, &[("x-signature", &sig)]).await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        post(
+            &relay,
+            "/in/signed",
+            &crossed,
+            &[("authorization", &bearer)]
+        )
+        .await,
+        StatusCode::FORBIDDEN
+    );
+
+    let stored = rows(&pool).await;
+    assert_eq!(stored.len(), 8);
+    for row in &stored {
+        let body = Envelope::from_payload(row.payload.clone()).unwrap().body;
+        let expected = if signed_bodies.contains(&body) {
+            SIGNED
+        } else {
+            assert!(token_bodies.contains(&body));
+            TOKEN
+        };
+        assert_eq!(row.queue, expected, "a row on the wrong route's queue");
+    }
+
+    pause_all(&storage, false).await;
+    wait_for("both routes drained", Duration::from_secs(30), || async {
+        rows(&pool).await.is_empty()
+            && signed_mock.seen().len() == 4
+            && token_mock.seen().len() == 4
+    })
+    .await;
+    for seen in signed_mock.seen() {
+        assert_eq!(seen.path, SIGNED_DEST_PATH);
+        assert!(signed_bodies.contains(&seen.body), "foreign body at signed");
+        assert_eq!(seen.header("host"), Some(PUBLIC_HOST));
+        assert!(seen.header("x-event-type").is_none());
+    }
+    for seen in token_mock.seen() {
+        assert_eq!(seen.path, TOKEN_DEST_PATH);
+        assert!(token_bodies.contains(&seen.body), "foreign body at token");
+        assert!(seen.header("x-signature").is_none());
+    }
+    let text = metrics(&relay).await;
+    assert!(
+        text.contains("forge_relay_deliveries_total{route=\"signed\"} 4"),
+        "{text}"
+    );
+    assert!(
+        text.contains("forge_relay_deliveries_total{route=\"token\"} 4"),
+        "{text}"
+    );
+    relay.shutdown().await;
+}
+
+// ─── delivery ──────────────────────────────────────────────────────────
+
+#[tokio::test(flavor = "multi_thread")]
+async fn delivery_is_byte_identical_forwards_host_and_headers_and_leaves_nothing_behind() {
+    let db = test_db().await;
+    let mock = Mock::default();
+    let dest = mock.spawn().await;
+    let cfg = config(&db, &signed_destination(dest));
+    let storage = db.storage(&cfg).await;
+    pause_all(&storage, true).await;
+    let relay = start(cfg).await;
+    let pool = db.pool().await;
+
+    let marker = "e2e-marker-7f3a9c";
+    let body = sample_body(marker);
+    let sig = sign(&body);
+    assert_eq!(
+        post_on_signed(&relay, &body, Some(&sig)).await,
+        StatusCode::OK
+    );
+    let job_id = rows(&pool).await[0].id.clone();
+
+    pause(&storage, SIGNED, false).await;
+    wait_for("delivery and deletion", Duration::from_secs(20), || async {
+        rows(&pool).await.is_empty() && mock.seen().len() == 1
+    })
+    .await;
+
+    let seen = mock.seen().remove(0);
+    assert_eq!(seen.body, body, "byte-identical body");
+    assert_eq!(seen.path, SIGNED_DEST_PATH);
+    assert_eq!(
+        seen.header("x-signature"),
+        Some(sig.as_str()),
+        "original signature"
+    );
+    assert_eq!(
+        seen.header("host"),
+        Some(PUBLIC_HOST),
+        "public Host forwarded"
+    );
+    assert_eq!(seen.header("content-type"), Some("application/json"));
+    assert_eq!(seen.header("x-not-forwarded"), None, "only the allow-list");
+    let names: Vec<&str> = seen.headers.iter().map(|(k, _)| k.as_str()).collect();
+    for name in &names {
+        assert!(
+            [
+                "host",
+                "content-type",
+                "x-signature",
+                "content-length",
+                "user-agent",
+                "accept"
+            ]
+            .contains(name),
+            "unexpected header {name} in {names:?}"
+        );
+    }
+
+    // Let the timeline flush tick (2 s) and a process heartbeat pass.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let count = |sql: &'static str| {
+        let pool = pool.clone();
+        let id = job_id.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(sql)
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(
+        count("SELECT count(*) FROM sync_queue WHERE id = $1").await,
+        0
+    );
+    assert_eq!(
+        count("SELECT count(*) FROM queue_event WHERE job_id = $1").await,
+        0
+    );
+    assert_eq!(
+        count("SELECT count(*) FROM queue_process WHERE current_job = $1").await,
+        0
+    );
+    let events: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM queue_event WHERE queue_name = ANY($1)")
+            .bind(vec![SIGNED, TOKEN])
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(events, 0, "no timeline rows for the relay queues");
+
+    // Neither the content, the signature nor the job id survives anywhere.
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT table_name::text FROM information_schema.tables WHERE table_schema = 'public'",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let hex_marker = encode_hex(marker.as_bytes());
+    let hex_sig = encode_hex(sig.as_bytes());
+    for table in tables {
+        for needle in [
+            marker,
+            hex_marker.as_str(),
+            hex_sig.as_str(),
+            job_id.as_str(),
+        ] {
+            let n: i64 = sqlx::query_scalar(&format!(
+                "SELECT count(*) FROM \"{table}\" t WHERE t::text LIKE '%' || $1 || '%'"
+            ))
+            .bind(needle)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(n, 0, "{needle} still in {table}");
+        }
+    }
+    assert!(
+        metrics(&relay)
+            .await
+            .contains("forge_relay_deliveries_total{route=\"signed\"} 1")
+    );
+    relay.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_503_is_retried_and_the_job_is_deleted_after_the_200() {
+    let db = test_db().await;
+    let mock = Mock::default();
+    mock.then(Reply::Status(503, vec![]));
+    let dest = mock.spawn().await;
+    let relay = start(config(&db, &signed_destination(dest))).await;
+    let pool = db.pool().await;
+
+    let body = sample_body("retry-503");
+    assert_eq!(post_signed(&relay, &body).await, StatusCode::OK);
+    wait_for("retry then delivery", Duration::from_secs(20), || async {
+        rows(&pool).await.is_empty() && mock.seen().len() == 2
+    })
+    .await;
+    let seen = mock.seen();
+    assert_eq!(seen[0].body, seen[1].body);
+    let text = metrics(&relay).await;
+    assert!(
+        text.contains("forge_relay_delivery_retries_total{route=\"signed\",class=\"http_5xx\"} 1"),
+        "{text}"
+    );
+    assert!(
+        text.contains("forge_relay_deliveries_total{route=\"signed\"} 1"),
+        "{text}"
+    );
+    relay.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_outage_longer_than_the_old_max_attempts_keeps_the_job_and_recovery_delivers_it() {
+    let db = test_db().await;
+    // Reserve a port, then leave it closed: connections are refused.
+    let reserved = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port_addr = reserved.local_addr().unwrap();
+    drop(reserved);
+    let cfg = config(&db, &signed_destination(port_addr));
+    let storage = db.storage(&cfg).await;
+    let relay = start(cfg).await;
+    let pool = db.pool().await;
+
+    let body = sample_body("long-outage");
+    assert_eq!(post_signed(&relay, &body).await, StatusCode::OK);
+    wait_for("more than 5 attempts", Duration::from_secs(60), || async {
+        rows(&pool).await.first().is_some_and(|r| r.attempts >= 7)
+    })
+    .await;
+    let row = rows(&pool).await.remove(0);
+    assert_ne!(row.status, "dead");
+    assert_eq!(row.last_error.as_deref(), Some("connect"));
+    forge_jobs::cleanup_once(&storage).await.unwrap();
+    assert_eq!(storage.jobs.count_by_status(SIGNED).await.unwrap().dead, 0);
+    assert_eq!(
+        rows(&pool).await.len(),
+        1,
+        "cleanup keeps the undelivered job"
+    );
+
+    // The destination comes back on the same address.
+    let mock = Mock::default();
+    mock.serve_on(tokio::net::TcpListener::bind(port_addr).await.unwrap());
+    wait_for("recovery delivery", Duration::from_secs(20), || async {
+        rows(&pool).await.is_empty()
+    })
+    .await;
+    assert_eq!(mock.seen()[0].body, body);
+    relay.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_redirect_is_not_followed_and_is_retried_later() {
+    let db = test_db().await;
+    let mock = Mock::default();
+    mock.then(Reply::Status(
+        302,
+        vec![("location", "/elsewhere".to_owned())],
+    ));
+    let dest = mock.spawn().await;
+    let relay = start(config(&db, &signed_destination(dest))).await;
+    let pool = db.pool().await;
+
+    assert_eq!(
+        post_signed(&relay, &sample_body("redirect")).await,
+        StatusCode::OK
+    );
+    wait_for("the failed attempt", Duration::from_secs(20), || async {
+        rows(&pool)
+            .await
+            .first()
+            .is_some_and(|r| r.status == "failed")
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let row = rows(&pool).await.remove(0);
+    assert_eq!(row.last_error.as_deref(), Some("http_302"));
+    assert!(
+        row.scheduled_at - Utc::now() > chrono::Duration::minutes(9),
+        "long backoff"
+    );
+    let paths: Vec<String> = mock.seen().into_iter().map(|s| s.path).collect();
+    assert_eq!(
+        paths,
+        vec![SIGNED_DEST_PATH.to_owned()],
+        "redirect not followed"
+    );
+    relay.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn retry_after_on_429_delays_only_that_job() {
+    let db = test_db().await;
+    let mock = Mock::default();
+    mock.then(Reply::Status(429, vec![("retry-after", "30".to_owned())]));
+    let dest = mock.spawn().await;
+    let mut cfg = config(&db, &signed_destination(dest));
+    // Retry-After is capped at retry.max; leave room above 30 s.
+    cfg.routes[0].retry.max = Duration::from_mins(1);
+    cfg.validate().unwrap();
+    let storage = db.storage(&cfg).await;
+    pause_all(&storage, true).await;
+    let relay = start(cfg).await;
+    let pool = db.pool().await;
+
+    assert_eq!(
+        post_signed(&relay, &sample_body("429-a")).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        post_signed(&relay, &sample_body("429-b")).await,
+        StatusCode::OK
+    );
+    pause(&storage, SIGNED, false).await;
+
+    wait_for(
+        "one delivered, one throttled",
+        Duration::from_secs(20),
+        || async {
+            let r = rows(&pool).await;
+            r.len() == 1 && r[0].status == "failed" && mock.seen().len() == 2
+        },
+    )
+    .await;
+    let row = rows(&pool).await.remove(0);
+    assert_eq!(row.last_error.as_deref(), Some("http_429"));
+    let wait = row.scheduled_at - Utc::now();
+    assert!(
+        wait > chrono::Duration::seconds(20) && wait <= chrono::Duration::seconds(31),
+        "Retry-After honoured per job: {wait}"
+    );
+    let queue = storage.config.get_queue(SIGNED).await.unwrap().unwrap();
+    assert!(
+        queue.throttled_until.is_none(),
+        "the queue is not cooled down"
+    );
+    relay.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_killed_mid_delivery_is_recovered_by_another_worker() {
+    let db = test_db().await;
+    let mock = Mock::default();
+    mock.then(Reply::Hang);
+    let dest = mock.spawn().await;
+    let cfg = config(&db, &signed_destination(dest));
+    let storage = db.storage(&cfg).await;
+    let pool = db.pool().await;
+
+    let body = sample_body("crash");
+    let envelope = Envelope {
+        headers: vec![
+            (
+                HeaderName::from_static("content-type"),
+                HeaderValue::from_static("application/json"),
+            ),
+            (
+                HeaderName::from_static("x-signature"),
+                HeaderValue::from_str(&sign(&body)).unwrap(),
+            ),
+        ],
+        body: body.clone(),
+    };
+    ingress::enqueue(&storage, SIGNED, &envelope).await.unwrap();
+
+    // Worker A: a separate relay process that hangs inside the delivery.
+    let file = TempFile::with(
+        &routes_toml(&signed_destination(dest), "http://127.0.0.1:9/unused")
+            .replace("request_timeout_secs = 5", "request_timeout_secs = 300"),
+    );
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_forge-relay"))
+        .env("FORGE_RELAY_CONFIG", &file.0)
+        .envs(test_env(&db))
+        .env("RUST_LOG", "error")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    wait_for(
+        "worker A holds the delivery",
+        Duration::from_secs(30),
+        || async { mock.seen().len() == 1 },
+    )
+    .await;
+    let row = rows(&pool).await.remove(0);
+    assert_eq!(row.status, "in_progress");
+
+    child.kill().await.unwrap();
+    let _ = child.wait().await;
+
+    // The heartbeat goes stale (forced here instead of waiting 60 s) and the
+    // reaper revives the job without making it dead.
+    sqlx::query("UPDATE sync_queue SET heartbeat_at = now() - interval '10 minutes' WHERE id = $1")
+        .bind(&row.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(forge_jobs::reap_stale_jobs(&storage).await.unwrap(), 1);
+    assert_eq!(rows(&pool).await[0].status, "failed");
+
+    // Worker B delivers it.
+    let relay = start(cfg).await;
+    wait_for("worker B delivers", Duration::from_secs(30), || async {
+        rows(&pool).await.is_empty()
+    })
+    .await;
+    let seen = mock.seen();
+    assert_eq!(seen.len(), 2, "one hung attempt, one delivery");
+    assert_eq!(seen[1].body, body);
+    assert_eq!(seen[1].header("x-signature"), Some(sign(&body).as_str()));
+    relay.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cleanup_at_large_ages_never_removes_undelivered_jobs() {
+    let db = test_db().await;
+    let cfg = config(&db, "http://127.0.0.1:9/unused");
+    let storage = db.storage(&cfg).await;
+    let pool = db.pool().await;
+
+    let envelope = Envelope {
+        body: sample_body("old"),
+        headers: vec![(
+            HeaderName::from_static("x-signature"),
+            HeaderValue::from_static("sha256=00"),
+        )],
+    };
+    for route in [SIGNED, TOKEN] {
+        storage.config.set_retention(route, 0, 0).await.unwrap();
+    }
+    for route in [SIGNED, SIGNED, TOKEN] {
+        ingress::enqueue(&storage, route, &envelope).await.unwrap();
+    }
+    // A control job on a default queue, to prove the sweep does run.
+    storage.config.ensure_queue("control", 1).await.unwrap();
+    storage.config.set_retention("control", 0, 0).await.unwrap();
+    storage
+        .jobs
+        .enqueue(
+            forge_jobs::EnqueueRequest::new("other", serde_json::json!({})).on_queue("control"),
+        )
+        .await
+        .unwrap();
+
+    let ids: Vec<String> = rows(&pool).await.into_iter().map(|r| r.id).collect();
+    for (id, status) in ids.iter().zip(["pending", "failed", "dead"]) {
+        sqlx::query(
+            "UPDATE sync_queue SET status = $2, enqueued_at = now() - interval '1000 days',
+                    scheduled_at = now() - interval '1000 days',
+                    completed_at = now() - interval '1000 days' WHERE id = $1",
+        )
+        .bind(id)
+        .bind(status)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    sqlx::query(
+        "UPDATE sync_queue SET status = 'dead', completed_at = now() - interval '1000 days'
+          WHERE queue_name = 'control'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let report = forge_jobs::cleanup_once(&storage).await.unwrap();
+    assert_eq!(report.dead_deleted, 1, "only the control job is swept");
+    assert_eq!(rows(&pool).await.len(), 3, "undelivered relay jobs remain");
+    for row in rows(&pool).await {
+        assert_eq!(Envelope::from_payload(row.payload).unwrap(), envelope);
+    }
+}

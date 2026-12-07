@@ -1,0 +1,1016 @@
+//! Settings, read once at startup from a TOML file plus four environment
+//! overrides.
+//!
+//! The file, named by `FORGE_RELAY_CONFIG`, holds the global settings and a
+//! list of `[[route]]` tables. Like forge-jobs' `queue_database.toml`, it
+//! never holds a secret: every secret is named by the environment variable
+//! that carries it (`secret_env = "ORDERS_SECRET"`), and a literal secret
+//! key is an unknown field. Secrets are held in [`Secret`], whose `Debug`
+//! output is redacted.
+//!
+//! Only the global settings that differ per instance or carry a secret can
+//! be overridden from the environment, and the environment wins:
+//! `FORGE_RELAY_LISTEN`, `FORGE_RELAY_DATABASE_URL`,
+//! `FORGE_RELAY_OPS_LISTEN` and `FORGE_RELAY_OPS_TOKEN`.
+//!
+//! ```toml
+//! listen = "0.0.0.0:8080"
+//! database_url_env = "RELAY_DATABASE_URL"
+//!
+//! [[route]]
+//! name = "orders"
+//! path = "/webhooks/orders"
+//! destination_url = "https://app.internal/hooks/orders"
+//! forward_headers = ["content-type", "x-signature"]
+//! verifier = { kind = "hmac_sha256", header = "x-signature", encoding = "base64", secret_env = "ORDERS_SECRET" }
+//! ```
+//!
+//! The full key reference is in the crate README. [`Config::validate`]
+//! enforces every cross-field rule and fails with a message naming the key,
+//! never a secret's value.
+
+use std::collections::{BTreeMap, HashSet};
+use std::net::SocketAddr;
+use std::path::Path;
+use std::time::Duration;
+
+use axum::http::{HeaderName, HeaderValue, header};
+use serde::Deserialize;
+
+use crate::verifier::{Challenge, SignatureEncoding, Verifier};
+
+/// Environment variable naming the TOML settings file.
+pub const CONFIG_FILE_ENV: &str = "FORGE_RELAY_CONFIG";
+/// Prefix of the environment overrides.
+pub const ENV_PREFIX: &str = "FORGE_RELAY_";
+
+/// Default largest accepted body of a route (1 MiB).
+pub const DEFAULT_MAX_BODY_BYTES: usize = 1024 * 1024;
+
+/// Most delivery slots a route may configure: Forge's per-queue worker cap.
+pub const MAX_CONCURRENCY: u16 = 64;
+
+/// Paths a route may not take: the public health endpoints and the private
+/// operations endpoint.
+pub const RESERVED_PATHS: &[&str] = &["/livez", "/readyz", "/metrics"];
+
+/// Headers a route may not forward: hop-by-hop headers, and those the relay
+/// sets itself (`Host`, the body length).
+const UNFORWARDABLE: &[&str] = &[
+    "host",
+    "content-length",
+    "transfer-encoding",
+    "connection",
+    "keep-alive",
+    "proxy-connection",
+    "te",
+    "trailer",
+    "upgrade",
+    "expect",
+];
+
+/// A secret value. `Debug` never shows it; read it with [`Secret::expose`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct Secret(String);
+
+impl Secret {
+    /// Wrap a secret value.
+    #[must_use]
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    /// The secret itself. Never log the result.
+    #[must_use]
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Secret([redacted])")
+    }
+}
+
+/// A settings error. Messages name the key, never a secret's value.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum ConfigError {
+    /// A required value is absent.
+    #[error("missing `{key}`: {hint}")]
+    Missing {
+        /// The key, e.g. `route[orders].verifier.secret_env`.
+        key: String,
+        /// Where the value was looked for.
+        hint: String,
+    },
+    /// A value does not parse or breaks a rule.
+    #[error("invalid `{key}`: {reason}")]
+    Invalid {
+        /// The offending key.
+        key: String,
+        /// Why it was rejected (never the value of a secret).
+        reason: String,
+    },
+    /// The settings file could not be read or parsed.
+    #[error("settings file {path}: {reason}")]
+    File {
+        /// The file named by `FORGE_RELAY_CONFIG`.
+        path: String,
+        /// The read or parse failure (no source excerpt).
+        reason: String,
+    },
+}
+
+fn invalid(key: impl Into<String>, reason: impl Into<String>) -> ConfigError {
+    ConfigError::Invalid {
+        key: key.into(),
+        reason: reason.into(),
+    }
+}
+
+/// Delays applied to a route's failed delivery attempts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetryPolicy {
+    /// First transient delay.
+    pub base: Duration,
+    /// Cap of the transient curve and of an honoured `Retry-After`.
+    pub max: Duration,
+    /// Delay after a configuration-class failure (3xx / non-429 4xx).
+    pub client_error: Duration,
+}
+
+impl RetryPolicy {
+    /// `min(base * 2^(attempt-1), max)`; `attempt` counts from 1.
+    #[must_use]
+    pub fn backoff(&self, attempt: i32) -> Duration {
+        let exp = u32::try_from(attempt.saturating_sub(1).max(0))
+            .unwrap_or(0)
+            .min(30);
+        self.base.saturating_mul(1u32 << exp).min(self.max)
+    }
+}
+
+/// One public path, its verifier, its Forge queue and its destination.
+#[derive(Debug, Clone)]
+pub struct Route {
+    /// Route name; also the Forge queue name and the metrics `route` label.
+    pub name: String,
+    /// Public path (`POST`, and `GET` when a challenge is configured).
+    pub path: String,
+    /// The one forwarding destination, fixed at startup.
+    pub destination_url: reqwest::Url,
+    /// `Host` header sent to the destination; the destination's own host
+    /// when unset.
+    pub forward_host: Option<String>,
+    /// Request headers stored with the body and forwarded, in this order.
+    pub forward_headers: Vec<HeaderName>,
+    /// Largest accepted body, in bytes.
+    pub max_body_bytes: usize,
+    /// Regional delivery slots: Forge `max_workers` of this route's queue.
+    pub concurrency: u16,
+    /// Destination connect deadline.
+    pub connect_timeout: Duration,
+    /// Destination total request deadline.
+    pub request_timeout: Duration,
+    /// Delays of failed attempts.
+    pub retry: RetryPolicy,
+    /// Request authentication.
+    pub verifier: Verifier,
+    /// Must be `true` exactly when `verifier` is [`Verifier::None`].
+    pub allow_unauthenticated: bool,
+    /// Optional `GET` handshake.
+    pub challenge: Option<Challenge>,
+}
+
+/// Everything the relay needs, resolved and validated.
+#[derive(Debug, Clone)]
+pub struct Config {
+    /// Public listener: the routes, `/livez`, `/readyz`.
+    pub listen: SocketAddr,
+    /// This region's Postgres queue database.
+    pub database_url: Secret,
+    /// Forge storage pool size.
+    pub database_max_connections: u32,
+    /// How long ingress waits for the durable enqueue before answering `503`.
+    pub enqueue_timeout: Duration,
+    /// Deadline of the readiness write probe.
+    pub readiness_timeout: Duration,
+    /// How long shutdown waits for in-flight deliveries.
+    pub shutdown_timeout: Duration,
+    /// Private operations listener (`/metrics`), if any.
+    pub ops_listen: Option<SocketAddr>,
+    /// Bearer token of the operations listener.
+    pub ops_token: Option<Secret>,
+    /// The routes, at least one.
+    pub routes: Vec<Route>,
+}
+
+// ─── file schema ───────────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileConfig {
+    listen: Option<SocketAddr>,
+    database_url_env: Option<String>,
+    database_max_connections: Option<u32>,
+    enqueue_timeout_secs: Option<u64>,
+    readiness_timeout_secs: Option<u64>,
+    shutdown_timeout_secs: Option<u64>,
+    ops_listen: Option<SocketAddr>,
+    ops_token_env: Option<String>,
+    #[serde(default, rename = "route")]
+    routes: Vec<FileRoute>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileRoute {
+    name: String,
+    path: String,
+    destination_url: String,
+    forward_host: Option<String>,
+    forward_headers: Vec<String>,
+    max_body_bytes: Option<usize>,
+    concurrency: Option<u16>,
+    connect_timeout_secs: Option<u64>,
+    request_timeout_secs: Option<u64>,
+    #[serde(default)]
+    retry: FileRetry,
+    verifier: FileVerifier,
+    #[serde(default)]
+    allow_unauthenticated: bool,
+    challenge: Option<FileChallenge>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct FileRetry {
+    #[serde(rename = "base_secs")]
+    base: Option<u64>,
+    #[serde(rename = "max_secs")]
+    max: Option<u64>,
+    #[serde(rename = "client_error_secs")]
+    client_error: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum FileVerifier {
+    HmacSha256 {
+        header: String,
+        #[serde(default)]
+        prefix: String,
+        #[serde(default = "hex")]
+        encoding: SignatureEncoding,
+        secret_env: String,
+    },
+    Bearer {
+        secret_env: String,
+    },
+    None,
+}
+
+const fn hex() -> SignatureEncoding {
+    SignatureEncoding::Hex
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum FileChallenge {
+    QueryEcho {
+        #[serde(default = "get_method")]
+        method: String,
+        #[serde(default)]
+        require: BTreeMap<String, String>,
+        token_param: String,
+        token_env: String,
+        echo_param: String,
+    },
+}
+
+fn get_method() -> String {
+    "GET".to_owned()
+}
+
+// ─── loading ───────────────────────────────────────────────────────────
+
+impl Config {
+    /// Read the file named by [`CONFIG_FILE_ENV`] and the process
+    /// environment.
+    pub fn load() -> Result<Self, ConfigError> {
+        let path = std::env::var(CONFIG_FILE_ENV)
+            .ok()
+            .filter(|p| !p.trim().is_empty())
+            .ok_or_else(|| ConfigError::Missing {
+                key: CONFIG_FILE_ENV.to_owned(),
+                hint: "set it to the TOML file that lists the routes".to_owned(),
+            })?;
+        let text = std::fs::read_to_string(Path::new(&path)).map_err(|e| ConfigError::File {
+            path: path.clone(),
+            reason: e.to_string(),
+        })?;
+        Self::from_toml(&text, |name| std::env::var(name).ok()).map_err(|e| match e {
+            ConfigError::File { reason, .. } => ConfigError::File { path, reason },
+            other => other,
+        })
+    }
+
+    /// Resolve the settings from a TOML document and an environment lookup.
+    pub fn from_toml(
+        text: &str,
+        env: impl Fn(&str) -> Option<String>,
+    ) -> Result<Self, ConfigError> {
+        let file: FileConfig = toml::from_str(text).map_err(|e| ConfigError::File {
+            path: CONFIG_FILE_ENV.to_owned(),
+            reason: parse_error(text, &e),
+        })?;
+        let env = |name: &str| env(name).filter(|v| !v.is_empty());
+        let override_or = |key: &str, from_file: Option<SocketAddr>| {
+            let name = format!("{ENV_PREFIX}{}", key.to_uppercase());
+            env(&name).map_or(Ok(from_file), |v| {
+                v.trim()
+                    .parse()
+                    .map(Some)
+                    .map_err(|e: std::net::AddrParseError| invalid(name, e.to_string()))
+            })
+        };
+        let global_secret = |key: &str, named: Option<&str>| -> Option<Secret> {
+            env(&format!("{ENV_PREFIX}{}", key.to_uppercase()))
+                .or_else(|| named.and_then(&env))
+                .map(Secret)
+        };
+
+        let database_url = global_secret("database_url", file.database_url_env.as_deref())
+            .ok_or_else(|| ConfigError::Missing {
+                key: "database_url".to_owned(),
+                hint: format!(
+                    "set {ENV_PREFIX}DATABASE_URL, or `database_url_env` to a variable that holds it"
+                ),
+            })?;
+        let ops_token = match global_secret("ops_token", file.ops_token_env.as_deref()) {
+            Some(token) => Some(token),
+            None if file.ops_token_env.is_some() => {
+                return Err(ConfigError::Missing {
+                    key: "ops_token_env".to_owned(),
+                    hint: unset(file.ops_token_env.as_deref().unwrap_or_default()),
+                });
+            }
+            None => None,
+        };
+        let routes = file
+            .routes
+            .into_iter()
+            .map(|r| resolve_route(r, &env))
+            .collect::<Result<Vec<_>, _>>()?;
+        let config = Self {
+            listen: override_or("listen", file.listen)?
+                .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 8080))),
+            database_url,
+            database_max_connections: file.database_max_connections.unwrap_or(10),
+            enqueue_timeout: secs(file.enqueue_timeout_secs, 5),
+            readiness_timeout: secs(file.readiness_timeout_secs, 2),
+            shutdown_timeout: secs(file.shutdown_timeout_secs, 30),
+            ops_listen: override_or("ops_listen", file.ops_listen)?,
+            ops_token,
+            routes,
+        };
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// Check every rule. Called by [`Self::from_toml`]; call it again after
+    /// building or changing a `Config` by hand.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.routes.is_empty() {
+            return Err(ConfigError::Missing {
+                key: "route".to_owned(),
+                hint: "the file must declare at least one [[route]]".to_owned(),
+            });
+        }
+        if self.database_max_connections == 0 {
+            return Err(invalid("database_max_connections", "must be positive"));
+        }
+        if self.enqueue_timeout.is_zero() {
+            return Err(invalid("enqueue_timeout_secs", "must be positive"));
+        }
+        let mut names = HashSet::new();
+        let mut paths = HashSet::new();
+        for route in &self.routes {
+            route.validate()?;
+            if !names.insert(route.name.as_str()) {
+                return Err(invalid(
+                    format!("route[{}].name", route.name),
+                    "another route has the same name",
+                ));
+            }
+            if !paths.insert(route.path.as_str()) {
+                return Err(invalid(
+                    format!("route[{}].path", route.name),
+                    format!("`{}` is already another route's path", route.path),
+                ));
+            }
+        }
+        match (&self.ops_listen, &self.ops_token) {
+            (Some(_), None) => Err(ConfigError::Missing {
+                key: "ops_token".to_owned(),
+                hint: format!(
+                    "required with ops_listen: set {ENV_PREFIX}OPS_TOKEN or `ops_token_env`"
+                ),
+            }),
+            (Some(_), Some(t)) if t.expose().len() < 16 => {
+                Err(invalid("ops_token", "must be at least 16 characters"))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+impl Route {
+    /// Check this route's own rules (names, paths, destination, headers,
+    /// limits, verifier).
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        let key = |field: &str| format!("route[{}].{field}", self.name);
+        if !valid_name(&self.name) {
+            return Err(invalid(
+                format!("route[{}].name", self.name),
+                "must be 1-64 characters of a-z, 0-9, `_` or `-`, starting with a letter or digit",
+            ));
+        }
+        validate_path(&self.path).map_err(|reason| invalid(key("path"), reason))?;
+        if !matches!(self.destination_url.scheme(), "http" | "https")
+            || self.destination_url.host_str().is_none()
+        {
+            return Err(invalid(
+                key("destination_url"),
+                "must be an http or https URL with a host",
+            ));
+        }
+        if let Some(host) = &self.forward_host
+            && (host.is_empty() || HeaderValue::from_str(host).is_err())
+        {
+            return Err(invalid(
+                key("forward_host"),
+                "must be a non-empty header value",
+            ));
+        }
+        let mut seen = HashSet::new();
+        for name in &self.forward_headers {
+            if UNFORWARDABLE.contains(&name.as_str()) {
+                return Err(invalid(
+                    key("forward_headers"),
+                    format!("`{name}` is set by the relay or hop-by-hop and cannot be forwarded"),
+                ));
+            }
+            if !seen.insert(name) {
+                return Err(invalid(
+                    key("forward_headers"),
+                    format!("`{name}` is listed twice"),
+                ));
+            }
+        }
+        if self.max_body_bytes == 0 {
+            return Err(invalid(key("max_body_bytes"), "must be positive"));
+        }
+        if self.concurrency == 0 || self.concurrency > MAX_CONCURRENCY {
+            return Err(invalid(key("concurrency"), "must be between 1 and 64"));
+        }
+        if self.connect_timeout.is_zero() || self.request_timeout.is_zero() {
+            return Err(invalid(
+                key("request_timeout_secs"),
+                "connect and request timeouts must be positive",
+            ));
+        }
+        if self.retry.base.is_zero() || self.retry.max < self.retry.base {
+            return Err(invalid(
+                key("retry.max_secs"),
+                "retry.base_secs must be positive and not above retry.max_secs",
+            ));
+        }
+        if self.retry.client_error.is_zero() {
+            return Err(invalid(key("retry.client_error_secs"), "must be positive"));
+        }
+        self.validate_verifier()
+    }
+
+    fn validate_verifier(&self) -> Result<(), ConfigError> {
+        let key = |field: &str| format!("route[{}].{field}", self.name);
+        match &self.verifier {
+            Verifier::None if !self.allow_unauthenticated => Err(invalid(
+                key("verifier"),
+                "kind `none` accepts anyone; it needs `allow_unauthenticated = true`",
+            )),
+            Verifier::HmacSha256 { .. } | Verifier::Bearer { .. } if self.allow_unauthenticated => {
+                Err(invalid(
+                    key("allow_unauthenticated"),
+                    "only valid with verifier kind `none`",
+                ))
+            }
+            Verifier::HmacSha256 { secret, .. } if secret.expose().is_empty() => {
+                Err(invalid(key("verifier.secret_env"), "the secret is empty"))
+            }
+            Verifier::Bearer { token } if token.expose().is_empty() => {
+                Err(invalid(key("verifier.secret_env"), "the secret is empty"))
+            }
+            Verifier::Bearer { .. } if self.forward_headers.contains(&header::AUTHORIZATION) => {
+                Err(invalid(
+                    key("forward_headers"),
+                    "a bearer route must not forward `authorization`: it is the relay's own token",
+                ))
+            }
+            _ => self.validate_challenge(),
+        }
+    }
+
+    fn validate_challenge(&self) -> Result<(), ConfigError> {
+        let key = |field: &str| format!("route[{}].challenge.{field}", self.name);
+        let Some(Challenge::QueryEcho {
+            require,
+            token_param,
+            token,
+            echo_param,
+        }) = &self.challenge
+        else {
+            return Ok(());
+        };
+        if token.expose().is_empty() {
+            return Err(invalid(key("token_env"), "the token is empty"));
+        }
+        let mut seen = HashSet::new();
+        for (field, name) in [("token_param", token_param), ("echo_param", echo_param)]
+            .into_iter()
+            .chain(require.iter().map(|(name, _)| ("require", name)))
+        {
+            if name.is_empty() {
+                return Err(invalid(key(field), "a parameter name must not be empty"));
+            }
+            if !seen.insert(name.as_str()) {
+                return Err(invalid(
+                    key(field),
+                    format!(
+                        "`{name}` is used twice: require, token_param and echo_param name distinct parameters"
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn resolve_route(
+    r: FileRoute,
+    env: &impl Fn(&str) -> Option<String>,
+) -> Result<Route, ConfigError> {
+    let label = r.name.clone();
+    let key = |field: &str| format!("route[{label}].{field}");
+    let secret = |field: &str, name: &str| {
+        env(name).map(Secret).ok_or_else(|| ConfigError::Missing {
+            key: key(field),
+            hint: unset(name),
+        })
+    };
+    let verifier = match r.verifier {
+        FileVerifier::HmacSha256 {
+            header,
+            prefix,
+            encoding,
+            secret_env,
+        } => Verifier::HmacSha256 {
+            header: header_name(&header)
+                .map_err(|reason| invalid(key("verifier.header"), reason))?,
+            prefix,
+            encoding,
+            secret: secret("verifier.secret_env", &secret_env)?,
+        },
+        FileVerifier::Bearer { secret_env } => Verifier::Bearer {
+            token: secret("verifier.secret_env", &secret_env)?,
+        },
+        FileVerifier::None => Verifier::None,
+    };
+    let challenge = match r.challenge {
+        Some(FileChallenge::QueryEcho {
+            method,
+            require,
+            token_param,
+            token_env,
+            echo_param,
+        }) => {
+            if method != "GET" {
+                return Err(invalid(
+                    key("challenge.method"),
+                    "only `GET` is supported: `POST` on a route's path is its ingress",
+                ));
+            }
+            Some(Challenge::QueryEcho {
+                require: require.into_iter().collect(),
+                token_param,
+                token: secret("challenge.token_env", &token_env)?,
+                echo_param,
+            })
+        }
+        None => None,
+    };
+    let forward_headers = r
+        .forward_headers
+        .iter()
+        .map(|h| header_name(h))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|reason| invalid(key("forward_headers"), reason))?;
+    Ok(Route {
+        destination_url: r
+            .destination_url
+            .parse()
+            .map_err(|e: url_error::ParseError| invalid(key("destination_url"), e.to_string()))?,
+        name: r.name,
+        path: r.path,
+        forward_host: r.forward_host,
+        forward_headers,
+        max_body_bytes: r.max_body_bytes.unwrap_or(DEFAULT_MAX_BODY_BYTES),
+        concurrency: r.concurrency.unwrap_or(2),
+        connect_timeout: secs(r.connect_timeout_secs, 5),
+        request_timeout: secs(r.request_timeout_secs, 20),
+        retry: RetryPolicy {
+            base: secs(r.retry.base, 5),
+            max: secs(r.retry.max, 300),
+            client_error: secs(r.retry.client_error, 900),
+        },
+        verifier,
+        allow_unauthenticated: r.allow_unauthenticated,
+        challenge,
+    })
+}
+
+/// `reqwest::Url`'s parse error, without naming the `url` crate directly.
+mod url_error {
+    pub(super) type ParseError = <reqwest::Url as std::str::FromStr>::Err;
+}
+
+fn unset(name: &str) -> String {
+    format!("environment variable {name} is unset or empty")
+}
+
+const fn secs(value: Option<u64>, default: u64) -> Duration {
+    match value {
+        Some(v) => Duration::from_secs(v),
+        None => Duration::from_secs(default),
+    }
+}
+
+fn header_name(name: &str) -> Result<HeaderName, String> {
+    HeaderName::from_bytes(name.trim().as_bytes())
+        .map_err(|_| format!("`{name}` is not a valid header name"))
+}
+
+fn valid_name(name: &str) -> bool {
+    let b = name.as_bytes();
+    (1..=64).contains(&b.len())
+        && b[0].is_ascii_alphanumeric()
+        && b.iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'_' | b'-'))
+}
+
+fn validate_path(path: &str) -> Result<(), String> {
+    if !path.starts_with('/') || path.len() > 256 {
+        return Err("must start with `/` and be at most 256 characters".to_owned());
+    }
+    if !path
+        .bytes()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'/' | b'-' | b'_' | b'.' | b'~'))
+        || path.contains("//")
+    {
+        return Err(
+            "only letters, digits and `/ - _ . ~`, without empty segments (no parameters or wildcards)"
+                .to_owned(),
+        );
+    }
+    let normalized = path.trim_end_matches('/').to_ascii_lowercase();
+    if RESERVED_PATHS.contains(&normalized.as_str()) {
+        return Err(format!("`{path}` is reserved for health or operations"));
+    }
+    Ok(())
+}
+
+/// A TOML parse error as `line N: message`, without the source excerpt the
+/// default rendering includes (it could quote a pasted secret).
+fn parse_error(text: &str, e: &toml::de::Error) -> String {
+    e.span().map_or_else(
+        || e.message().to_owned(),
+        |span| {
+            let line = text[..span.start.min(text.len())].matches('\n').count() + 1;
+            format!("line {line}: {}", e.message())
+        },
+    )
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic, reason = "test assertions")]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    const EXAMPLE: &str = r#"
+        database_url_env = "RELAY_DB"
+        ops_listen = "127.0.0.1:9090"
+        ops_token_env = "RELAY_OPS"
+
+        [[route]]
+        name = "signed"
+        path = "/in/signed"
+        destination_url = "https://app.internal/signed/in"
+        forward_host = "app.example.test"
+        forward_headers = ["content-type", "x-signature"]
+        max_body_bytes = 3145728
+        concurrency = 2
+        retry = { base_secs = 5, max_secs = 300, client_error_secs = 900 }
+        verifier = { kind = "hmac_sha256", header = "x-signature", prefix = "sha256=", encoding = "hex", secret_env = "SIGNED_SECRET" }
+        challenge = { kind = "query_echo", method = "GET", require = { "handshake.mode" = "subscribe" }, token_param = "handshake.token", token_env = "SIGNED_HANDSHAKE_TOKEN", echo_param = "handshake.echo" }
+
+        [[route]]
+        name = "token"
+        path = "/in/token"
+        destination_url = "http://token-sink.internal:8000/in"
+        forward_headers = ["content-type"]
+        concurrency = 1
+
+        [route.verifier]
+        kind = "bearer"
+        secret_env = "TOKEN_ROUTE_TOKEN"
+    "#;
+
+    const ENV: &[(&str, &str)] = &[
+        ("RELAY_DB", "postgres://u:pw@db/relay"),
+        ("RELAY_OPS", "ops-token-0123456789"),
+        ("SIGNED_SECRET", "signed-secret-value"),
+        ("SIGNED_HANDSHAKE_TOKEN", "handshake-token-value"),
+        ("TOKEN_ROUTE_TOKEN", "route-token-value"),
+    ];
+
+    fn env_of(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let map: BTreeMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        move |k| map.get(k).cloned()
+    }
+
+    fn load(text: &str) -> Result<Config, ConfigError> {
+        Config::from_toml(text, env_of(ENV))
+    }
+
+    fn err(text: &str) -> String {
+        load(text).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn the_example_resolves_with_defaults() {
+        let c = load(EXAMPLE).unwrap();
+        assert_eq!(c.listen, "0.0.0.0:8080".parse().unwrap());
+        assert_eq!(c.routes.len(), 2);
+        let signed = &c.routes[0];
+        assert_eq!(signed.verifier.kind(), "hmac_sha256");
+        assert_eq!(
+            signed.challenge.as_ref().map(Challenge::kind),
+            Some("query_echo")
+        );
+        assert_eq!(signed.forward_headers[1], "x-signature");
+        let token = &c.routes[1];
+        assert_eq!(token.verifier.kind(), "bearer");
+        assert_eq!(token.max_body_bytes, DEFAULT_MAX_BODY_BYTES);
+        assert_eq!(token.retry.max, Duration::from_secs(300));
+        assert!(token.forward_host.is_none());
+        assert!(token.challenge.is_none());
+    }
+
+    #[test]
+    fn debug_output_never_shows_secrets() {
+        let shown = format!("{:?}", load(EXAMPLE).unwrap());
+        for (_, secret) in ENV {
+            assert!(!shown.contains(secret), "{secret} leaked into Debug");
+        }
+        assert!(shown.contains("[redacted]"));
+    }
+
+    #[test]
+    fn global_environment_overrides_win() {
+        let mut env = ENV.to_vec();
+        env.push(("FORGE_RELAY_LISTEN", "127.0.0.1:7000"));
+        env.push(("FORGE_RELAY_DATABASE_URL", "postgres://override/db"));
+        env.push(("FORGE_RELAY_OPS_TOKEN", "override-token-0123456789"));
+        let c = Config::from_toml(EXAMPLE, env_of(&env)).unwrap();
+        assert_eq!(c.listen, "127.0.0.1:7000".parse().unwrap());
+        assert_eq!(c.database_url.expose(), "postgres://override/db");
+        assert_eq!(c.ops_token.unwrap().expose(), "override-token-0123456789");
+    }
+
+    #[test]
+    fn literal_secrets_and_unknown_keys_are_refused_without_echoing_them() {
+        let pasted = EXAMPLE.replace(
+            r#"secret_env = "TOKEN_ROUTE_TOKEN""#,
+            r#"secret = "pasted-literal-token""#,
+        );
+        let e = err(&pasted);
+        assert!(e.contains("unknown field `secret`"), "{e}");
+        assert!(!e.contains("pasted-literal-token"), "{e}");
+        let e = err(&format!("database_url = \"postgres://x\"\n{EXAMPLE}"));
+        assert!(e.contains("database_url"), "{e}");
+        assert!(e.contains("line 1"), "{e}");
+    }
+
+    #[test]
+    fn missing_secrets_name_the_variable() {
+        let env: Vec<_> = ENV
+            .iter()
+            .copied()
+            .filter(|(k, _)| *k != "TOKEN_ROUTE_TOKEN")
+            .collect();
+        let e = Config::from_toml(EXAMPLE, env_of(&env))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("route[token].verifier.secret_env"), "{e}");
+        assert!(e.contains("TOKEN_ROUTE_TOKEN"), "{e}");
+        let env: Vec<_> = ENV
+            .iter()
+            .copied()
+            .filter(|(k, _)| *k != "RELAY_DB")
+            .collect();
+        let e = Config::from_toml(EXAMPLE, env_of(&env))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("database_url"), "{e}");
+    }
+
+    #[test]
+    fn routes_must_have_unique_names_and_paths_off_the_reserved_ones() {
+        let e = err(&EXAMPLE.replace("name = \"token\"", "name = \"signed\""));
+        assert!(e.contains("same name"), "{e}");
+        let e = err(&EXAMPLE.replace("\"/in/token\"", "\"/in/signed\""));
+        assert!(e.contains("already another route's path"), "{e}");
+        for reserved in ["/livez", "/readyz", "/metrics", "/Metrics/"] {
+            let e = err(&EXAMPLE.replace("\"/in/token\"", &format!("\"{reserved}\"")));
+            assert!(e.contains("reserved"), "{reserved}: {e}");
+        }
+        for bad in ["in", "/in/{id}", "/in/*rest", "/a//b"] {
+            let e = err(&EXAMPLE.replace("\"/in/token\"", &format!("\"{bad}\"")));
+            assert!(e.contains("route[token].path"), "{bad}: {e}");
+        }
+        let e = err(&EXAMPLE.replace("name = \"token\"", "name = \"Token Route\""));
+        assert!(e.contains(".name"), "{e}");
+        let e = err("database_url_env = \"RELAY_DB\"\n");
+        assert!(e.contains("at least one [[route]]"), "{e}");
+    }
+
+    #[test]
+    fn the_destination_must_be_http() {
+        for bad in ["ftp://x/in", "not a url", "file:///etc/passwd"] {
+            let e = err(&EXAMPLE.replace("http://token-sink.internal:8000/in", bad));
+            assert!(e.contains("route[token].destination_url"), "{bad}: {e}");
+        }
+    }
+
+    #[test]
+    fn unauthenticated_routes_must_say_so_explicitly() {
+        let open = EXAMPLE.replace(
+            "kind = \"bearer\"\n        secret_env = \"TOKEN_ROUTE_TOKEN\"",
+            "kind = \"none\"",
+        );
+        let e = err(&open);
+        assert!(e.contains("allow_unauthenticated = true"), "{e}");
+        let allowed = open.replace(
+            "concurrency = 1",
+            "concurrency = 1\nallow_unauthenticated = true",
+        );
+        let c = load(&allowed).unwrap();
+        assert_eq!(c.routes[1].verifier.kind(), "none");
+        let e = err(&EXAMPLE.replace(
+            "concurrency = 1",
+            "concurrency = 1\nallow_unauthenticated = true",
+        ));
+        assert!(e.contains("only valid with verifier kind `none`"), "{e}");
+    }
+
+    #[test]
+    fn forwarded_headers_exclude_what_the_relay_owns() {
+        for bad in ["host", "content-length", "connection", "authorization"] {
+            let e = err(&EXAMPLE.replace(
+                "forward_headers = [\"content-type\"]",
+                &format!("forward_headers = [\"content-type\", \"{bad}\"]"),
+            ));
+            assert!(e.contains("route[token].forward_headers"), "{bad}: {e}");
+        }
+        let e = err(&EXAMPLE.replace(
+            "forward_headers = [\"content-type\"]",
+            "forward_headers = [\"content-type\", \"Content-Type\"]",
+        ));
+        assert!(e.contains("listed twice"), "{e}");
+    }
+
+    #[test]
+    fn limits_and_the_ops_token_are_checked() {
+        assert!(
+            err(&EXAMPLE.replace("concurrency = 1", "concurrency = 0")).contains("concurrency")
+        );
+        assert!(
+            err(&EXAMPLE.replace("concurrency = 1", "concurrency = 65")).contains("concurrency")
+        );
+        assert!(err(&EXAMPLE.replace("max_secs = 300", "max_secs = 1")).contains("retry.max_secs"));
+        let env: Vec<_> = ENV
+            .iter()
+            .copied()
+            .map(|(k, v)| {
+                if k == "RELAY_OPS" {
+                    (k, "short")
+                } else {
+                    (k, v)
+                }
+            })
+            .collect();
+        let e = Config::from_toml(EXAMPLE, env_of(&env))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("at least 16"), "{e}");
+        let e = err(&EXAMPLE.replace("ops_token_env = \"RELAY_OPS\"", ""));
+        assert!(e.contains("ops_token"), "{e}");
+    }
+
+    #[test]
+    fn a_query_echo_handshake_is_pure_configuration() {
+        let c = load(EXAMPLE).unwrap();
+        let Some(Challenge::QueryEcho {
+            require,
+            token_param,
+            token,
+            echo_param,
+        }) = &c.routes[0].challenge
+        else {
+            panic!("expected a query_echo challenge");
+        };
+        assert_eq!(
+            require,
+            &[("handshake.mode".to_owned(), "subscribe".to_owned())]
+        );
+        assert_eq!(token_param, "handshake.token");
+        assert_eq!(token.expose(), "handshake-token-value");
+        assert_eq!(echo_param, "handshake.echo");
+        let ok = |pairs: &[(&str, &str)]| {
+            pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect::<Vec<_>>()
+        };
+        let challenge = c.routes[0].challenge.as_ref().unwrap();
+        assert_eq!(
+            challenge.answer(&ok(&[
+                ("handshake.mode", "subscribe"),
+                ("handshake.token", "handshake-token-value"),
+                ("handshake.echo", "1158201444"),
+            ])),
+            Some("1158201444".to_owned())
+        );
+
+        // `method` defaults to GET, and `require` may be omitted.
+        let minimal = EXAMPLE.replace(
+            r#"method = "GET", require = { "handshake.mode" = "subscribe" }, "#,
+            "",
+        );
+        let c = load(&minimal).unwrap();
+        assert!(matches!(
+            &c.routes[0].challenge,
+            Some(Challenge::QueryEcho { require, .. }) if require.is_empty()
+        ));
+    }
+
+    #[test]
+    fn query_echo_rules_are_checked() {
+        let e = err(&EXAMPLE.replace(r#"method = "GET""#, r#"method = "POST""#));
+        assert!(e.contains("route[signed].challenge.method"), "{e}");
+        let e = err(&EXAMPLE.replace(
+            r#"echo_param = "handshake.echo""#,
+            r#"echo_param = "handshake.token""#,
+        ));
+        assert!(e.contains("used twice"), "{e}");
+        let e = err(&EXAMPLE.replace(
+            r#"require = { "handshake.mode" = "subscribe" }"#,
+            r#"require = { "handshake.echo" = "x" }"#,
+        ));
+        assert!(e.contains("used twice"), "{e}");
+        let e = err(&EXAMPLE.replace(r#"token_param = "handshake.token""#, r#"token_param = """#));
+        assert!(e.contains("route[signed].challenge.token_param"), "{e}");
+        let env: Vec<_> = ENV
+            .iter()
+            .copied()
+            .filter(|(k, _)| *k != "SIGNED_HANDSHAKE_TOKEN")
+            .collect();
+        let e = Config::from_toml(EXAMPLE, env_of(&env))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("route[signed].challenge.token_env"), "{e}");
+        assert!(e.contains("SIGNED_HANDSHAKE_TOKEN"), "{e}");
+        let e = err(&EXAMPLE.replace(
+            r#"token_env = "SIGNED_HANDSHAKE_TOKEN""#,
+            r#"token = "literal""#,
+        ));
+        assert!(e.contains("unknown field `token`"), "{e}");
+        assert!(!e.contains("literal"), "{e}");
+    }
+}

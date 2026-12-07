@@ -1,0 +1,326 @@
+//! Wiring: storage, the queue policy, Forge workers, the public listener,
+//! the optional private operations listener, and graceful shutdown.
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use axum::Router;
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use forge_jobs::{
+    DefaultRouter, HandlerRegistry, PostgresStorage, QueueHandle, QueueRuntime, Storage,
+    StorageError,
+};
+use tokio::net::TcpListener;
+use tokio::sync::watch;
+use tokio::task::JoinSet;
+
+use crate::config::{Config, Route, Secret};
+use crate::delivery::{DeliveryHandler, Forwarder, RouteDelivery};
+use crate::health::Readiness;
+use crate::ingress::{self, RouteIngress, Shared};
+use crate::metrics::{Metrics, RouteMetrics};
+use crate::relay_policy;
+use crate::verifier::Verifier;
+
+/// Label prefix of this service's Forge workers.
+pub const WORKER_PREFIX: &str = "forge-relay";
+
+/// A startup failure. Messages carry no secrets.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum RelayError {
+    /// The queue database could not be opened, migrated or configured.
+    #[error("queue storage: {0}")]
+    Storage(#[from] StorageError),
+    /// The configuration is invalid, or an HTTP client or the readiness pool
+    /// could not be built.
+    #[error("startup: {0}")]
+    Startup(String),
+    /// A listener could not be bound.
+    #[error("bind {addr}: {source}")]
+    Bind {
+        /// The address that failed.
+        addr: SocketAddr,
+        /// The socket error.
+        source: std::io::Error,
+    },
+}
+
+/// Register the relay policy on every route's queue and align each queue
+/// row with its route.
+///
+/// A route's `concurrency` becomes its queue's regional `max_workers`, and
+/// the queue backoff curve (used by Forge's stale-worker revive) becomes the
+/// route's `retry.base` to `retry.max`.
+///
+/// Every process sharing the regional database must call this (policies are
+/// not persisted).
+pub async fn prepare_queues(storage: &Storage, config: &Config) -> Result<(), StorageError> {
+    for route in &config.routes {
+        prepare_queue(storage, route).await?;
+    }
+    Ok(())
+}
+
+async fn prepare_queue(storage: &Storage, route: &Route) -> Result<(), StorageError> {
+    let queue = route.name.as_str();
+    storage.jobs.set_queue_policy(queue, relay_policy())?;
+    let workers = i32::from(route.concurrency);
+    storage.config.ensure_queue(queue, workers).await?;
+    storage.config.set_max_workers(queue, workers).await?;
+    let secs = |d: std::time::Duration| i32::try_from(d.as_secs().max(1)).unwrap_or(i32::MAX);
+    storage
+        .config
+        .set_backoff(queue, true, secs(route.retry.base), secs(route.retry.max))
+        .await
+}
+
+/// A started relay: listeners bound, workers running.
+#[derive(Debug)]
+pub struct RunningRelay {
+    public_addr: SocketAddr,
+    ops_addr: Option<SocketAddr>,
+    stop: watch::Sender<bool>,
+    servers: JoinSet<()>,
+    queue: QueueHandle,
+    storage: Storage,
+    metrics: Arc<Metrics>,
+    shutdown_timeout: std::time::Duration,
+}
+
+impl RunningRelay {
+    /// Where the public listener is bound.
+    #[must_use]
+    pub const fn public_addr(&self) -> SocketAddr {
+        self.public_addr
+    }
+
+    /// Where the operations listener is bound, if configured.
+    #[must_use]
+    pub const fn ops_addr(&self) -> Option<SocketAddr> {
+        self.ops_addr
+    }
+
+    /// The regional queue storage.
+    #[must_use]
+    pub const fn storage(&self) -> &Storage {
+        &self.storage
+    }
+
+    /// This process's counters.
+    #[must_use]
+    pub const fn metrics(&self) -> &Arc<Metrics> {
+        &self.metrics
+    }
+
+    /// Stop accepting requests, let in-flight requests finish, then stop the
+    /// workers and wait up to `shutdown_timeout` for in-flight deliveries.
+    pub async fn shutdown(mut self) {
+        let _ = self.stop.send(true);
+        while self.servers.join_next().await.is_some() {}
+        self.queue.shutdown_graceful(self.shutdown_timeout).await;
+    }
+}
+
+/// Open storage, prepare every route's queue, start the workers and bind
+/// the listeners.
+pub async fn start(config: Config) -> Result<RunningRelay, RelayError> {
+    config
+        .validate()
+        .map_err(|e| RelayError::Startup(e.to_string()))?;
+    let pg = PostgresStorage::open(
+        config.database_url.expose(),
+        config.database_max_connections,
+    )
+    .await?;
+    let storage = Storage::from_one(Arc::new(pg));
+    prepare_queues(&storage, &config).await?;
+
+    let metrics = Arc::new(Metrics::new(config.routes.iter().map(|r| r.name.as_str())));
+    let route_metrics = |name: &str| {
+        metrics
+            .route(name)
+            .cloned()
+            .unwrap_or_else(|| Arc::new(RouteMetrics::new(name)))
+    };
+    let mut deliveries = HashMap::new();
+    for route in &config.routes {
+        let forwarder = Forwarder::new(route)
+            .map_err(|e| RelayError::Startup(format!("route {}: {e}", route.name)))?;
+        deliveries.insert(
+            route.name.clone(),
+            RouteDelivery {
+                forwarder,
+                metrics: route_metrics(&route.name),
+            },
+        );
+    }
+    let mut handlers = HandlerRegistry::new();
+    handlers.register(DeliveryHandler::new(deliveries));
+    let mut runtime = QueueRuntime::new(storage.clone(), handlers, Arc::new(DefaultRouter))
+        .with_queues(config.routes.iter().map(|r| r.name.clone()))
+        .with_worker_prefix(WORKER_PREFIX)
+        .with_worker_version(env!("CARGO_PKG_VERSION"));
+    for route in &config.routes {
+        runtime = runtime.with_queue_policy(route.name.clone(), relay_policy())?;
+    }
+    let queue = runtime.start().await?;
+
+    let readiness = Readiness::new(config.database_url.expose(), config.readiness_timeout)
+        .map_err(|e| RelayError::Startup(format!("readiness pool: {e}")))?;
+    let shared = Arc::new(Shared {
+        storage: storage.clone(),
+        enqueue_timeout: config.enqueue_timeout,
+        readiness,
+    });
+    let ingress_routes = config
+        .routes
+        .iter()
+        .map(|route| RouteIngress {
+            route: route.clone(),
+            metrics: route_metrics(&route.name),
+            shared: shared.clone(),
+        })
+        .collect();
+
+    let (stop, stopped) = watch::channel(false);
+    let mut servers = JoinSet::new();
+    let public = bind(config.listen).await?;
+    let public_addr = local_addr(&public, config.listen)?;
+    serve(
+        &mut servers,
+        public,
+        ingress::router(&shared, ingress_routes),
+        stopped.clone(),
+    );
+
+    let ops_addr = match (config.ops_listen, config.ops_token.clone()) {
+        (Some(addr), Some(token)) => {
+            let listener = bind(addr).await?;
+            let bound = local_addr(&listener, addr)?;
+            let ops = Arc::new(OpsState {
+                token,
+                storage: storage.clone(),
+                metrics: metrics.clone(),
+            });
+            serve(&mut servers, listener, ops_router(ops), stopped);
+            Some(bound)
+        }
+        _ => None,
+    };
+
+    for route in &config.routes {
+        log_route(route);
+    }
+    tracing::info!(%public_addr, ?ops_addr, routes = config.routes.len(), "forge-relay started");
+    Ok(RunningRelay {
+        public_addr,
+        ops_addr,
+        stop,
+        servers,
+        queue,
+        storage,
+        metrics,
+        shutdown_timeout: config.shutdown_timeout,
+    })
+}
+
+fn log_route(route: &Route) {
+    tracing::info!(
+        route = %route.name,
+        path = %route.path,
+        verifier = route.verifier.kind(),
+        challenge = route.challenge.as_ref().map_or("none", |c| c.kind()),
+        concurrency = route.concurrency,
+        destination_host = route.destination_url.host_str().unwrap_or_default(),
+        "route ready",
+    );
+    if matches!(route.verifier, Verifier::None) {
+        tracing::warn!(
+            route = %route.name,
+            path = %route.path,
+            "ROUTE ACCEPTS UNAUTHENTICATED REQUESTS: anyone who can reach this path can enqueue \
+             deliveries to its destination (allow_unauthenticated = true)",
+        );
+    }
+}
+
+/// Start, run until `signal` resolves, then shut down gracefully.
+pub async fn run_until(config: Config, signal: impl Future<Output = ()>) -> Result<(), RelayError> {
+    let relay = start(config).await?;
+    signal.await;
+    tracing::info!("shutdown requested: closing listeners, draining deliveries");
+    relay.shutdown().await;
+    tracing::info!("forge-relay stopped");
+    Ok(())
+}
+
+async fn bind(addr: SocketAddr) -> Result<TcpListener, RelayError> {
+    TcpListener::bind(addr)
+        .await
+        .map_err(|source| RelayError::Bind { addr, source })
+}
+
+fn local_addr(listener: &TcpListener, addr: SocketAddr) -> Result<SocketAddr, RelayError> {
+    listener
+        .local_addr()
+        .map_err(|source| RelayError::Bind { addr, source })
+}
+
+fn serve(
+    servers: &mut JoinSet<()>,
+    listener: TcpListener,
+    app: Router,
+    mut stopped: watch::Receiver<bool>,
+) {
+    servers.spawn(async move {
+        let stop = async move {
+            let _ = stopped.wait_for(|stop| *stop).await;
+        };
+        if let Err(e) = axum::serve(listener, app)
+            .with_graceful_shutdown(stop)
+            .await
+        {
+            tracing::error!(error = %e, "listener failed");
+        }
+    });
+}
+
+#[derive(Debug)]
+struct OpsState {
+    token: Secret,
+    storage: Storage,
+    metrics: Arc<Metrics>,
+}
+
+/// The private operations router: `/metrics` behind a bearer token. Forge's
+/// management router is never mounted.
+fn ops_router(state: Arc<OpsState>) -> Router {
+    Router::new()
+        .route("/metrics", get(metrics))
+        .with_state(state)
+}
+
+async fn metrics(State(state): State<Arc<OpsState>>, headers: HeaderMap) -> Response {
+    let given = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .unwrap_or_default();
+    if !crate::verifier::tokens_match(given.as_bytes(), state.token.expose().as_bytes()) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    (
+        [(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        state.metrics.render(&state.storage).await,
+    )
+        .into_response()
+}
