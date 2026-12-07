@@ -94,14 +94,15 @@ else; regions never exchange rows.
   statement, heartbeats every held job in one statement, and deletes the
   delivered ones together in one statement guarded by ownership, overlapped
   with the next claim. A failed delivery is rescheduled on its own, as
-  before. Claims resume after the last row the process claimed, so they do
-  not walk the index entries of rows already delivered (which stay until
-  vacuum); a claim from the head of the queue still runs at least every
-  200 ms, so a row that committed late, a higher-priority row, or one
-  skipped under another instance's lock waits at most that much longer.
-  When the destination answers faster than a claim takes, the worker waits
-  (up to one claim's time) for a full batch of free slots instead of
-  claiming for the first slot that frees.
+  before. Claims resume near the last row the process claimed (from 250 ms
+  of `scheduled_at` before it), so they do not walk the index entries of
+  rows already delivered, which stay until vacuum. A claim from the head of
+  the queue still runs at least every 200 ms, and again while it keeps
+  finding rows behind the cursor, so a row that committed late, a
+  higher-priority row, or one skipped under another instance's lock is
+  claimed within about that time. When the destination answers faster than
+  a claim takes, the worker waits (up to one claim's time) for a full batch
+  of free slots instead of claiming for the first slot that frees.
 
 ## Run
 
@@ -449,15 +450,99 @@ as the server sets it).
 - **`ingress_batch_max_bytes`** bounds one statement's memory and WAL burst;
   `ingress_batch_max_requests` bounds its row count. The defaults (4 MiB, 128)
   were not the limit in any benchmark.
-- **Delivery.** Throughput per instance follows `concurrency / (destination
-  latency + about two round trips)`: raise `concurrency` for a slow
-  destination. `delivery_claim_batch` below the instance's share of
-  `concurrency` adds claims; at 1, one worker claiming one job per round trip
-  caps a route at about 1,200 msg/s here.
+- **Delivery.** A route's delivery rate is bounded by `concurrency /
+  (destination latency + claim time)`, because the slots a claim fills are
+  reserved while it runs. A 32-row claim took 2.6–2.9 ms here under
+  combined load, so `concurrency = 32` delivers about 11,000 msg/s from an
+  instant destination (10,000 sustained) and `concurrency × 1000 / latency
+  ms` from a slow one. Raise `concurrency` (up to 64) or split the traffic
+  over routes for more; more instances do not raise this bound, since
+  `concurrency` is regional. `delivery_claim_batch` below the instance's
+  share of `concurrency` adds claims; at 1, one worker claiming one job per
+  round trip caps a route at about 1,200 msg/s here. There is no setting
+  for several delivery workers per route: measured, they split the same
+  slots into smaller claims and made things slower.
 - **Postgres.** Large bodies at high rates write WAL fast enough (about
   200 MB/s at 64 KiB) to force a checkpoint every few seconds with the stock
   `max_wal_size = 1GB`; those checkpoints, not the relay, are the long p99
   tail at 64 KiB. Raise `max_wal_size` on a server that takes such traffic.
+- **Vacuum the queue table promptly.** Every delivered request leaves dead
+  tuples in `sync_queue` and its indexes (three versions per request:
+  insert, claim, delete). At 5,000 req/s a minute left 318,000 dead tuples
+  against 15,000 live ones, with autovacuum running throttled by its stock
+  cost delay; dead entries slow every claim and delete until vacuum removes
+  them. Forge already sets the table's scale factors low (0.05 / 1,000
+  rows). On a busy relay database also lift the throttle and look more
+  often, as a server or per-table setting chosen by the operator (no
+  migration does this):
+
+  ```sql
+  ALTER TABLE sync_queue SET (autovacuum_vacuum_cost_delay = 0);
+  -- or server-wide: autovacuum_vacuum_cost_delay = 0, autovacuum_naptime = 5s
+  ```
+
+  Measured over 60 s at 11,000 / 12,000 req/s (server-wide setting): +3 %
+  and +8 % delivered. It keeps the table smaller; it is not what limits a
+  route (see Delivery). Watch `n_dead_tup` in `pg_stat_user_tables` and the
+  table's size; a table that only grows needs vacuum attention, not a
+  bigger instance.
+
+## Sizing
+
+Measured on one laptop (Apple M5 Max; Postgres 16 in a colima VM with
+14 vCPUs, stock settings, `fsync` and `synchronous_commit` on, `fdatasync`
+about 60 µs; client, mock destination and relay on the same host), one
+instance at the defaults, 1 KiB bodies, `concurrency = 32`, an instant
+destination, paced load with a flat backlog. CPU is cores in use over the
+window; memory is the relay's RSS and the Postgres container's memory
+(page cache excluded). Each message is one ingress request plus one
+delivery.
+
+| sustained rate (in = out) | relay CPU | relay RSS | Postgres CPU | Postgres memory |
+|---|---|---|---|---|
+| 2,000 msg/s | 0.22 cores | 24 MiB | 0.19 cores | 226 MiB |
+| 5,000 msg/s | 0.52 cores | 24 MiB | 0.47 cores | 234 MiB |
+| 8,000 msg/s | 0.85 cores | 24 MiB | 0.76 cores | 239 MiB |
+| 10,000 msg/s | 1.15 cores | 24 MiB | 1.16 cores | 244 MiB (334 MiB after 60 s) |
+
+Roughly **0.11 relay cores and 0.11 Postgres cores per 1,000 msg/s**
+(about 4,500 msg/s per core for the pair), and a relay that stays near
+25 MiB whatever the rate. Ingress alone (deliveries paused) took 1.1 relay
+cores and 1.1 Postgres cores for 21,000 req/s.
+
+Starting points, with headroom for bursts, vacuum and checkpoints (about
+2× the measured CPU):
+
+| sustained rate | relay instances | Postgres |
+|---|---|---|
+| up to 2,000 msg/s | 2 × (1 vCPU, 256 MiB) for availability | 2 vCPU, 4 GiB, SSD |
+| up to 5,000 msg/s | 2 × (1 vCPU, 256 MiB) | 2–4 vCPU, 8 GiB, SSD with fast `fsync` |
+| up to 10,000 msg/s | 2 × (2 vCPU, 512 MiB); one route needs `concurrency` ≥ 32 (64 for margin) | 4 vCPU, 8–16 GiB, NVMe; vacuum tuned as above |
+
+Caveats:
+
+- **A laptop VM, not a server.** The loopback and virtio hops here are far
+  shorter than a network round trip between a relay and a managed
+  Postgres (often 0.3–1 ms each way); a longer round trip lengthens the
+  claim and so lowers a route's ceiling at the same `concurrency`
+  (raise it), and adds to every request's latency. CPU per message should
+  move little.
+- **Commit latency.** This disk flushes in about 60 µs. A server whose
+  `fsync` takes milliseconds commits fewer ingress batches per second; group
+  commit hides much of it, but measure on the target before trusting
+  these rates.
+- **Postgres memory** here is with the stock `shared_buffers = 128MB` on a
+  table that a working queue keeps small; size the server for its own
+  defaults (`shared_buffers` about a quarter of RAM) and for the backlog
+  you must absorb during a destination outage (about 1.5 KiB of table and
+  index per queued 1 KiB request, before bloat).
+- **Bodies.** 64 KiB bodies cost far more WAL and checkpoint I/O per
+  message than 1 KiB ones (see [Tuning](#tuning)); size Postgres disk
+  throughput for `rate × body size × ~3`.
+- **The destination.** These are instant answers. Delivery capacity per
+  route is `concurrency / (destination latency + claim time)`; a 50 ms
+  destination at `concurrency = 32` takes about 590 msg/s, and costs the
+  relay almost nothing while it waits.
 
 ## Upgrade notes
 
@@ -551,26 +636,30 @@ BENCH_DATABASE_URL=postgres://postgres:postgres@127.0.0.1:55433/postgres \
   target/release/examples/relay-bench
 ```
 
-Before → after on one laptop (Apple M5 Max; Postgres 16 in a colima VM;
-`fsync` and `synchronous_commit` on; client, destination and relay on the
-same host, which also carried other load), one instance at the defaults,
-medians of three interleaved rounds against the first release (`51ba836`):
+Delivery under combined load, old (`26eeb2d`, the first batched build)
+against new in the same session, one instance at the defaults,
+`concurrency = 32`, 1 KiB, instant destination, medians of three
+interleaved rounds (Apple M5 Max; Postgres 16 in a colima VM; `fsync` and
+`synchronous_commit` on; client, destination and relay on one host):
 
-| measure (1 KiB unless stated) | before | after |
+| measure | old | new |
 |---|---|---|
-| ingress, 16 clients | 2,169 req/s, p99 9.0 ms | 6,816 req/s, p99 3.3 ms |
-| ingress, 64 clients | 2,210 req/s, p99 33.3 ms | 21,459 req/s, p99 4.4 ms |
-| ingress 64 KiB, 16 / 64 clients | 1,045 / 1,072 req/s | 2,165 / 2,731 req/s |
-| quiet ingress (50 req/s), p50 / p99 | 3.2 / 4.2 ms | 1.6 / 2.1 ms |
-| drain, concurrency 8 / 32, 0 ms destination | 774 / 791 msg/s | 3,042 / 11,480 msg/s |
-| drain, concurrency 8 / 32, 50 ms destination | 130 / 526 msg/s | 148 / 592 msg/s (ceilings 160 / 640) |
-| paced 1,000 req/s, concurrency 8 | 461 msg/s delivered, backlog +538 rows/s | 999 msg/s, flat |
-| highest flat paced rate, 0 ms destination | below 1,000 req/s | 2,000 req/s (1 instance, c32); 5,000 (2 instances) |
+| paced 5,000 req/s: delivered, backlog | 4,841 msg/s, +108 rows/s (2,588 msg/s in the session that found it) | 4,828 msg/s, flat |
+| paced 8,000 req/s | 5,106 msg/s, +2,772 rows/s | 7,893 msg/s, flat |
+| paced 10,000 req/s | 4,933 msg/s, +4,891 rows/s | 9,820 msg/s, flat |
+| paced 10,000 req/s for 60 s | 2,778 msg/s, +7,054 rows/s | 9,753 msg/s, flat |
+| highest flat paced rate (60 s) | below 8,000 req/s | 10,000 req/s |
+| drain, concurrency 8 / 32 | 3,093 / 10,599 msg/s | 6,399 / 15,576 msg/s |
+| drain, 50 ms destination, c8 / c32 | 148 / 588 msg/s | 146 / 588 msg/s |
+| ingress 1 KiB ×16 / ×64 | 5,927 / 18,536 req/s | 6,781 / 21,111 req/s (unchanged code; host noise) |
+| CPU at 10,000 msg/s (relay + Postgres) | 0.81 + 1.42 cores, delivering half | 1.15 + 1.16 cores |
 
-Ingress is now bound by Postgres doing the inserts (and, at 64 KiB, by WAL
-volume and checkpoints); delivery by each route's claim/delete cycle plus the
-destination's latency. The linked file has the full matrix, the profiling
-behind each change and the tuning measurements.
+The profile behind it (a batched delete reading tens of thousands of index
+entries per statement, claims walking the entries of delivered rows, and
+claims of half a batch), the per-round numbers, resource use and the
+rejected options are in [docs/benchmarks.md](../../docs/benchmarks.md#delivery-under-combined-load-second-round);
+the first round's before → after (`51ba836` → the batched build) follows it
+there.
 
 ## Tests
 

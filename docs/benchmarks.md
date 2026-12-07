@@ -152,7 +152,243 @@ delivery is a `2xx` from the destination followed by the job row's deletion.
 > below the same scenarios in the rounds); compare rows within it, not with
 > other tables.
 
-## Before → after
+## Delivery under combined load (second round)
+
+The first round (below) left one instance unable to keep up with a paced
+5,000 req/s: ingress accepted 4,995/s while delivery managed 2,588/s, with
+the relay at about half a core and Postgres under one. Delivery was bound
+by latency and contention, not CPU. This round profiled that case, fixed
+what the profile showed, and re-measured old (`26eeb2d`) against new
+(`cb155c6`) in the same session.
+
+### Profile findings
+
+Combined, 1 KiB, one instance, route concurrency 32, 0 ms destination,
+`pg_stat_statements` and `auto_explain` (4 ms threshold) on, wait events
+sampled every 50 ms from `pg_stat_activity`, and (for the cycle) temporary
+counters inside the batched worker:
+
+1. **The batched delete used the wrong index.** `finalize_delete_batch`
+   (`WHERE id = ANY($1) AND process_id = $2 AND status = 'in_progress'`)
+   ran as a generic plan that ANDed the primary key with
+   `jq_inflight_heartbeat` (`status, heartbeat_at`). That index's
+   `in_progress` range also holds the entries of every row claimed since the
+   last vacuum: 380 million index tuples read over 11,878 deletes, about
+   32,000 per statement, for 16 rows each. Mean 1.63 ms, logged spikes of
+   270 ms and one of 1 s; the delete was the busiest statement in the
+   wait-event samples (272 of them on CPU, against 56 for the claim). Its cost
+   grows with the dead entries, which is why a run tipped into a growing
+   backlog and stayed there.
+2. **Vacuum could not keep up.** After a 60 s window at 5,000/s the queue
+   table held 14,570 live and 317,836 dead tuples (717 MB on disk; 2.5 GB
+   after a 70 s run at 14,000/s); autovacuum was running all along, but
+   265 of its samples were `Timeout:VacuumDelay` (the stock cost delay).
+3. **Claims walked a graveyard.** With the delete fixed, the claim became
+   the cost: at 10,000/s its mean went to 1.28 ms, and `EXPLAIN (ANALYZE,
+   BUFFERS)` under load showed the `jq_claim_ready` scan spending 2.5 ms
+   before its first row and touching ~1,300 buffers to return 62: the head
+   of the claim index is the entries of rows already claimed and deleted,
+   which only vacuum removes. Locked rows were not the problem (LockRows
+   skipped about half of 62 candidates in one probe, cheaply).
+4. **Half batches.** Counters in the worker: 650 claims/s of exactly 16
+   rows (of 32 free slots), each 1.5–2.1 ms from the worker's side,
+   deliveries 0.15–0.2 ms, and ~0 ms spent waiting for anything else. The
+   worker claimed for the first slot that freed while the other 31 were a
+   fraction of a millisecond from freeing, so claims alternated between a
+   few rows and the rest. Delivery was bound by serial claims of half a
+   batch.
+5. **Not the cause:** the wake path (the worker was idle under 1 % of the
+   time and never while a backlog existed: every claim that came back
+   full was followed by another at once), the delivery pool (one worker
+   uses about three of its eight connections: claim, delete, heartbeat), and commit flushes (with
+   `synchronous_commit = off` on the whole scenario database delivery
+   stayed at 7,807 msg/s, about where it was durable).
+
+### Changes
+
+All in forge-jobs' opt-in batched worker; no relay setting, schema or index
+changed:
+
+1. **The delete stays on the primary key** (`89587e5`): its status guard is
+   written `status || '' = 'in_progress'`, which no index matches. Same
+   rows deleted, same guard. Delete mean 1.63 → 0.09 ms at 5,000/s (0.28 ms
+   at 14,000/s); Postgres CPU in that run 1.3 → 0.55 cores.
+2. **Claims resume near the last claimed row** (`2c910d6`, `cb155c6`): a new
+   `JobQueue::claim_batch_after(queue, owner, max, after)` (Postgres: the
+   same statement with `(priority, scheduled_at, id) > (…)`, an index range
+   bound; other backends fall back to a full claim) starts the scan 250 ms
+   (in `scheduled_at`) before the process's last claimed row. A full claim
+   from the head runs at least every 200 ms and keeps running while it finds
+   rows behind that start, so late commits, higher priorities and rows
+   skipped under another instance's lock are claimed within about that
+   time, oldest first. Under the 14,000/s profile cursor claims averaged
+   1.04 ms against 4.14 ms for full ones.
+3. **Full batches when jobs are quick** (`2c910d6`): while the last claim
+   came back full and the queue's jobs usually finish faster than a claim
+   takes, a worker with fewer free slots than a batch waits up to one
+   claim's time (5 ms at most) for the rest before claiming. Rows per claim
+   16 → 32. A destination slower than a claim never waits (the 50 ms drain
+   rows below are unchanged).
+
+The first version of change 2 resumed exactly at the last claimed row. A
+60 s soak caught what 10 s windows did not: concurrent ingress commits
+finish out of order, so a steady trickle of rows landed just behind the
+cursor and only the 200 ms full claims (32 rows each) collected them;
+at 5,000/s the backlog grew by 710 rows/s. The 250 ms margin and the
+catch-up rule fixed it (60 s at 5,000/s and at 10,000/s flat afterwards).
+
+Measured and **rejected**:
+
+- **Several batched workers per route per process** (a `delivery_workers`
+  setting splitting the instance's slots). A worker reserves its slots for
+  the length of its claim, so a route's delivery rate is bounded by
+  `concurrency / (claim time + delivery time)` however the slots are split;
+  more workers only made claims contend. At 10,000 req/s with 1 / 2 / 4 / 8
+  workers: 7,890 / 8,080 / 5,907 / 3,228 msg/s (claims of 16 / 8 / 4 / 2
+  rows; 1.9 ms per claim with one worker, 3.2 ms with four); 4 workers with a 16-connection pool: 7,280.
+- **`synchronous_commit = off` for the delivery pool only** (claims and
+  deletes; at-least-once would survive it, as a lost delete only causes a
+  re-delivery): claims 2.9 → 2.5 ms, about +10 % at 14,000/s. Not worth a
+  weaker crash posture.
+- **Autovacuum tuning** (server-wide `autovacuum_vacuum_cost_delay = 0`,
+  `autovacuum_naptime = 5s`, final build, 60 s): 10,042 → 10,319 msg/s at
+  11,000 req/s and 9,470 → 10,274 at 12,000. It keeps the table smaller and
+  is advised in the README, but it is not the limit.
+
+### Old → new, combined and every other path
+
+Same machine as the first round ([Machine](#machine)), same Postgres (stock `postgres:16`, `fsync` and `synchronous_commit` on, no
+preloaded extensions), one instance at the relay defaults, 1 KiB bodies,
+route concurrency 32, 0 ms destination, 64 paced clients for the combined
+rows. Three rounds 17:53–18:12 EST, the two builds alternating which goes
+first; medians, every round listed below. Round 3 ran during a host-wide
+slowdown that hit both builds' ingress alike (and round 2 of the 5,000
+row): read the medians.
+
+| measure | old (`26eeb2d`) | new (`cb155c6`) |
+|---|---|---|
+| combined 2,000 req/s: delivered, backlog | 1,994 msg/s, flat | 1,995 msg/s, flat |
+| combined 5,000 req/s | 4,841 msg/s, +108 rows/s | 4,828 msg/s, +4 rows/s |
+| combined 8,000 req/s | 5,106 msg/s, **+2,772 rows/s** | 7,893 msg/s, flat (−3) |
+| combined 10,000 req/s | 4,933 msg/s, **+4,891 rows/s** | 9,820 msg/s, flat (−6) |
+| combined 5,000 req/s, 60 s | 4,958 msg/s, flat | 4,958 msg/s, flat |
+| combined 10,000 req/s, 60 s | 2,778 msg/s, **+7,054 rows/s** (430,177 left) | 9,753 msg/s, flat (0 left) |
+| highest flat paced rate (60 s) | below 8,000 (5,000 flat in this session; the first round's session saw 2,588 msg/s at 5,000) | **10,000 req/s** (11,000 flat for 10 s, +657 rows/s over 60 s) |
+| drain c8, 0 ms | 3,093 msg/s | 6,399 msg/s |
+| drain c32, 0 ms | 10,599 msg/s | 15,576 msg/s |
+| drain c8 / c32, 50 ms (ceilings 160 / 640) | 148 / 588 msg/s | 146 / 588 msg/s |
+| ingress 1 KiB ×16, req/s (p99) | 5,927 (4.0 ms) | 6,781 (3.4 ms) |
+| ingress 1 KiB ×64, req/s (p99) | 18,536 (5.7 ms) | 21,111 (4.8 ms) |
+| quiet ingress 50 req/s, p50 / p99 | 1.6 / 3.0 ms | 1.5 / 5.6 ms |
+
+Ingress code did not change. Its spread is the host's: a further six
+interleaved ingress runs (×16, ×64) gave old 6,697 / 6,636 / 5,934 and
+21,716 / 18,857 / 18,931 req/s, new 6,266 / 6,891 / 5,942 and
+19,433 / 20,932 / 19,150, and the first set of rounds (on the build before
+the cursor margin) 6,426 / 20,429 old against 6,146 / 19,736 new. The
+quiet p99 medians move with single slow samples (the quiet rows of that
+first set: old 1.7 / 2.4 ms, new 1.8 / 2.5 ms).
+
+Every round (combined: delivered msg/s and backlog rows/s; drain: msg/s;
+ingress: req/s / p99 ms):
+
+| round | build | comb 2,000 | comb 5,000 | comb 8,000 | comb 10,000 | drain c8 0 ms | drain c8 50 ms | drain c32 0 ms | drain c32 50 ms | ingress ×16 | ingress ×64 | quiet p50/p99 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | old | 1992, +0 | 4841, +108 | 5188, +2695 | 5261, +4401 | 4048 | 146 | 10599 | 589 | 5927 / 4.0 | 18536 / 5.7 | 1.5/3.0 |
+| 1 | new | 1992, +0 | 4951, −1 | 7895, −3 | 9864, −6 | 6751 | 148 | 15576 | 588 | 6781 / 3.4 | 21259 / 4.5 | 1.5/5.6 |
+| 2 | new | 1995, +0 | 4550, +446 | 7893, −1 | 9820, −9 | 6338 | 145 | 15835 | 589 | 6962 / 3.2 | 20840 / 7.2 | 2.3/49.1 |
+| 2 | old | 1994, −4 | 4212, +468 | 5106, +2772 | 4933, +4891 | 2820 | 148 | 11424 | 588 | 6922 / 3.2 | 21349 / 4.5 | 1.6/2.3 |
+| 3 | old | 1994, +0 | 4993, −1 | 4759, +3114 | 4761, +5052 | 3093 | 148 | 5754 | 524 | 1565 / 19.3 | 4413 / 22.1 | 5.3/11.2 |
+| 3 | new | 1998, −6 | 4828, +4 | 7708, −4 | 9790, −3 | 6399 | 146 | 13766 | 585 | 2738 / 16.2 | 21111 / 4.8 | 1.4/2.2 |
+
+Rates above 10,000 on the new build, one instance, c32 (10 s windows unless
+stated; delivered msg/s, backlog rows/s):
+
+| paced rate | run 1 | run 2 | 60 s | 60 s, autovacuum tuned |
+|---|---|---|---|---|
+| 11,000 | 10,776, −8 | 10,785, −9 | 10,042, +657 | 10,319, +606 |
+| 12,000 | 11,507, +191 | 11,271, +433 | 9,470, +2,092 | 10,274, +1,594 |
+| 13,000 | 11,414, +1,205 | 10,786, +1,871 | — | — |
+
+### Resources
+
+Relay CPU is the CPU time of the relay process over the measured window
+(from `ps` once a second); its RSS is the largest sample. Postgres is
+`docker stats` of its container every 0.5 s (CPU averaged, memory the
+largest sample, page cache excluded). The client and mock destination (the
+bench process) are not counted. *Per core* is delivered msg/s divided by
+relay + Postgres cores; each message is one ingress request and one
+delivery.
+
+| scenario | build | delivered msg/s | relay cores | relay RSS | Postgres cores | Postgres memory | msg/s per core |
+|---|---|---|---|---|---|---|---|
+| combined 2,000 | old | 1,994 | 0.26 | 24 MiB | 0.27 | 229 MiB | 3,762 |
+| combined 2,000 | new | 1,995 | 0.22 | 24 MiB | 0.19 | 226 MiB | 4,866 |
+| combined 5,000 | old | 4,841 | 0.58 | 24 MiB | 0.96 | 248 MiB | 3,144 |
+| combined 5,000 | new | 4,828 | 0.52 | 24 MiB | 0.47 | 234 MiB | 4,877 |
+| combined 8,000 | old | 5,106 | 0.71 | 24 MiB | 1.26 | 242 MiB | 2,592 |
+| combined 8,000 | new | 7,893 | 0.85 | 24 MiB | 0.76 | 239 MiB | 4,902 |
+| combined 10,000 | old | 4,933 | 0.81 | 24 MiB | 1.42 | 244 MiB | 2,212 |
+| combined 10,000 | new | 9,820 | 1.15 | 24 MiB | 1.16 | 244 MiB | 4,251 |
+| combined 11,000 (10 s) | new | 10,776 | 1.31 | 24 MiB | 1.31 | 243 MiB | 4,113 |
+| combined 10,000, 60 s | old | 2,778 | 0.77 | 25 MiB | 1.76 | 317 MiB | 1,098 |
+| combined 10,000, 60 s | new | 9,753 | 1.16 | 25 MiB | 1.20 | 334 MiB | 4,133 |
+| drain c32, 0 ms | old | 10,599 | 0.55 | 19 MiB | 0.51 | 283 MiB | 9,999 |
+| drain c32, 0 ms | new | 15,576 | 0.74 | 19 MiB | 0.53 | 272 MiB | 12,265 |
+| ingress ×64 (req/s) | old | 18,536 | 1.02 | 21 MiB | 1.09 | 230 MiB | 8,785 req/s |
+| ingress ×64 (req/s) | new | 21,111 | 1.12 | 21 MiB | 1.12 | 230 MiB | 9,425 req/s |
+
+The new build does the same work with about half the Postgres CPU per
+message (the delete) and holds about 4,100–4,900 msg/s per core up to its
+ceiling; the old one fell to 2,200 because Postgres burnt CPU on index
+entries while delivery fell behind. Neither process came near the 14
+vCPUs of the VM or the host's cores: what limits one route now is its
+claim cycle, not CPU.
+
+### What limits a route now
+
+A route's delivery rate is bounded by `concurrency / (claim time +
+delivery time)`, because a worker reserves the slots it claims for while
+the claim runs. Here a 32-row claim took about 2.6–2.9 ms from the worker's
+side under combined load, so c32 tops out near 11,000 msg/s with an
+instant destination and about 10,000 sustained, once vacuum lags (dead
+tuples make every statement slower). Raise `concurrency` (up to 64) or split
+traffic over routes for more; with a slow destination the destination's
+latency dominates, as before.
+
+### Commands (this round)
+
+```sh
+export DOCKER_HOST=unix://$HOME/.colima/default/docker.sock
+docker run -d --name relay-bench-pg -e POSTGRES_PASSWORD=postgres \
+  -p 127.0.0.1:55433:5432 postgres:16
+# old build from a temporary worktree
+git worktree add --detach /tmp/forge-old 26eeb2d
+(cd /tmp/forge-old && CARGO_TARGET_DIR=/tmp/forge-old-target \
+  cargo build --release -p forge-relay --bin forge-relay)
+cargo build --release -p forge-relay --bin forge-relay --example relay-bench
+export BENCH_DATABASE_URL=postgres://postgres:postgres@127.0.0.1:55433/postgres
+B=target/release/examples/relay-bench
+
+# one round per build (BENCH_RELAY_BIN picks the build; alternate the order)
+for rate in 2000 5000 8000 10000; do
+  BENCH_MODES=combined BENCH_INSTANCES=1 BENCH_BODY_BYTES=1024 BENCH_CLIENTS=64 \
+    BENCH_ROUTE_CONCURRENCY=32 BENCH_LATENCY_MS=0 BENCH_RATE=$rate $B
+done
+BENCH_MODES=drain BENCH_INSTANCES=1 BENCH_BODY_BYTES=1024 \
+  BENCH_ROUTE_CONCURRENCY=8,32 BENCH_LATENCY_MS=0,50 $B
+BENCH_MODES=ingress BENCH_INSTANCES=1 BENCH_BODY_BYTES=1024 BENCH_CLIENTS=16,64 $B
+BENCH_MODES=ingress BENCH_INSTANCES=1 BENCH_BODY_BYTES=1024 BENCH_CLIENTS=4 BENCH_RATE=50 $B
+
+# soaks: the same combined run with BENCH_DURATION_SECS=60
+```
+
+The bench prints `window <from> <to>` (Unix ms) on stderr for each measured
+window; a sampler recorded `ps -axo time=,rss=,comm=` once a second for the
+relay processes and `docker stats --format '{{.CPUPerc}} {{.MemUsage}}'`
+for the container, and kept the samples inside each window.
+
+## Before → after (first round)
 
 Baseline: `51ba836` (the first forge-relay release). After: this branch's
 head. Both are release builds of the same tree layout, run alternately in
