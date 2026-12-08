@@ -254,7 +254,12 @@ impl JobHandler for DeliveryHandler {
         };
         let attempt = job.attempts;
         let outcome = match Envelope::from_payload(&job.payload) {
-            Ok(envelope) => route.forwarder.deliver(envelope, attempt).await,
+            Ok(envelope) => {
+                let started = std::time::Instant::now();
+                let outcome = route.forwarder.deliver(envelope, attempt).await;
+                route.metrics.attempt_took(started.elapsed());
+                outcome
+            }
             Err(_) => Attempt::Retry {
                 class: RetryClass::Payload,
                 reason: "payload_invalid".to_owned(),
@@ -264,6 +269,13 @@ impl JobHandler for DeliveryHandler {
         match outcome {
             Attempt::Delivered => {
                 route.metrics.delivered();
+                // `enqueued_at` is stamped by the ingress process's clock;
+                // skew between instances is clamped at zero.
+                route.metrics.delivered_after(
+                    (Utc::now() - job.enqueued_at)
+                        .to_std()
+                        .unwrap_or(Duration::ZERO),
+                );
                 JobOutcome::Done
             }
             Attempt::Retry {

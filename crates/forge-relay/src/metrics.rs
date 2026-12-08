@@ -9,6 +9,7 @@
 use std::fmt::Write as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use chrono::Utc;
 use forge_jobs::Storage;
@@ -73,6 +74,83 @@ impl RetryClass {
     }
 }
 
+/// Upper bounds (seconds) of `forge_relay_delivery_duration_seconds`: one
+/// forward attempt, from a fast local destination to the longest request
+/// deadline worth having.
+pub const DURATION_BUCKETS: &[f64] = &[
+    0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0,
+];
+
+/// Upper bounds (seconds) of `forge_relay_delivery_age_seconds`: enqueue to
+/// the destination's `2xx`, from an idle relay (milliseconds) to a
+/// destination outage measured in hours.
+pub const AGE_BUCKETS: &[f64] = &[
+    0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 300.0, 900.0, 3600.0, 21600.0,
+    86400.0,
+];
+
+/// A Prometheus histogram with fixed buckets, rendered by hand.
+///
+/// Each observation lands in exactly one slot (the last is `+Inf`) and the
+/// rendered `_bucket` series are their running sums, so `le="+Inf"` always
+/// equals `_count` within one scrape even while observations race it.
+#[derive(Debug)]
+pub struct Histogram {
+    bounds: &'static [f64],
+    slots: Vec<AtomicU64>,
+    sum_micros: AtomicU64,
+}
+
+impl Histogram {
+    /// An empty histogram over `bounds` (ascending, in seconds).
+    #[must_use]
+    pub fn new(bounds: &'static [f64]) -> Self {
+        Self {
+            bounds,
+            slots: (0..=bounds.len()).map(|_| AtomicU64::new(0)).collect(),
+            sum_micros: AtomicU64::new(0),
+        }
+    }
+
+    /// Record one observation.
+    pub fn observe(&self, value: Duration) {
+        let secs = value.as_secs_f64();
+        let slot = self
+            .bounds
+            .iter()
+            .position(|le| secs <= *le)
+            .unwrap_or(self.bounds.len());
+        self.slots[slot].fetch_add(1, Ordering::Relaxed);
+        self.sum_micros.fetch_add(
+            u64::try_from(value.as_micros()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+    }
+
+    /// Observations so far.
+    #[must_use]
+    pub fn count(&self) -> u64 {
+        self.slots.iter().map(|s| s.load(Ordering::Relaxed)).sum()
+    }
+
+    /// `_bucket`, `_sum` and `_count` lines for one labelled series.
+    fn render(&self, out: &mut String, name: &str, labels: &str) {
+        let mut running = 0u64;
+        for (i, slot) in self.slots.iter().enumerate() {
+            running += slot.load(Ordering::Relaxed);
+            let le = self
+                .bounds
+                .get(i)
+                .map_or_else(|| "+Inf".to_owned(), |b| format!("{b}"));
+            let _ = writeln!(out, "{name}_bucket{{{labels},le=\"{le}\"}} {running}");
+        }
+        #[allow(clippy::cast_precision_loss, reason = "a sum in seconds")]
+        let sum = self.sum_micros.load(Ordering::Relaxed) as f64 / 1e6;
+        let _ = writeln!(out, "{name}_sum{{{labels}}} {sum:.6}");
+        let _ = writeln!(out, "{name}_count{{{labels}}} {running}");
+    }
+}
+
 /// One route's counters. Cheap to bump from any task.
 #[derive(Debug)]
 pub struct RouteMetrics {
@@ -83,6 +161,8 @@ pub struct RouteMetrics {
     enqueue_failed: AtomicU64,
     delivered: AtomicU64,
     retried: [AtomicU64; RetryClass::ALL.len()],
+    attempt_duration: Histogram,
+    delivery_age: Histogram,
 }
 
 impl RouteMetrics {
@@ -97,6 +177,8 @@ impl RouteMetrics {
             enqueue_failed: AtomicU64::new(0),
             delivered: AtomicU64::new(0),
             retried: Default::default(),
+            attempt_duration: Histogram::new(DURATION_BUCKETS),
+            delivery_age: Histogram::new(AGE_BUCKETS),
         }
     }
 
@@ -134,6 +216,29 @@ impl RouteMetrics {
     /// A delivery attempt failed and was rescheduled.
     pub fn retried(&self, class: RetryClass) {
         self.retried[class.index()].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// One forward attempt took `took`, whatever it came to.
+    pub fn attempt_took(&self, took: Duration) {
+        self.attempt_duration.observe(took);
+    }
+
+    /// A request was accepted by the destination `age` after it was
+    /// enqueued.
+    pub fn delivered_after(&self, age: Duration) {
+        self.delivery_age.observe(age);
+    }
+
+    /// The forward-attempt duration histogram.
+    #[must_use]
+    pub const fn attempt_durations(&self) -> &Histogram {
+        &self.attempt_duration
+    }
+
+    /// The enqueue-to-`2xx` histogram.
+    #[must_use]
+    pub const fn delivery_ages(&self) -> &Histogram {
+        &self.delivery_age
     }
 
     /// Current value of the delivered counter.
@@ -302,6 +407,23 @@ impl Metrics {
                 );
             }
         }
+        for (name, help, pick) in [
+            (
+                "forge_relay_delivery_duration_seconds",
+                "Duration of one forward attempt to the destination, any outcome.",
+                (|m: &RouteMetrics| &m.attempt_duration) as fn(&RouteMetrics) -> &Histogram,
+            ),
+            (
+                "forge_relay_delivery_age_seconds",
+                "Time from the durable enqueue to the destination's 2xx.",
+                |m: &RouteMetrics| &m.delivery_age,
+            ),
+        ] {
+            header(&mut out, name, help, "histogram");
+            for m in &self.routes {
+                pick(m).render(&mut out, name, &format!("route=\"{}\"", m.route));
+            }
+        }
         out
     }
 
@@ -389,5 +511,53 @@ mod tests {
             RetryClass::ALL.iter().map(|c| c.label()).collect();
         assert_eq!(labels.len(), RetryClass::ALL.len());
         assert!(m.retried.iter().all(|c| c.load(Ordering::Relaxed) == 1));
+    }
+
+    #[test]
+    fn a_histogram_renders_cumulative_buckets_sum_and_count() {
+        let h = Histogram::new(&[0.1, 1.0]);
+        h.observe(Duration::from_millis(50));
+        h.observe(Duration::from_millis(100));
+        h.observe(Duration::from_millis(500));
+        h.observe(Duration::from_secs(3));
+        let mut out = String::new();
+        h.render(&mut out, "x_seconds", "route=\"r\"");
+        assert_eq!(
+            out,
+            "x_seconds_bucket{route=\"r\",le=\"0.1\"} 2\n\
+             x_seconds_bucket{route=\"r\",le=\"1\"} 3\n\
+             x_seconds_bucket{route=\"r\",le=\"+Inf\"} 4\n\
+             x_seconds_sum{route=\"r\"} 3.650000\n\
+             x_seconds_count{route=\"r\"} 4\n"
+        );
+        assert_eq!(h.count(), 4);
+    }
+
+    #[test]
+    fn the_rendered_text_has_both_histograms_per_route_with_fixed_buckets() {
+        let metrics = Metrics::new(["a", "b"]);
+        let a = metrics.route("a").unwrap();
+        a.attempt_took(Duration::from_millis(20));
+        a.delivered_after(Duration::from_secs(2));
+        let text = metrics.render_counters();
+        assert!(text.contains("# TYPE forge_relay_delivery_duration_seconds histogram"));
+        assert!(text.contains("# TYPE forge_relay_delivery_age_seconds histogram"));
+        assert!(
+            text.contains(
+                "forge_relay_delivery_duration_seconds_bucket{route=\"a\",le=\"0.025\"} 1"
+            )
+        );
+        assert!(
+            text.contains(
+                "forge_relay_delivery_duration_seconds_bucket{route=\"a\",le=\"0.01\"} 0"
+            )
+        );
+        assert!(text.contains("forge_relay_delivery_age_seconds_bucket{route=\"a\",le=\"2.5\"} 1"));
+        assert!(text.contains("forge_relay_delivery_age_seconds_count{route=\"b\"} 0"));
+        let buckets = text
+            .lines()
+            .filter(|l| l.starts_with("forge_relay_delivery_age_seconds_bucket{route=\"b\""))
+            .count();
+        assert_eq!(buckets, AGE_BUCKETS.len() + 1, "fixed buckets plus +Inf");
     }
 }
