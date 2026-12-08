@@ -34,11 +34,12 @@ use leptos::leptos_dom::helpers::set_interval_with_handle;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 
+use crate::access::PanelAccess;
 use crate::cron::CronTab;
 use crate::db_health::DbHealthPanel;
 use crate::failed::{FailedMode, FailedPanel};
 use crate::inspector::Inspector;
-use crate::ipc::{IpcCtx, QueueOverview, StatusCounts};
+use crate::ipc::{Capabilities, IpcCtx, QueueOverview, StatusCounts};
 use crate::job_table::JobTable;
 use crate::overview::QueueCard;
 use crate::per_queue::PerQueueMetrics;
@@ -146,6 +147,25 @@ pub fn QueueRoot(
     // scope — which is what caused the `expect("QueueIpc context")`
     // panic every poll tick.
     let ipc = expect_context::<IpcCtx>();
+
+    // What this server lets the panel do. Fetched once: a server does not
+    // change its mounted routes while it runs. `None` until it answers, and
+    // the panel stays read-only until then — see `PanelAccess`.
+    let caps = RwSignal::new(Option::<Capabilities>::None);
+    let caps_err = RwSignal::new(Option::<String>::None);
+    let access = PanelAccess { caps, queues };
+    provide_context(access);
+    {
+        let ipc = ipc.clone();
+        spawn_local(async move {
+            match ipc.capabilities().await {
+                Ok(c) => caps.set(Some(c)),
+                Err(e) => caps_err.set(Some(format!(
+                    "Could not load the server's capabilities: {e}"
+                ))),
+            }
+        });
+    }
 
     let refresh = {
         let ipc = ipc.clone();
@@ -286,18 +306,33 @@ pub fn QueueRoot(
                             }).collect_view() }
                         </select>
                     </label>
-                    <button
-                        class="queue-demo-btn"
-                        title="Enqueue a no-op demo job onto the `default` queue"
-                        on:click=on_enqueue_demo
-                    >
-                        "Enqueue demo job"
-                    </button>
+                    <Show when=move || access.read_only() || access.payloads_hidden()>
+                        <span class="queue-panel-modes">
+                            <Show when=move || access.read_only()>
+                                <span class="queue-panel-mode">"read-only"</span>
+                            </Show>
+                            <Show when=move || access.payloads_hidden()>
+                                <span class="queue-panel-mode">"payloads hidden"</span>
+                            </Show>
+                        </span>
+                    </Show>
+                    <Show when=move || !access.read_only()>
+                        <button
+                            class="queue-demo-btn"
+                            title="Enqueue a no-op demo job onto the `default` queue"
+                            on:click=on_enqueue_demo.clone()
+                        >
+                            "Enqueue demo job"
+                        </button>
+                    </Show>
                 </div>
             </header>
 
             { move || load_err.get().map(|e| view! {
                 <div class="queue-panel-err">{ "Could not load queue overview: " }{ e }</div>
+            }) }
+            { move || caps_err.get().map(|e| view! {
+                <div class="queue-panel-err">{ e }</div>
             }) }
 
             <nav class="queue-tabs">
@@ -326,7 +361,7 @@ pub fn QueueRoot(
                         <FailedPanel mode=FailedMode::Dead on_inspect=on_inspect on_change=on_change />
                     }.into_any(),
                     Tab::Cron      => view! { <CronTab /> }.into_any(),
-                    Tab::Queues    => queues_tab(queues, editing, on_change).into_any(),
+                    Tab::Queues    => queues_tab(queues, access, editing, on_change).into_any(),
                     Tab::Workers   => view! { <WorkersTab /> }.into_any(),
                 }}
             </div>
@@ -421,6 +456,7 @@ fn live_procs_view(queues: &[QueueOverview]) -> impl IntoView + use<> {
 
 fn queues_tab(
     queues: RwSignal<Vec<QueueOverview>>,
+    access: PanelAccess,
     editing: RwSignal<bool>,
     on_change: Callback<()>,
 ) -> impl IntoView {
@@ -442,6 +478,9 @@ fn queues_tab(
         >
             { move || {
                 let rows = queues.get();
+                // Rebuild when the capabilities land too: a card reads them
+                // once, at construction.
+                access.caps.track();
                 if rows.is_empty() {
                     return view! {
                         <div class="queue-empty">

@@ -13,6 +13,7 @@ use leptos::leptos_dom::helpers::set_interval_with_handle;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 
+use crate::access::{affected_queues, failed_bulk_prompt, use_access};
 use crate::confirm::Confirmer;
 use crate::ipc::{IpcCtx, JobRow, JobsFilter};
 use crate::queue_root::RefreshTick;
@@ -71,14 +72,24 @@ pub fn FailedPanel(
     // rather than a dead button.
     let retry_note = RwSignal::new(Option::<String>::None);
     let ipc_ctx = expect_context::<IpcCtx>();
+    let access = use_access();
+    // The queue the list and its bulk actions are scoped to; empty is every
+    // queue.
+    let scope = RwSignal::new(String::new());
 
     let refresh = {
         let ipc_ctx = ipc_ctx.clone();
         move || {
             let ipc = ipc_ctx.clone();
+            let queue = scope.get_untracked();
             spawn_local(async move {
                 let filter = JobsFilter {
                     statuses: vec![mode.status().to_owned()],
+                    queues: if queue.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![queue]
+                    },
                     ..JobsFilter::default()
                 };
                 match ipc.jobs_list(filter, ROW_LIMIT, 0).await {
@@ -102,24 +113,29 @@ pub fn FailedPanel(
         }
     });
 
-    // Refresh-on-tick — see RefreshTick in queue_root.
-    if let Some(RefreshTick(tick)) = use_context::<RefreshTick>() {
-        Effect::new(move |_| {
-            let _ = tick.get();
-            refresh_for_tick();
-        });
-    }
+    // Refresh-on-tick — see RefreshTick in queue_root — and when the
+    // scope changes.
+    let tick = use_context::<RefreshTick>();
+    Effect::new(move |_| {
+        if let Some(RefreshTick(tick)) = tick {
+            tick.track();
+        }
+        scope.track();
+        refresh_for_tick();
+    });
 
     // Click handlers run inside Leptos's event-dispatch scope which
     // DOES preserve the owner — so `use_context` works directly here
     // and we don't need the captured-ipc clone dance that the timer
     // callback needs.
-    let on_retry_all = move |_| {
+    let retry_all = move || {
         let ipc = expect_context::<IpcCtx>();
         let status = mode.status();
-        let shown = rows.with(Vec::len);
+        let shown = rows.with_untracked(Vec::len);
+        let queue = scope.get_untracked();
         spawn_local(async move {
-            match ipc.jobs_retry_all_by_status(status).await {
+            let scoped = (!queue.is_empty()).then_some(queue.as_str());
+            match ipc.jobs_retry_all_by_status_in(status, scoped).await {
                 Ok(requeued) => {
                     let skipped = shown.saturating_sub(usize::try_from(requeued).unwrap_or(shown));
                     retry_note.set(Some(if skipped == 0 {
@@ -136,6 +152,35 @@ pub fn FailedPanel(
                 Err(e) => load_err.set(Some(e.to_string())),
             }
         });
+    };
+
+    // The confirmation names what a status-wide action reaches: the scoped
+    // queue, or every queue with rows in this status.
+    let prompt = move |retry: bool| {
+        let status = mode.status();
+        let queue = scope.get_untracked();
+        let affected = access
+            .queues
+            .with_untracked(|qs| affected_queues(qs, status));
+        failed_bulk_prompt(retry, status, &queue, &affected)
+    };
+
+    // Retry the scoped queue at once; across every queue only after a
+    // confirmation that lists them.
+    let on_retry_all = move |_| {
+        if !scope.with_untracked(String::is_empty) {
+            retry_all();
+            return;
+        }
+        let label = match mode {
+            FailedMode::Retries => "Retry all",
+            FailedMode::Dead => "Retry all dead",
+        };
+        expect_context::<Confirmer>().ask(
+            prompt(true),
+            label.to_owned(),
+            Callback::new(move |()| retry_all()),
+        );
     };
 
     let on_retry_one = move |id: String| {
@@ -156,22 +201,20 @@ pub fn FailedPanel(
     let on_purge = move |_| {
         let ipc = expect_context::<IpcCtx>();
         let status = mode.status();
-        let message = format!(
-            "Delete every job in `{status}` status?\n\n\
-             This cannot be undone.",
-        );
+        let queue = scope.get_untracked();
         // In-DOM confirm — native `confirm()` no-ops in the Tauri webview.
         let on_confirm = Callback::new(move |()| {
             let ipc = ipc.clone();
+            let queue = queue.clone();
             spawn_local(async move {
-                // Retries / Dead panels are queue-agnostic — purge across all.
-                match ipc.jobs_delete_by_status(status, None).await {
+                let scoped = (!queue.is_empty()).then_some(queue.as_str());
+                match ipc.jobs_delete_by_status(status, scoped).await {
                     Ok(_) => on_change.run(()),
                     Err(e) => load_err.set(Some(e.to_string())),
                 }
             });
         });
-        expect_context::<Confirmer>().ask(message, format!("Purge {status}"), on_confirm);
+        expect_context::<Confirmer>().ask(prompt(false), format!("Purge {status}"), on_confirm);
     };
 
     let section_class = mode.css_modifier();
@@ -190,15 +233,33 @@ pub fn FailedPanel(
                     { move || rows.with(Vec::len) }
                     { ")" }
                 </span>
-                <Show when=move || !rows.with(Vec::is_empty)>
+                <select
+                    class="queue-failed-scope"
+                    aria-label="Queue"
+                    on:change=move |ev| scope.set(event_target_value(&ev))
+                >
+                    <option value="" selected=move || scope.with(String::is_empty)>"All queues"</option>
+                    { move || access.queues.with(|qs| qs.iter().map(|q| q.name.clone()).collect::<Vec<_>>())
+                        .into_iter()
+                        .map(|name| {
+                            let for_sel = name.clone();
+                            let value = name.clone();
+                            view! {
+                                <option
+                                    value=value
+                                    selected=move || scope.with(|s| *s == for_sel)
+                                >{ name }</option>
+                            }
+                        })
+                        .collect_view() }
+                </select>
+                <Show when=move || !rows.with(Vec::is_empty) && !access.read_only()>
                     <button class="queue-failed-retry-all" on:click=on_retry_all>
                         { match mode {
                             FailedMode::Retries => "Retry all",
                             FailedMode::Dead => "Retry all dead",
                         } }
                     </button>
-                </Show>
-                <Show when=move || !rows.with(Vec::is_empty)>
                     <button
                         class="queue-jobs-purge"
                         on:click=on_purge
@@ -239,7 +300,9 @@ pub fn FailedPanel(
                             children=move |row| {
                                 let id_for_inspect = row.id.clone();
                                 let id_for_retry = row.id.clone();
-                                let attempts_label = format!("{}/{}", row.attempts, row.max_attempts);
+                                let attempts_label = access
+                                    .policy_untracked(&row.queue_name)
+                                    .attempts_label(row.attempts, row.max_attempts);
                                 let status_class = format!("queue-badge is-{}", row.status);
                                 let when_label = row
                                     .completed_at
@@ -267,13 +330,18 @@ pub fn FailedPanel(
                                         <td class="queue-failed-err" title=error_label>{ truncated }</td>
                                         <td>{ when_label }</td>
                                         <td>
-                                            <button
-                                                class="queue-failed-retry"
-                                                on:click=move |ev: leptos::ev::MouseEvent| {
-                                                    ev.stop_propagation();
-                                                    on_retry_one(id_for_retry.clone());
+                                            { move || (!access.read_only()).then(|| {
+                                                let id = id_for_retry.clone();
+                                                view! {
+                                                    <button
+                                                        class="queue-failed-retry"
+                                                        on:click=move |ev: leptos::ev::MouseEvent| {
+                                                            ev.stop_propagation();
+                                                            on_retry_one(id.clone());
+                                                        }
+                                                    >"Retry"</button>
                                                 }
-                                            >"Retry"</button>
+                                            }) }
                                         </td>
                                     </tr>
                                 }

@@ -126,6 +126,7 @@ fn ScheduledRow(row: JobRow, #[prop(into)] on_change: Callback<()>) -> impl Into
     let kind = row.kind.clone();
     let queue = row.queue_name.clone();
     let scheduled_at = row.scheduled_at;
+    let access = crate::access::use_access();
 
     let on_run_now = move |_| {
         let cb = on_change;
@@ -161,13 +162,15 @@ fn ScheduledRow(row: JobRow, #[prop(into)] on_change: Callback<()>) -> impl Into
             </td>
             <td class="queue-scheduled-relative">{ fmt_relative(scheduled_at) }</td>
             <td class="queue-scheduled-actions">
-                <button
-                    class="queue-scheduled-run-now"
-                    on:click=on_run_now
-                    title="Advance scheduled_at to now so the next worker claim picks this up immediately"
-                >
-                    "Run now"
-                </button>
+                <Show when=move || !access.read_only()>
+                    <button
+                        class="queue-scheduled-run-now"
+                        on:click=on_run_now.clone()
+                        title="Advance scheduled_at to now so the next worker claim picks this up immediately"
+                    >
+                        "Run now"
+                    </button>
+                </Show>
             </td>
         </tr>
     }

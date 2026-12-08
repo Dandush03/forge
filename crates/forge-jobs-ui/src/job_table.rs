@@ -7,6 +7,7 @@ use leptos::leptos_dom::helpers::set_interval_with_handle;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 
+use crate::access::use_access;
 use crate::bulk_actions::{BulkAction, BulkActionsBar, SelectionState};
 use crate::confirm::Confirmer;
 use crate::ipc::{IpcCtx, JOB_STATUSES, JobsFilter, JobsPage};
@@ -35,6 +36,16 @@ pub fn JobTable(
     let queues = RwSignal::new(Vec::<String>::new());
     let last_refresh_at = RwSignal::new(Option::<chrono::DateTime<chrono::Utc>>::None);
     let selection = SelectionState::default();
+    let access = use_access();
+    // A search over hidden payloads is a content oracle the server refuses,
+    // so the box is not offered — and a half-typed search is dropped when it
+    // goes away.
+    let search_hidden = Memo::new(move |_| queue_filter.with(|q| access.search_hidden(q)));
+    Effect::new(move |_| {
+        if search_hidden.get() && !search.with_untracked(String::is_empty) {
+            search.set(String::new());
+        }
+    });
 
     // Untracked reads: subscription to filter changes lives in the
     // dedicated Effect below. `build_filter` is called from the
@@ -52,7 +63,7 @@ pub fn JobTable(
             f.statuses = vec![status_filter.get_untracked()];
         }
         let s = search.get_untracked();
-        if !s.trim().is_empty() {
+        if !s.trim().is_empty() && !search_hidden.get_untracked() {
             f.payload_search = Some(s);
         }
         f
@@ -287,6 +298,7 @@ pub fn JobTable(
                     ) }
                 </span>
                 <button class="queue-jobs-clear" on:click=on_clear_filters>"Clear filters"</button>
+                <Show when=move || !access.read_only()>
                 <button
                     class="queue-jobs-purge"
                     on:click=on_purge
@@ -306,6 +318,7 @@ pub fn JobTable(
                         })
                     } }
                 </button>
+                </Show>
             </header>
 
             <nav class="queue-jobs-subtabs">
@@ -373,13 +386,15 @@ pub fn JobTable(
                     />
                 </select>
 
-                <input
-                    class="queue-filter-search"
-                    type="search"
-                    placeholder="Payload search…"
-                    prop:value=move || search.get()
-                    on:input=move |ev| search.set(event_target_value(&ev))
-                />
+                <Show when=move || !search_hidden.get()>
+                    <input
+                        class="queue-filter-search"
+                        type="search"
+                        placeholder="Payload search…"
+                        prop:value=move || search.get()
+                        on:input=move |ev| search.set(event_target_value(&ev))
+                    />
+                </Show>
             </div>
 
             { move || load_err.get().map(|e| view! {
@@ -389,6 +404,7 @@ pub fn JobTable(
             <table class="queue-jobs-table">
                 <thead>
                     <tr>
+                        <Show when=move || !access.read_only()>
                         <th class="queue-jobs-checkcol">
                             <input
                                 type="checkbox"
@@ -410,6 +426,7 @@ pub fn JobTable(
                                 }
                             />
                         </th>
+                        </Show>
                         <th>"Queue"</th>
                         <th>"Kind"</th>
                         <th>"Status"</th>
@@ -427,7 +444,10 @@ pub fn JobTable(
                             let id_for_toggle = row.id.clone();
                             let id_for_click = row.id.clone();
                             let status_class = format!("queue-badge is-{}", row.status);
-                            let attempts_label = format!("{}/{}", row.attempts, row.max_attempts);
+                            let attempts_label = access
+                                .policy_untracked(&row.queue_name)
+                                .attempts_label(row.attempts, row.max_attempts);
+                            let read_only = access.read_only();
                             let enqueued_label = row
                                 .enqueued_at
                                 .with_timezone(&Local)
@@ -443,16 +463,18 @@ pub fn JobTable(
                                     class:selected=move || selection.contains(&id_for_check)
                                     on:click=move |_| on_inspect.run(id_for_click.clone())
                                 >
-                                    <td
-                                        class="queue-jobs-checkcol"
-                                        on:click=|ev: leptos::ev::MouseEvent| ev.stop_propagation()
-                                    >
-                                        <input
-                                            type="checkbox"
-                                            prop:checked=move || selection.contains(&id_for_check2)
-                                            on:change=move |_| selection.toggle(&id_for_toggle)
-                                        />
-                                    </td>
+                                    { (!read_only).then(|| view! {
+                                        <td
+                                            class="queue-jobs-checkcol"
+                                            on:click=|ev: leptos::ev::MouseEvent| ev.stop_propagation()
+                                        >
+                                            <input
+                                                type="checkbox"
+                                                prop:checked=move || selection.contains(&id_for_check2)
+                                                on:change=move |_| selection.toggle(&id_for_toggle)
+                                            />
+                                        </td>
+                                    }) }
                                     <td>{ queue_text }</td>
                                     <td><code>{ kind_text }</code></td>
                                     <td><span class=status_class>{ status_text }</span></td>
@@ -468,7 +490,9 @@ pub fn JobTable(
 
             <footer class="queue-jobs-foot">
                 { paging_view(page, offset, on_prev, on_next) }
-                { bulk_view(selection, bar) }
+                <Show when=move || !access.read_only()>
+                    { bulk_view(selection, bar) }
+                </Show>
             </footer>
         </section>
     }

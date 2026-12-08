@@ -41,6 +41,13 @@
 //! - Inject the bundled stylesheet once at the app root:
 //!   `<Stylesheet text=PANEL_CSS />`.
 //! - Render `<QueueRoot/>` wherever the panel should live.
+//! - Several servers (one per region)? Render [`RegionSwitcher`] instead:
+//!   a tab per region, remounting the panel under that region's IPC.
+//!
+//! The panel asks [`QueueIpc::capabilities`] what the server allows and
+//! hides what it cannot use (every action on a read-only server, payloads
+//! and payload search where they are hidden), and labels queues by their
+//! [`QueuePolicy`].
 
 // `ipc` stays `pub` — consumers implement `QueueIpc` against the types
 // in this module. Everything else is internal UI machinery exposed
@@ -56,6 +63,8 @@ pub mod ipc;
 #[cfg(feature = "http")]
 mod http;
 
+#[allow(unreachable_pub)]
+pub(crate) mod access;
 #[allow(unreachable_pub)]
 pub(crate) mod bulk_actions;
 #[allow(unreachable_pub)]
@@ -83,6 +92,8 @@ pub(crate) mod per_queue;
 #[allow(unreachable_pub)]
 pub(crate) mod queue_root;
 #[allow(unreachable_pub)]
+pub(crate) mod regions;
+#[allow(unreachable_pub)]
 pub(crate) mod resources;
 #[allow(unreachable_pub)]
 pub(crate) mod scheduled;
@@ -92,12 +103,14 @@ pub(crate) mod timeline;
 pub(crate) mod workers;
 
 pub use ipc::{
-    CleanupReport, CronSchedule, DbHealthBucket, DbHealthHostSeries, IpcCtx, IpcError,
-    JOB_STATUSES, JobInspect, JobRow, JobsEnqueueReq, JobsFilter, JobsPage, MetricSeriesBucket,
-    QueueIpc, QueueOverview, QueueProcess, ResourceBucket, ResourceHostSeries, StatusCounts,
-    TimelineBucket, Worker, WorkerSlot, WorkersOverview,
+    Capabilities, CleanupReport, CronSchedule, DbHealthBucket, DbHealthHostSeries, IpcCtx,
+    IpcError, JOB_STATUSES, JobInspect, JobRow, JobsEnqueueReq, JobsFilter, JobsPage,
+    MetricSeriesBucket, PayloadVisibility, QueueIpc, QueueOverview, QueuePolicy, QueueProcess,
+    ResourceBucket, ResourceHostSeries, StatusCounts, TimelineBucket, Worker, WorkerSlot,
+    WorkersOverview,
 };
 pub use queue_root::QueueRoot;
+pub use regions::{QueueRegion, RegionSwitcher};
 
 #[cfg(feature = "http")]
 pub use http::HttpQueueIpc;

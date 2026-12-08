@@ -4,6 +4,7 @@ use chrono::Local;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 
+use crate::access::use_access;
 use crate::ipc::{IpcCtx, JobInspect};
 
 #[component]
@@ -14,6 +15,7 @@ pub fn Inspector(
     let detail = RwSignal::new(Option::<JobInspect>::None);
     let load_err = RwSignal::new(Option::<String>::None);
     let loading = RwSignal::new(false);
+    let access = use_access();
 
     Effect::new(move |_| {
         let id = selected.get();
@@ -99,10 +101,15 @@ pub fn Inspector(
                     view! { <div class="queue-drawer-loading">"Loading…"</div> }.into_any()
                 } else if let Some(d) = detail.get() {
                     let row = d.row.clone();
+                    // Withheld by the server, or on a queue this server hides:
+                    // never render whatever came back.
+                    let payload_hidden = d.payload_redacted || access.payload_hidden(&row.queue_name);
                     let payload_json = serde_json::to_string_pretty(&d.payload)
                         .unwrap_or_else(|_| "<unserializable>".into());
                     let history = d.error_history;
-                    let attempts_label = format!("{}/{}", row.attempts, row.max_attempts);
+                    let attempts_label = access
+                        .policy(&row.queue_name)
+                        .attempts_label(row.attempts, row.max_attempts);
                     let status_class = format!("queue-badge is-{}", row.status);
 
                     view! {
@@ -125,7 +132,13 @@ pub fn Inspector(
 
                             <section class="queue-drawer-section">
                                 <h4>"Payload"</h4>
-                                <pre class="queue-drawer-payload">{ payload_json }</pre>
+                                { if payload_hidden {
+                                    view! {
+                                        <p class="queue-drawer-payload-hidden">"Payload hidden by the server."</p>
+                                    }.into_any()
+                                } else {
+                                    view! { <pre class="queue-drawer-payload">{ payload_json }</pre> }.into_any()
+                                } }
                             </section>
 
                             <section class="queue-drawer-section">
@@ -153,11 +166,13 @@ pub fn Inspector(
                             </section>
                         </div>
 
-                        <footer class="queue-drawer-foot">
-                            <button class="queue-bulk-btn" on:click=on_retry>"Retry"</button>
-                            <button class="queue-bulk-btn" on:click=on_requeue>"Requeue"</button>
-                            <button class="queue-bulk-btn is-danger" on:click=on_delete>"Delete"</button>
-                        </footer>
+                        <Show when=move || !access.read_only()>
+                            <footer class="queue-drawer-foot">
+                                <button class="queue-bulk-btn" on:click=on_retry>"Retry"</button>
+                                <button class="queue-bulk-btn" on:click=on_requeue>"Requeue"</button>
+                                <button class="queue-bulk-btn is-danger" on:click=on_delete>"Delete"</button>
+                            </footer>
+                        </Show>
                     }.into_any()
                 } else {
                     view! { <div class="queue-drawer-empty">"No detail."</div> }.into_any()
