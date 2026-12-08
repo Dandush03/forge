@@ -9,13 +9,20 @@
 import { computed } from 'vue'
 
 import type { JobInspectDto } from '../api/generated'
+import { attemptsLabel, payloadHidden, useAccess } from './access'
 import { readHistory } from './jobs'
 
 const props = defineProps<{ detail: JobInspectDto }>()
 
 const emit = defineEmits<{ act: [what: 'retry' | 'requeue' | 'delete'] }>()
 
+const { caps, readOnly, policy } = useAccess()
 const row = computed(() => props.detail.row)
+/** Withheld by the server, or on a queue whose payloads it hides. */
+const hidden = computed(
+  () => props.detail.payload_redacted === true || payloadHidden(caps.value, props.detail.row.queue_name),
+)
+const attempts = computed(() => attemptsLabel(row.value, policy(row.value.queue_name)))
 const history = computed(() => readHistory(props.detail.error_history))
 const payload = computed(() => JSON.stringify(props.detail.payload, null, 2))
 
@@ -41,7 +48,7 @@ function at(value: string | null): string {
         <span :class="`queue-badge is-${row.status}`">{{ row.status }}</span>
       </dd>
       <dt>Attempts</dt>
-      <dd>{{ row.attempts }}/{{ row.max_attempts }}</dd>
+      <dd>{{ attempts }}</dd>
       <dt>Priority</dt>
       <dd>{{ row.priority }}</dd>
       <dt>Enqueued</dt>
@@ -62,7 +69,8 @@ function at(value: string | null): string {
 
     <section class="queue-drawer-section">
       <h4>Payload</h4>
-      <pre class="queue-drawer-payload">{{ payload }}</pre>
+      <p v-if="hidden" class="queue-drawer-payload-hidden">Payload hidden by the server.</p>
+      <pre v-else class="queue-drawer-payload">{{ payload }}</pre>
     </section>
 
     <section class="queue-drawer-section">
@@ -78,7 +86,7 @@ function at(value: string | null): string {
     </section>
   </div>
 
-  <footer class="queue-drawer-foot">
+  <footer v-if="!readOnly" class="queue-drawer-foot">
     <button class="queue-bulk-btn" type="button" @click="emit('act', 'retry')">Retry</button>
     <button class="queue-bulk-btn" type="button" @click="emit('act', 'requeue')">Requeue</button>
     <button class="queue-bulk-btn is-danger" type="button" @click="emit('act', 'delete')">

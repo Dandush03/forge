@@ -14,6 +14,7 @@
  */
 import { computed, ref, watch } from 'vue'
 
+import { searchHidden, useAccess } from './access'
 import { useConfirmer, useQueueClient } from './context'
 import JobRows from './JobRows.vue'
 import type { BulkAction } from './jobs'
@@ -33,6 +34,7 @@ const emit = defineEmits<{ inspect: [id: string]; change: [] }>()
 
 const client = useQueueClient()
 const confirmer = useConfirmer()
+const { caps, readOnly } = useAccess()
 const filters = ref(noFilters())
 const offset = ref(0)
 const selection = useSelection()
@@ -70,6 +72,22 @@ watch(
   () => filters.value.queue,
   async (queue) => {
     kinds.value = await client.kinds(queue === '' ? undefined : { queue_name: queue })
+  },
+  { immediate: true },
+)
+
+/**
+ * No payload search where the server hides payloads: it refuses the search (a
+ * search is a content oracle), so the box would only ever answer with an error.
+ * A half-typed search is dropped with it, or it would keep filtering unseen.
+ */
+const noSearch = computed(() => searchHidden(caps.value, filters.value.queue))
+watch(
+  noSearch,
+  (hidden) => {
+    if (hidden && filters.value.search !== '') {
+      filters.value.search = ''
+    }
   },
   { immediate: true },
 )
@@ -158,6 +176,7 @@ function askPurge(): void {
       >
       <button class="queue-jobs-clear" type="button" @click="clearFilters">Clear filters</button>
       <button
+        v-if="!readOnly"
         class="queue-jobs-purge"
         type="button"
         title="Delete every row matching the active status sub-tab (or done rows when All is selected)"
@@ -198,6 +217,7 @@ function askPurge(): void {
         <option v-for="kind in kinds" :key="kind" :value="kind">{{ kind }}</option>
       </select>
       <input
+        v-if="!noSearch"
         v-model="filters.search"
         class="queue-filter-search"
         type="search"
@@ -233,7 +253,7 @@ function askPurge(): void {
           Next →
         </button>
       </div>
-      <div class="queue-jobs-bulk" :class="{ active: selection.count() > 0 }">
+      <div v-if="!readOnly" class="queue-jobs-bulk" :class="{ active: selection.count() > 0 }">
         <span class="queue-jobs-selected">Selected {{ selection.count() }}</span>
         <button
           class="queue-bulk-btn"

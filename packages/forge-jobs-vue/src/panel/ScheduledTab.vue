@@ -9,6 +9,7 @@
  */
 import { computed, ref } from 'vue'
 
+import { useAccess } from './access'
 import { useQueueClient } from './context'
 import { absoluteMinute, firesIn } from './format'
 import { usePoll } from './usePoll'
@@ -19,6 +20,7 @@ const POLL_MS = 5000
 const emit = defineEmits<{ change: [] }>()
 
 const client = useQueueClient()
+const { readOnly } = useAccess()
 const actionError = ref<string | null>(null)
 /** Advanced each poll so "fires in" counts down while the tab is open. */
 const now = ref(Date.now())
@@ -77,7 +79,7 @@ async function runNow(id: string): Promise<void> {
           <th>Queue</th>
           <th>Scheduled for</th>
           <th>Fires in</th>
-          <th>Actions</th>
+          <th v-if="!readOnly">Actions</th>
         </tr>
       </thead>
       <tbody>
@@ -88,7 +90,7 @@ async function runNow(id: string): Promise<void> {
             {{ absoluteMinute(row.scheduled_at) }}
           </td>
           <td class="queue-scheduled-relative">{{ firesIn(row.scheduled_at, now) }}</td>
-          <td class="queue-scheduled-actions">
+          <td v-if="!readOnly" class="queue-scheduled-actions">
             <button
               class="queue-scheduled-run-now"
               type="button"

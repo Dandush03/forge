@@ -10,6 +10,7 @@
 import { computed, onBeforeUnmount, ref } from 'vue'
 
 import type { QueueOverviewDto } from '../api/generated'
+import { DEFAULT_POLICY, policyBadges, useAccess } from './access'
 import { useQueueClient } from './context'
 import {
   COUNT_CHIPS,
@@ -26,7 +27,36 @@ const props = defineProps<{ queue: QueueOverviewDto }>()
 const emit = defineEmits<{ change: [] }>()
 
 const client = useQueueClient()
+const { readOnly, configOwner } = useAccess()
 const actionError = ref<string | null>(null)
+
+// An older server sends no `policy` at all: the default one is what it runs.
+const policy = computed(() => props.queue.policy ?? DEFAULT_POLICY)
+const badges = computed(() => policyBadges(policy.value))
+/**
+ * Workers and backoff can be edited here: the server mounts the routes, and no
+ * service rewrites them at its next start. `paused` and retention are not
+ * rewritten, so only read-only hides those.
+ */
+const tunable = computed(() => !readOnly.value && configOwner.value === null)
+/**
+ * The count chips this queue's policy makes meaningful. A delete-on-success queue
+ * never keeps a `done` row, so its zero is not news; on a never-dead queue a
+ * `failed` row is one waiting for its next attempt.
+ */
+const chips = computed(() =>
+  COUNT_CHIPS.filter((chip) => !(chip.key === 'done' && policy.value.delete_on_success)).map(
+    (chip) => ({
+      ...chip,
+      label: chip.key === 'failed' && policy.value.never_dead ? 'awaiting retry' : chip.label,
+    }),
+  ),
+)
+const backoffLabel = computed(() =>
+  props.queue.backoff_enabled
+    ? `backoff ${props.queue.backoff_base_seconds}s → ${props.queue.backoff_max_seconds}s`
+    : 'backoff off',
+)
 
 /**
  * A one-second tick, for the throttle countdown.
@@ -40,8 +70,16 @@ const tick = setInterval(() => (now.value = Date.now()), 1000)
 onBeforeUnmount(() => clearInterval(tick))
 
 const liveWorkers = computed(() => props.queue.processes.length)
-const inFlight = computed(
-  () => props.queue.processes.filter((p) => p.current_job_id !== null).length,
+/**
+ * The larger of the heartbeats naming a job and the queue's `in_progress` count: a
+ * batched worker is one process row running many jobs, and its heartbeat names
+ * only one of them.
+ */
+const inFlight = computed(() =>
+  Math.max(
+    props.queue.processes.filter((p) => p.current_job_id !== null).length,
+    props.queue.counts.in_progress,
+  ),
 )
 const throttled = computed(() => throttleRemaining(props.queue.throttled_until, now.value))
 
@@ -116,6 +154,7 @@ function cleanupNow(): void {
     <header class="queue-card-head">
       <span :class="pulseClass(queue.paused, liveWorkers)" />
       <h3 class="queue-card-name">{{ queue.name }}</h3>
+      <span v-for="badge in badges" :key="badge" class="queue-policy-badge">{{ badge }}</span>
       <span class="queue-card-meta">
         workers {{ liveWorkers }}/{{ queue.max_workers }} · in-flight {{ inFlight }}
       </span>
@@ -127,7 +166,7 @@ function cleanupNow(): void {
         throttled · resuming in {{ throttled }}s
       </span>
       <div class="queue-card-controls">
-        <label class="queue-card-workers">
+        <label v-if="tunable" class="queue-card-workers">
           Workers
           <input
             type="number"
@@ -137,7 +176,9 @@ function cleanupNow(): void {
             @change="setWorkers"
           />
         </label>
+        <span v-else class="queue-card-workers">Workers {{ queue.max_workers }}</span>
         <button
+          v-if="!readOnly"
           class="queue-card-pause"
           type="button"
           :class="{ 'is-paused': queue.paused }"
@@ -155,7 +196,7 @@ function cleanupNow(): void {
 
     <ul class="queue-card-counts">
       <li
-        v-for="chip in COUNT_CHIPS"
+        v-for="chip in chips"
         :key="chip.key"
         class="queue-chip"
         :class="[`is-${chip.status}`, { 'is-zero': queue.counts[chip.key] === 0 }]"
@@ -181,63 +222,79 @@ function cleanupNow(): void {
     </details>
 
     <footer class="queue-card-foot">
-      <label class="queue-card-retain">
-        retain done (d)
-        <input
-          type="number"
-          :min="LIMITS.retainDone.min"
-          :max="LIMITS.retainDone.max"
-          :value="queue.retain_done_days"
-          @change="setRetention('done', $event)"
-        />
-      </label>
-      <label class="queue-card-retain">
-        retain dead (d)
-        <input
-          type="number"
-          :min="LIMITS.retainDead.min"
-          :max="LIMITS.retainDead.max"
-          :value="queue.retain_dead_days"
-          @change="setRetention('dead', $event)"
-        />
-      </label>
-      <label
-        class="queue-card-backoff-toggle"
-        title="When on, throttle re-queues use the per-queue exponential curve. Off keeps the legacy flat 60s delay."
-      >
-        <input
-          type="checkbox"
-          :checked="queue.backoff_enabled"
-          @change="setBackoff('enabled', $event)"
-        />
-        backoff
-      </label>
-      <label
-        class="queue-card-retain"
-        title="Initial throttle delay; doubles on each consecutive throttle."
-      >
-        base (s)
-        <input
-          type="number"
-          :min="LIMITS.backoffSecs.min"
-          :max="LIMITS.backoffSecs.max"
-          :value="queue.backoff_base_seconds"
-          :disabled="!queue.backoff_enabled"
-          @change="setBackoff('base', $event)"
-        />
-      </label>
-      <label class="queue-card-retain" title="Ceiling on the exponential curve.">
-        max (s)
-        <input
-          type="number"
-          :min="LIMITS.backoffSecs.min"
-          :max="LIMITS.backoffSecs.max"
-          :value="queue.backoff_max_seconds"
-          :disabled="!queue.backoff_enabled"
-          @change="setBackoff('max', $event)"
-        />
-      </label>
+      <!-- A never-dead queue keeps every undelivered row whatever its age: no retention applies. -->
+      <template v-if="!policy.never_dead">
+        <template v-if="!readOnly">
+          <label class="queue-card-retain">
+            retain done (d)
+            <input
+              type="number"
+              :min="LIMITS.retainDone.min"
+              :max="LIMITS.retainDone.max"
+              :value="queue.retain_done_days"
+              @change="setRetention('done', $event)"
+            />
+          </label>
+          <label class="queue-card-retain">
+            retain dead (d)
+            <input
+              type="number"
+              :min="LIMITS.retainDead.min"
+              :max="LIMITS.retainDead.max"
+              :value="queue.retain_dead_days"
+              @change="setRetention('dead', $event)"
+            />
+          </label>
+        </template>
+        <template v-else>
+          <span class="queue-card-retain">retain done {{ queue.retain_done_days }}d</span>
+          <span class="queue-card-retain">retain dead {{ queue.retain_dead_days }}d</span>
+        </template>
+      </template>
+      <template v-if="tunable">
+        <label
+          class="queue-card-backoff-toggle"
+          title="When on, throttle re-queues use the per-queue exponential curve. Off keeps the legacy flat 60s delay."
+        >
+          <input
+            type="checkbox"
+            :checked="queue.backoff_enabled"
+            @change="setBackoff('enabled', $event)"
+          />
+          backoff
+        </label>
+        <label
+          class="queue-card-retain"
+          title="Initial throttle delay; doubles on each consecutive throttle."
+        >
+          base (s)
+          <input
+            type="number"
+            :min="LIMITS.backoffSecs.min"
+            :max="LIMITS.backoffSecs.max"
+            :value="queue.backoff_base_seconds"
+            :disabled="!queue.backoff_enabled"
+            @change="setBackoff('base', $event)"
+          />
+        </label>
+        <label class="queue-card-retain" title="Ceiling on the exponential curve.">
+          max (s)
+          <input
+            type="number"
+            :min="LIMITS.backoffSecs.min"
+            :max="LIMITS.backoffSecs.max"
+            :value="queue.backoff_max_seconds"
+            :disabled="!queue.backoff_enabled"
+            @change="setBackoff('max', $event)"
+          />
+        </label>
+      </template>
+      <span v-else class="queue-card-retain">{{ backoffLabel }}</span>
+      <span v-if="configOwner !== null" class="queue-card-owned">
+        set by {{ configOwner }} at start
+      </span>
       <button
+        v-if="!readOnly"
         class="queue-card-cleanup"
         type="button"
         title="Apply retention now across all queues (next auto-tick runs every 5 min)"

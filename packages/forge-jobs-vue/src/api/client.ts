@@ -16,6 +16,7 @@
  * exception and fails if any *other* route goes unbound.
  */
 import type {
+  CapabilitiesDto,
   CleanupReportDto,
   CronScheduleDto,
   CronSetDedupeRequest,
@@ -50,7 +51,22 @@ import type {
   WorkersOverviewDto,
 } from './generated'
 import type { QueryParams, QueueTransport } from './transport'
-import { segment } from './transport'
+import { QueueError, segment } from './transport'
+
+/**
+ * What a server older than `GET /capabilities` offers: every route, every payload.
+ *
+ * Such a server answers that route `404`, and {@link QueueClient.capabilities}
+ * resolves to this rather than failing — the panel then behaves exactly as it did
+ * before the route existed.
+ */
+export const FULL_ACCESS: CapabilitiesDto = Object.freeze({
+  read_only: false,
+  payloads: 'full',
+  payload_hidden_queues: [],
+  policies_known: false,
+  config_owner: null,
+}) as CapabilitiesDto
 
 /** The queue, as the panel sees it. */
 export interface QueueClient {
@@ -59,6 +75,11 @@ export interface QueueClient {
   health(): Promise<string>
   /** Which backend is serving, and what it knows about itself. */
   storageInfo(): Promise<StorageInfoDto>
+  /**
+   * What this server lets the panel do and show: read-only, hidden payloads, who
+   * owns the queues' settings. {@link FULL_ACCESS} from a server that predates it.
+   */
+  capabilities(): Promise<CapabilitiesDto>
 
   // ── reads ──────────────────────────────────────────────────────────────
   /** Every queue's snapshot — the Overview cards. */
@@ -99,7 +120,7 @@ export interface QueueClient {
   retry(body: IdsRequest): Promise<number>
   /** Retry everything failed. */
   retryAllFailed(): Promise<number>
-  /** Retry everything in a status. */
+  /** Retry everything in a status, on one queue when `queue_name` is set. */
   retryAllByStatus(body: StatusRequest): Promise<number>
   /** Put these jobs back on the queue. */
   requeue(body: IdsRequest): Promise<number>
@@ -141,6 +162,13 @@ export function createQueueClient(transport: QueueTransport): QueueClient {
   return {
     health: () => transport.get('/health'),
     storageInfo: () => transport.get('/storage/info'),
+    capabilities: () =>
+      transport.get<CapabilitiesDto>('/capabilities').catch((cause: unknown) => {
+        if (cause instanceof QueueError && cause.status === 404) {
+          return { ...FULL_ACCESS, payload_hidden_queues: [] }
+        }
+        throw cause
+      }),
 
     queueOverview: () => transport.get('/queue/overview'),
     processes: (query) => transport.get('/queue/processes', q(query)),
