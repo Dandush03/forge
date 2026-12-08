@@ -155,6 +155,97 @@ pub(super) async fn metrics_loop(storage: Storage, host_id: String, shutdown: Ca
     }
 }
 
+/// How often each process writes its closed minutes of aggregate metrics.
+///
+/// See [`flush_aggregate_metrics`]. A minute is written once, at the first tick after it closes, so the
+/// panel lags by at most a minute and this tick.
+pub const AGGREGATE_FLUSH_TICK: Duration = Duration::from_secs(15);
+
+/// Merge this process's aggregate metrics into `metric_bucket`.
+///
+/// Drains the delete-on-success queues' aggregates
+/// ([`crate::JobQueue::drain_aggregate_metrics`]) and writes them with
+/// merge semantics ([`crate::JobQueue::add_metric_buckets`]). Only minutes
+/// that have ended are written, unless `final_flush` is set (shutdown),
+/// which writes the current one too. Returns the number of rows merged.
+///
+/// Runs on every process, not behind the metrics lease: each process
+/// contributes its own share of a minute, and the merge adds them up. The
+/// [`crate::QueueRuntime`] runs it every [`AGGREGATE_FLUSH_TICK`] and once
+/// more on shutdown; a storage handle used without a runtime (an ingress
+/// that only enqueues) runs it with [`spawn_aggregate_flush`].
+///
+/// # Errors
+///
+/// Surfaces the storage error of the write. The drained rows are then
+/// lost, as a failed event flush loses timeline rows.
+pub async fn flush_aggregate_metrics(storage: &Storage, final_flush: bool) -> Result<usize> {
+    let closed_before = (!final_flush).then(Utc::now);
+    let rows = storage.jobs.drain_aggregate_metrics(closed_before);
+    if rows.is_empty() {
+        return Ok(0);
+    }
+    storage.jobs.add_metric_buckets(&rows).await?;
+    Ok(rows.len())
+}
+
+/// The aggregate flush loop: [`flush_aggregate_metrics`] every
+/// [`AGGREGATE_FLUSH_TICK`], and a final flush when `shutdown` fires.
+pub(super) async fn aggregate_flush_loop(storage: Storage, shutdown: CancellationToken) {
+    let mut tick = tokio::time::interval(AGGREGATE_FLUSH_TICK);
+    tick.tick().await;
+    loop {
+        tokio::select! {
+            biased;
+            () = shutdown.cancelled() => {
+                if let Err(e) = flush_aggregate_metrics(&storage, true).await {
+                    tracing::warn!(?e, "aggregate metrics: final flush failed");
+                }
+                return;
+            }
+            _ = tick.tick() => {
+                if let Err(e) = flush_aggregate_metrics(&storage, false).await {
+                    tracing::warn!(?e, "aggregate metrics: flush failed");
+                }
+            }
+        }
+    }
+}
+
+/// A running aggregate flush, from [`spawn_aggregate_flush`].
+///
+/// For a storage handle without a [`crate::QueueRuntime`]. Call
+/// [`Self::shutdown`] after the last enqueue so the current minute is
+/// written too; dropping the handle leaves the task running.
+#[derive(Debug)]
+#[must_use = "call shutdown() after the last enqueue, or the current minute is never written"]
+pub struct AggregateFlush {
+    shutdown: CancellationToken,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl AggregateFlush {
+    /// Stop the loop and wait for its final flush, which writes every
+    /// minute still held, the current one included.
+    pub async fn shutdown(self) {
+        self.shutdown.cancel();
+        if let Err(e) = self.task.await {
+            tracing::warn!(?e, "aggregate metrics: flush task ended abnormally");
+        }
+    }
+}
+
+/// Spawn the aggregate flush for `storage` on the current Tokio runtime.
+///
+/// It is what a [`crate::QueueRuntime`] runs for its own storage, for a handle
+/// that has none (for example a separate ingress pool that only enqueues
+/// into delete-on-success queues, whose `agg_enqueued` counts it holds).
+pub fn spawn_aggregate_flush(storage: Storage) -> AggregateFlush {
+    let shutdown = CancellationToken::new();
+    let task = tokio::spawn(aggregate_flush_loop(storage, shutdown.clone()));
+    AggregateFlush { shutdown, task }
+}
+
 /// Roll the last 3 closed minutes into `metric_bucket`. Returns the
 /// number of rows upserted. Exposed so tests and ops tooling can
 /// trigger a roll directly.

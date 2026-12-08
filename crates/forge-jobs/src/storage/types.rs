@@ -644,6 +644,42 @@ pub mod metric {
     /// of auto-checkpoint — a real "DB is hot" signal on the embedded
     /// backend that doesn't have a server-side connection model.
     pub const DB_WAL_BYTES: &str = "db_wal_bytes";
+
+    // ── aggregate metrics of delete-on-success queues ───────────────
+    //
+    // A queue with `QueuePolicy::delete_on_success` keeps no per-job
+    // history for the roller to read, so its processes accumulate these
+    // per minute in memory and *merge* them into `metric_bucket`
+    // (`JobQueue::add_metric_buckets`). The roller never writes these
+    // names, so the two writers never overwrite each other. See the
+    // `aggregate` module docs for the latency threshold.
+
+    /// Jobs enqueued on a delete-on-success queue (count).
+    pub const AGG_ENQUEUED: &str = "agg_enqueued";
+    /// Jobs of a delete-on-success queue that succeeded and were deleted
+    /// (count).
+    pub const AGG_COMPLETED: &str = "agg_completed";
+    /// Jobs of a delete-on-success queue that became `dead` (count).
+    pub const AGG_FAILED: &str = "agg_failed";
+    /// Failed attempts of a delete-on-success queue rescheduled for
+    /// another attempt, throttles included (count).
+    pub const AGG_RETRIED: &str = "agg_retried";
+    /// Processing latency of delete-on-success deliveries, claim→delete
+    /// (ms; percentiles set; only from contributions of at least
+    /// `AGGREGATE_LATENCY_MIN_SAMPLES` deliveries).
+    pub const AGG_PROC_MS: &str = "agg_proc_ms";
+    /// Total latency of delete-on-success deliveries, enqueue→delete (ms;
+    /// same threshold as [`AGG_PROC_MS`]).
+    pub const AGG_TOTAL_MS: &str = "agg_total_ms";
+    /// Every aggregate metric name.
+    pub const AGGREGATE: &[&str] = &[
+        AGG_ENQUEUED,
+        AGG_COMPLETED,
+        AGG_FAILED,
+        AGG_RETRIED,
+        AGG_PROC_MS,
+        AGG_TOTAL_MS,
+    ];
 }
 
 /// Sentinel `queue` value for a process-wide (not per-queue) metric —

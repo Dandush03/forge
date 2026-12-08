@@ -534,6 +534,61 @@ impl JobQueue for SqliteStorage {
         Ok(())
     }
 
+    async fn add_metric_buckets(&self, rows: &[MetricBucket]) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let _t = OpTimer::write(&self.db_recorder);
+        // One transaction; `coalesce` merges repeated keys first. The SET
+        // expressions read the stored row as `metric_bucket` (pre-update
+        // values) and the new contribution as `excluded`. SQLite's
+        // two-argument max() returns NULL on a NULL, hence the COALESCEs.
+        let rows = super::super::aggregate::coalesce(rows);
+        let mut tx = self.write_pool.begin().await.map_err(map_sqlx_err)?;
+        for row in &rows {
+            sqlx::query(
+                "INSERT INTO metric_bucket
+                     (queue, metric, bucket_start, count, sum, p50, p95, p99, max)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 ON CONFLICT(queue, metric, bucket_start) DO UPDATE SET
+                     count = metric_bucket.count + excluded.count,
+                     sum   = metric_bucket.sum + excluded.sum,
+                     p50   = CASE
+                                 WHEN metric_bucket.p50 IS NULL THEN excluded.p50
+                                 WHEN excluded.p50 IS NULL THEN metric_bucket.p50
+                                 WHEN metric_bucket.count + excluded.count <= 0
+                                     THEN metric_bucket.p50
+                                 ELSE (metric_bucket.p50 * metric_bucket.count
+                                       + excluded.p50 * excluded.count)
+                                      / (metric_bucket.count + excluded.count)
+                             END,
+                     p95   = max(COALESCE(metric_bucket.p95, excluded.p95),
+                                 COALESCE(excluded.p95, metric_bucket.p95)),
+                     p99   = max(COALESCE(metric_bucket.p99, excluded.p99),
+                                 COALESCE(excluded.p99, metric_bucket.p99)),
+                     max   = max(metric_bucket.max, excluded.max)",
+            )
+            .bind(&row.queue)
+            .bind(&row.metric)
+            .bind(iso(row.bucket_start))
+            .bind(row.count)
+            .bind(row.sum)
+            .bind(row.p50)
+            .bind(row.p95)
+            .bind(row.p99)
+            .bind(row.max)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+        }
+        tx.commit().await.map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
+    fn drain_aggregate_metrics(&self, closed_before: Option<DateTime<Utc>>) -> Vec<MetricBucket> {
+        self.events.aggregate().drain(closed_before)
+    }
+
     async fn metric_buckets(
         &self,
         queue: Option<&str>,
@@ -1139,7 +1194,10 @@ impl SqliteStorage {
     async fn finalize_delete(&self, job_id: &JobId, owner: Option<&str>, now: &str) -> Result<()> {
         let mut tx = self.write_pool.begin().await.map_err(map_sqlx_err)?;
         let guard = owner.map_or("", |_| " AND process_id = ?2 AND status = 'in_progress'");
-        let sql = format!("DELETE FROM sync_queue WHERE id = ?1{guard} RETURNING queue_name");
+        let sql = format!(
+            "DELETE FROM sync_queue WHERE id = ?1{guard} \
+             RETURNING queue_name, enqueued_at, started_at"
+        );
         let mut q = sqlx::query(&sql).bind(job_id.as_str());
         if let Some(pid) = owner {
             q = q.bind(pid);
@@ -1147,19 +1205,33 @@ impl SqliteStorage {
         let row = q.fetch_optional(&mut *tx).await.map_err(map_sqlx_err)?;
         let deleted = if let Some(r) = row {
             let queue_name: String = r.try_get("queue_name").map_err(map_sqlx_err)?;
+            let enqueued_at: String = r.try_get("enqueued_at").map_err(map_sqlx_err)?;
+            let started_at: Option<String> = r.try_get("started_at").map_err(map_sqlx_err)?;
             sqlx::query("DELETE FROM queue_event WHERE job_id = ?1")
                 .bind(job_id.as_str())
                 .execute(&mut *tx)
                 .await
                 .map_err(map_sqlx_err)?;
             clear_queue_cooldown(&mut *tx, &queue_name, now).await?;
-            true
+            Some((
+                queue_name,
+                parse_dt(&enqueued_at)?,
+                started_at.as_deref().map(parse_dt).transpose()?,
+            ))
         } else {
-            false
+            None
         };
         tx.commit().await.map_err(map_sqlx_err)?;
-        if deleted {
+        if let Some((queue, enqueued_at, started_at)) = deleted {
             self.events.discard_job(job_id.as_str());
+            if self.policies.get(&queue).deletes_on_success() {
+                self.events.aggregate().record_delivered([(
+                    queue.as_str(),
+                    parse_dt(now)?,
+                    enqueued_at,
+                    started_at,
+                )]);
+            }
         }
         Ok(())
     }

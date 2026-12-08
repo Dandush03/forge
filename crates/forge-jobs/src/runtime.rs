@@ -34,7 +34,10 @@ pub use cmd_exec::{CMD_EXEC_KIND, CmdExecHandler, CmdExecPayload};
 pub use cron::{CRON_TICK, CronTickReport, cron_tick_once, ensure_schedules};
 pub use demo::{NOOP_ECHO_KIND, NoopEcho};
 pub use handler::{HandlerRegistry, JobCtx, JobHandler, JobOutcome};
-pub use metrics::{METRICS_BUCKET_SECS, METRICS_TICK, metrics_roll_once};
+pub use metrics::{
+    AGGREGATE_FLUSH_TICK, AggregateFlush, METRICS_BUCKET_SECS, METRICS_TICK,
+    flush_aggregate_metrics, metrics_roll_once, spawn_aggregate_flush,
+};
 pub use rate_limit::{
     AcquireOutcome, DEFAULT_RATE_LIMIT_SCOPES, RateLimiter, ensure_default_rate_limits,
 };
@@ -531,10 +534,7 @@ impl QueueRuntime {
             self.host_id.clone(),
             shutdown.clone(),
         ));
-        // Timeline-event flush: drain this replica's in-process event
-        // buffer and batch-insert into queue_event. Not lease-gated —
-        // every replica flushes the events its own workers produced.
-        join_set.spawn(event_flush_loop(self.storage.clone(), shutdown.clone()));
+        spawn_flush_loops(&mut join_set, &self.storage, &shutdown);
 
         Ok(QueueHandle {
             shutdown,
@@ -547,6 +547,21 @@ impl QueueRuntime {
             rate_limit: self.rate_limit,
         })
     }
+}
+
+/// The per-replica flushes of this process's in-memory observability, not
+/// lease-gated: every replica writes what its own workers produced.
+///
+/// - Timeline events: drain the event buffer and batch-insert into
+///   `queue_event`.
+/// - Aggregate metrics of delete-on-success queues: merge this replica's
+///   share of each closed minute into `metric_bucket`.
+fn spawn_flush_loops(join_set: &mut JoinSet<()>, storage: &Storage, shutdown: &CancellationToken) {
+    join_set.spawn(event_flush_loop(storage.clone(), shutdown.clone()));
+    join_set.spawn(metrics::aggregate_flush_loop(
+        storage.clone(),
+        shutdown.clone(),
+    ));
 }
 
 // ────────────────────────────────────────────────────────────────────
@@ -650,6 +665,11 @@ impl QueueHandle {
         // land. Best-effort: chart data, never job state.
         if let Err(e) = self.storage.jobs.flush_event_buffer().await {
             tracing::warn!(?e, host_id = %self.host_id, "event flush on shutdown failed");
+        }
+        // Same for the aggregate metrics: the deliveries finalized during
+        // the drain, current minute included.
+        if let Err(e) = metrics::flush_aggregate_metrics(&self.storage, true).await {
+            tracing::warn!(?e, host_id = %self.host_id, "aggregate flush on shutdown failed");
         }
         if let Err(e) = self.storage.procs.delete_for_host(&self.host_id).await {
             tracing::warn!(?e, host_id = %self.host_id, "delete_for_host on shutdown failed");

@@ -1691,3 +1691,248 @@ async fn two_batched_processes_deliver_each_job_once_and_respect_a_pause() {
         assert!(b.storage.get_job(id).await.unwrap().is_none(), "deleted");
     }
 }
+
+// ── Aggregate metrics of delete-on-success queues ─────────────────────
+
+#[allow(
+    clippy::float_cmp,
+    clippy::cast_precision_loss,
+    reason = "the compared f64 values are exact small integers"
+)]
+mod aggregate {
+    use super::*;
+    use forge_jobs::{
+        AGGREGATE_LATENCY_MIN_SAMPLES, MetricBucket, flush_aggregate_metrics, metric,
+        metrics_roll_once,
+    };
+
+    /// Wait (at most ~6 s) until a minute boundary is not about to fall in
+    /// the middle of the next few operations.
+    async fn away_from_minute_edge() {
+        for _ in 0..12 {
+            if Utc::now().timestamp().rem_euclid(60) < 50 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+
+    const fn relay() -> QueuePolicy {
+        QueuePolicy::new().delete_on_success().never_dead()
+    }
+
+    /// Enqueue, claim and delete-on-success `n` jobs on `queue`, one by one
+    /// or (`batch`) through the batched claim and finalize.
+    async fn deliver_n(s: &PostgresStorage, queue: &'static str, n: usize, batch: bool) {
+        let mut ids = Vec::new();
+        for _ in 0..n {
+            ids.push(
+                s.enqueue(EnqueueRequest::new("k", json!({ "secret": "x" })).on_queue(queue))
+                    .await
+                    .unwrap()
+                    .id()
+                    .clone(),
+            );
+        }
+        if batch {
+            let claimed = s.claim_batch(queue, "w-0", n).await.unwrap();
+            assert_eq!(claimed.len(), n);
+            s.finalize_delete_batch(&ids, "w-0").await.unwrap();
+        } else {
+            for id in &ids {
+                let claimed = s.claim_next(queue, "w-0").await.unwrap().expect("claim");
+                assert_eq!(&claimed.id, id);
+                s.finalize(id, Some("w-0"), FinalizeOutcome::DoneAndDelete)
+                    .await
+                    .unwrap();
+            }
+        }
+    }
+
+    async fn agg_rows(s: &PostgresStorage, queue: &str) -> Vec<MetricBucket> {
+        let now = Utc::now();
+        s.metric_buckets(
+            Some(queue),
+            metric::AGGREGATE,
+            now - chrono::Duration::hours(1),
+            now + chrono::Duration::hours(1),
+        )
+        .await
+        .unwrap()
+    }
+
+    fn total(rows: &[MetricBucket], name: &str) -> i64 {
+        rows.iter()
+            .filter(|r| r.metric == name)
+            .map(|r| r.count)
+            .sum()
+    }
+
+    fn row(
+        name: &str,
+        at: chrono::DateTime<Utc>,
+        count: i64,
+        p: Option<(f64, f64)>,
+    ) -> MetricBucket {
+        MetricBucket {
+            queue: "relay".into(),
+            metric: name.into(),
+            bucket_start: at,
+            count,
+            sum: p.map_or(count as f64, |(p50, _)| p50 * count as f64),
+            p50: p.map(|(p50, _)| p50),
+            p95: p.map(|(_, p99)| p99),
+            p99: p.map(|(_, p99)| p99),
+            max: p.map_or(count as f64, |(_, p99)| p99),
+        }
+    }
+
+    #[tokio::test]
+    async fn add_metric_buckets_merges_instead_of_overwriting() {
+        let b = bootstrap().await;
+        let at =
+            chrono::DateTime::from_timestamp(Utc::now().timestamp() / 60 * 60 - 300, 0).unwrap();
+        b.storage
+            .add_metric_buckets(&[
+                row(metric::AGG_COMPLETED, at, 3, None),
+                row(metric::AGG_TOTAL_MS, at, 5, Some((100.0, 200.0))),
+            ])
+            .await
+            .unwrap();
+        // Another process's contribution, with a key repeated in one call
+        // (one statement must not touch a row twice).
+        b.storage
+            .add_metric_buckets(&[
+                row(metric::AGG_COMPLETED, at, 2, None),
+                row(metric::AGG_COMPLETED, at, 1, None),
+                row(metric::AGG_TOTAL_MS, at, 15, Some((200.0, 150.0))),
+            ])
+            .await
+            .unwrap();
+        let rows = agg_rows(&b.storage, "relay").await;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(total(&rows, metric::AGG_COMPLETED), 6, "3 + 2 + 1");
+        let lat = rows
+            .iter()
+            .find(|r| r.metric == metric::AGG_TOTAL_MS)
+            .unwrap();
+        assert_eq!(lat.count, 20);
+        assert_eq!(lat.p50, Some(175.0), "count-weighted p50");
+        assert_eq!(lat.p95, Some(200.0), "worst p95");
+        assert_eq!(lat.p99, Some(200.0), "worst p99");
+        assert_eq!(lat.max, 200.0, "greatest max");
+        assert_eq!(lat.sum, 3500.0, "sums add");
+    }
+
+    #[tokio::test]
+    async fn delete_on_success_records_counts_and_thresholded_latency() {
+        let b = bootstrap().await;
+        for q in ["r4", "r5", "r5b"] {
+            b.storage.set_queue_policy(q, relay()).unwrap();
+        }
+        let below = usize::try_from(AGGREGATE_LATENCY_MIN_SAMPLES - 1).unwrap();
+        let at = usize::try_from(AGGREGATE_LATENCY_MIN_SAMPLES).unwrap();
+        away_from_minute_edge().await;
+        deliver_n(&b.storage, "r4", below, false).await;
+        deliver_n(&b.storage, "r5", at, false).await;
+        deliver_n(&b.storage, "r5b", at, true).await;
+        let storage = Storage::from_one(b.storage.clone());
+        flush_aggregate_metrics(&storage, true).await.unwrap();
+
+        let r4 = agg_rows(&b.storage, "r4").await;
+        assert_eq!(total(&r4, metric::AGG_ENQUEUED), 4);
+        assert_eq!(total(&r4, metric::AGG_COMPLETED), 4);
+        assert!(
+            r4.iter()
+                .all(|r| r.metric != metric::AGG_PROC_MS && r.metric != metric::AGG_TOTAL_MS),
+            "four deliveries: counts only, no latency rows"
+        );
+        for q in ["r5", "r5b"] {
+            let r5 = agg_rows(&b.storage, q).await;
+            assert_eq!(total(&r5, metric::AGG_COMPLETED), 5, "{q}");
+            assert_eq!(total(&r5, metric::AGG_PROC_MS), 5, "{q}: latency written");
+            assert_eq!(total(&r5, metric::AGG_TOTAL_MS), 5, "{q}");
+            assert!(
+                r5.iter()
+                    .filter(|r| r.metric == metric::AGG_PROC_MS)
+                    .all(|r| r.p50.is_some() && r.p95.is_some() && r.p99.is_some())
+            );
+        }
+        assert!(
+            recent_events(&b.storage).await.is_empty(),
+            "no queue_event rows"
+        );
+        assert!(
+            flush_aggregate_metrics(&storage, true).await.unwrap() == 0,
+            "a drained minute is not written twice"
+        );
+    }
+
+    #[tokio::test]
+    async fn two_processes_merge_into_one_bucket() {
+        let b = bootstrap().await;
+        let pod_b = Arc::new(PostgresStorage::open(&b.url, 4).await.unwrap());
+        for s in [&b.storage, &pod_b] {
+            s.set_queue_policy("relay", relay()).unwrap();
+        }
+        away_from_minute_edge().await;
+        // 3 + 3: each contribution is under the threshold, so the merged
+        // minute has a count of 6 and no latency row at all.
+        deliver_n(&b.storage, "relay", 3, false).await;
+        deliver_n(&pod_b, "relay", 3, false).await;
+        for s in [&b.storage, &pod_b] {
+            flush_aggregate_metrics(&Storage::from_one(s.clone()), true)
+                .await
+                .unwrap();
+        }
+        let rows = agg_rows(&b.storage, "relay").await;
+        assert_eq!(total(&rows, metric::AGG_COMPLETED), 6);
+        assert_eq!(total(&rows, metric::AGG_ENQUEUED), 6);
+        assert_eq!(total(&rows, metric::AGG_TOTAL_MS), 0, "3 + 3 → no latency");
+
+        // 5 + 5 in the same minute: both contributions qualify and merge.
+        away_from_minute_edge().await;
+        deliver_n(&b.storage, "relay", 5, false).await;
+        deliver_n(&pod_b, "relay", 5, true).await;
+        for s in [&b.storage, &pod_b] {
+            flush_aggregate_metrics(&Storage::from_one(s.clone()), true)
+                .await
+                .unwrap();
+        }
+        let rows = agg_rows(&b.storage, "relay").await;
+        assert_eq!(total(&rows, metric::AGG_COMPLETED), 16);
+        assert_eq!(total(&rows, metric::AGG_TOTAL_MS), 10, "5 + 5 merged");
+    }
+
+    #[tokio::test]
+    async fn default_queues_get_no_aggregate_rows() {
+        let b = bootstrap().await;
+        b.storage.ensure_queue("gh", 1).await.unwrap();
+        let id = enqueue_claim(&b.storage, "gh", EnqueueRequest::new("k", json!({})), "w-0").await;
+        b.storage
+            .finalize(&id, Some("w-0"), FinalizeOutcome::Done)
+            .await
+            .unwrap();
+        b.storage.flush_event_buffer().await.unwrap();
+        let storage = Storage::from_one(b.storage.clone());
+        assert_eq!(flush_aggregate_metrics(&storage, true).await.unwrap(), 0);
+        metrics_roll_once(&storage, Utc::now() + chrono::Duration::minutes(2))
+            .await
+            .unwrap();
+        assert!(agg_rows(&b.storage, "gh").await.is_empty());
+        let now = Utc::now();
+        let rolled = b
+            .storage
+            .metric_buckets(
+                Some("gh"),
+                &[metric::COMPLETED, metric::ENQUEUED, metric::PROC_MS],
+                now - chrono::Duration::hours(1),
+                now + chrono::Duration::hours(1),
+            )
+            .await
+            .unwrap();
+        assert_eq!(total(&rolled, metric::COMPLETED), 1, "the roller as before");
+        assert_eq!(total(&rolled, metric::ENQUEUED), 1);
+        assert_eq!(total(&rolled, metric::PROC_MS), 1);
+    }
+}

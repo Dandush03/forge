@@ -25,6 +25,7 @@ use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Utc};
 
+use super::aggregate::AggregateMetrics;
 use super::policy::QueuePolicies;
 
 /// Hard cap on buffered events between flushes. Past this, `push`
@@ -78,7 +79,9 @@ impl EventRecord {
 ///
 /// Events of a queue whose policy deletes jobs on success
 /// ([`crate::QueuePolicy::delete_on_success`]) are never buffered: such a
-/// queue keeps no per-job history.
+/// queue keeps no per-job history. They are counted instead, per queue and
+/// minute, in the buffer's [`AggregateMetrics`] (see the `aggregate`
+/// module).
 #[derive(Debug, Default)]
 pub(super) struct EventBuffer {
     events: Mutex<Vec<EventRecord>>,
@@ -88,6 +91,9 @@ pub(super) struct EventBuffer {
     dropped: AtomicU64,
     /// The owning adapter's queue policies, consulted on every push.
     policies: Arc<QueuePolicies>,
+    /// Per-minute counts and latencies of the delete-on-success queues,
+    /// whose events are counted here instead of buffered.
+    aggregate: AggregateMetrics,
 }
 
 impl EventBuffer {
@@ -104,6 +110,11 @@ impl EventBuffer {
         !self.policies.get(&ev.queue_name).deletes_on_success()
     }
 
+    /// The aggregate metrics of this adapter's delete-on-success queues.
+    pub(super) const fn aggregate(&self) -> &AggregateMetrics {
+        &self.aggregate
+    }
+
     /// Drop every still-buffered event of `job_id` — used when the job row
     /// itself is deleted on success, so a pre-policy event can't be flushed
     /// after its job is gone.
@@ -117,6 +128,8 @@ impl EventBuffer {
     /// cap, increments the drop counter and discards the event.
     pub(super) fn push(&self, ev: EventRecord) {
         if !self.keeps(&ev) {
+            self.aggregate
+                .record_event(&ev.queue_name, ev.at, ev.event_type);
             return;
         }
         if let Ok(mut g) = self.events.lock() {
@@ -129,9 +142,22 @@ impl EventBuffer {
     }
 
     /// Append several events at once (e.g. a committed `enqueue_bulk`).
+    /// Events of delete-on-success queues are counted in the aggregate
+    /// instead, under one lock for the whole list.
     pub(super) fn push_all(&self, evs: impl IntoIterator<Item = EventRecord>) {
+        let (kept, counted): (Vec<_>, Vec<_>) = evs.into_iter().partition(|ev| self.keeps(ev));
+        if !counted.is_empty() {
+            self.aggregate.record_events(
+                counted
+                    .iter()
+                    .map(|ev| (ev.queue_name.as_str(), ev.at, ev.event_type)),
+            );
+        }
+        if kept.is_empty() {
+            return;
+        }
         if let Ok(mut g) = self.events.lock() {
-            for ev in evs.into_iter().filter(|ev| self.keeps(ev)) {
+            for ev in kept {
                 if g.len() < MAX_BUFFERED_EVENTS {
                     g.push(ev);
                 } else {
@@ -192,6 +218,13 @@ mod tests {
         let (drained, _) = buf.drain();
         assert_eq!(drained.len(), 1, "only the default queue's event is kept");
         assert_eq!(drained[0].queue_name, "other");
+        // The skipped `enqueued` is counted in the aggregate instead (the
+        // `started` is not an aggregate metric).
+        let rows = buf.aggregate().drain(None);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].queue, "q");
+        assert_eq!(rows[0].metric, super::super::types::metric::AGG_ENQUEUED);
+        assert_eq!(rows[0].count, 1);
     }
 
     #[test]

@@ -32,6 +32,8 @@
 // as module-local API documentation instead of forcing every item to
 // be `pub(crate)`. Same pattern as `forge_charts` / `forge_jobs_ui`.
 #[allow(unreachable_pub)]
+pub(crate) mod aggregate;
+#[allow(unreachable_pub)]
 pub(crate) mod database_config;
 #[allow(unreachable_pub)]
 pub(crate) mod db_timing;
@@ -52,6 +54,7 @@ pub(crate) mod sqlite;
 #[allow(unreachable_pub)]
 pub(crate) mod types;
 
+pub use aggregate::{AGGREGATE_LATENCY_MIN_SAMPLES, merge_metric_bucket};
 pub use paths::{PathsError, QueuePaths};
 pub use policy::QueuePolicy;
 pub(crate) use retry::with_transient_retry;
@@ -396,6 +399,60 @@ pub trait JobQueue: Send + Sync + std::fmt::Debug {
     /// a re-run overwrites rather than double-counts. No-op on an empty
     /// slice. See `docs/adr/0009-metrics-rollup.md`.
     async fn upsert_metric_buckets(&self, rows: &[MetricBucket]) -> Result<()>;
+
+    /// Merge rollup rows into `metric_bucket` (keyed on `(queue, metric,
+    /// bucket_start)`), adding to what is there rather than overwriting it:
+    /// `count` and `sum` add up, `max`, `p95` and `p99` keep the larger,
+    /// and `p50` becomes the count-weighted mean of the two
+    /// ([`merge_metric_bucket`]; the same conventions the readers use to
+    /// coarsen buckets). Rows repeating a key within `rows` are merged
+    /// first. No-op on an empty slice.
+    ///
+    /// Written by the aggregate flush of delete-on-success queues, where
+    /// every process contributes its own share of a minute. Never use it
+    /// for the roller's names: a re-roll would then double-count.
+    ///
+    /// The default implementation reads each row back and upserts the
+    /// merge ([`Self::metric_buckets`] + [`Self::upsert_metric_buckets`]),
+    /// which is not atomic against a concurrent writer; the bundled
+    /// adapters override it with one atomic statement.
+    async fn add_metric_buckets(&self, rows: &[MetricBucket]) -> Result<()> {
+        let mut merged = aggregate::coalesce(rows);
+        for row in &mut merged {
+            let existing = self
+                .metric_buckets(
+                    Some(&row.queue),
+                    &[row.metric.as_str()],
+                    row.bucket_start,
+                    row.bucket_start,
+                )
+                .await?;
+            if let Some(old) = existing
+                .into_iter()
+                .find(|r| r.bucket_start == row.bucket_start)
+            {
+                let mut sum = old;
+                merge_metric_bucket(&mut sum, row);
+                *row = sum;
+            }
+        }
+        self.upsert_metric_buckets(&merged).await
+    }
+
+    /// Take this process's aggregate metrics of delete-on-success queues
+    /// (the `agg_*` names of [`metric`]) for every minute that ended at or
+    /// before `closed_before`, or for every minute when `None` (the final
+    /// flush on shutdown), as rows for [`Self::add_metric_buckets`]. Counts
+    /// are always included; latency rows only from a minute holding at
+    /// least [`AGGREGATE_LATENCY_MIN_SAMPLES`] deliveries.
+    ///
+    /// Taken rows are gone from the process: a failed write loses them, as
+    /// a failed event flush loses timeline rows. Default: nothing (a
+    /// backend without delete-on-success policies accumulates nothing).
+    fn drain_aggregate_metrics(&self, closed_before: Option<DateTime<Utc>>) -> Vec<MetricBucket> {
+        let _ = closed_before;
+        Vec::new()
+    }
 
     /// Read rollup rows for the given `metrics` (and optional `queue`)
     /// with `bucket_start` in `[from, to]`, ascending by `bucket_start`.

@@ -202,8 +202,10 @@ nothing behaves as before.
 
 - **`QueuePolicy`**, registered per queue with
   `QueueRuntime::with_queue_policy`: `delete_on_success()` deletes a job the
-  moment its handler succeeds (no `done` row, no timeline), and
-  `never_dead()` never dead-letters or expires a job that has not succeeded.
+  moment its handler succeeds (no `done` row, no timeline: such a queue is
+  charted from per-minute aggregate counts and latency instead, latency only
+  from at least five jobs per process and minute), and `never_dead()` never
+  dead-letters or expires a job that has not succeeded.
 - **`JobOutcome::Retry { after, reason }`**: retry this one job no sooner
   than `after` (an upstream `Retry-After`), without cooling down the rest of
   the queue.

@@ -836,12 +836,12 @@ impl JobQueue for PostgresStorage {
         // churn that is tens of thousands of entries read per delete
         // (measured: 32,000 per statement, 1.6 ms mean and spikes of
         // 270 ms, the delivery bottleneck under combined load).
-        let deleted: Vec<String> = sqlx::query_scalar(
+        let deleted = sqlx::query(
             r"WITH d AS (
                    DELETE FROM sync_queue
                     WHERE id = ANY($1) AND process_id = $2
                       AND status || '' = 'in_progress'
-                   RETURNING id, queue_name
+                   RETURNING id, queue_name, enqueued_at, started_at
                ),
                e AS (
                    DELETE FROM queue_event WHERE job_id IN (SELECT id FROM d)
@@ -855,7 +855,7 @@ impl JobQueue for PostgresStorage {
                       AND throttle_attempts > 0
                       AND (throttled_until IS NULL OR throttled_until <= $4)
                )
-               SELECT id FROM d",
+               SELECT id, queue_name, enqueued_at, started_at FROM d",
         )
         .bind(&ids)
         .bind(owner)
@@ -864,9 +864,13 @@ impl JobQueue for PostgresStorage {
         .fetch_all(&self.pool)
         .await
         .map_err(map_sqlx_err)?;
-        for id in &deleted {
-            self.events.discard_job(id);
+        let mut delivered = Vec::with_capacity(deleted.len());
+        for r in &deleted {
+            let id: String = r.try_get("id").map_err(map_sqlx_err)?;
+            self.events.discard_job(&id);
+            delivered.push(Delivered::from_row(r)?);
         }
+        self.record_delivered(&delivered, now);
         Ok(())
     }
 
@@ -1165,6 +1169,75 @@ impl JobQueue for PostgresStorage {
         }
         tx.commit().await.map_err(map_sqlx_err)?;
         Ok(())
+    }
+
+    async fn add_metric_buckets(&self, rows: &[MetricBucket]) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let _t = OpTimer::write(&self.db_recorder);
+        // One statement for the whole flush. `coalesce` merges repeated
+        // keys first: ON CONFLICT may not touch one row twice. The SET
+        // expressions read the stored row as `m` (pre-update values) and
+        // the new contribution as EXCLUDED; GREATEST ignores NULLs.
+        let rows = super::aggregate::coalesce(rows);
+        let mut queues = Vec::with_capacity(rows.len());
+        let mut metrics = Vec::with_capacity(rows.len());
+        let mut starts = Vec::with_capacity(rows.len());
+        let mut counts = Vec::with_capacity(rows.len());
+        let mut sums = Vec::with_capacity(rows.len());
+        let mut p50s = Vec::with_capacity(rows.len());
+        let mut p95s = Vec::with_capacity(rows.len());
+        let mut p99s = Vec::with_capacity(rows.len());
+        let mut maxes = Vec::with_capacity(rows.len());
+        for r in rows {
+            queues.push(r.queue);
+            metrics.push(r.metric);
+            starts.push(r.bucket_start);
+            counts.push(r.count);
+            sums.push(r.sum);
+            p50s.push(r.p50);
+            p95s.push(r.p95);
+            p99s.push(r.p99);
+            maxes.push(r.max);
+        }
+        sqlx::query(
+            r"INSERT INTO metric_bucket AS m
+                   (queue, metric, bucket_start, count, sum, p50, p95, p99, max)
+              SELECT * FROM unnest($1::text[], $2::text[], $3::timestamptz[], $4::int8[],
+                                   $5::float8[], $6::float8[], $7::float8[], $8::float8[],
+                                   $9::float8[])
+              ON CONFLICT (queue, metric, bucket_start) DO UPDATE SET
+                  count = m.count + EXCLUDED.count,
+                  sum   = m.sum + EXCLUDED.sum,
+                  p50   = CASE
+                              WHEN m.p50 IS NULL THEN EXCLUDED.p50
+                              WHEN EXCLUDED.p50 IS NULL THEN m.p50
+                              WHEN m.count + EXCLUDED.count <= 0 THEN m.p50
+                              ELSE (m.p50 * m.count + EXCLUDED.p50 * EXCLUDED.count)
+                                   / (m.count + EXCLUDED.count)
+                          END,
+                  p95   = GREATEST(m.p95, EXCLUDED.p95),
+                  p99   = GREATEST(m.p99, EXCLUDED.p99),
+                  max   = GREATEST(m.max, EXCLUDED.max)",
+        )
+        .bind(&queues)
+        .bind(&metrics)
+        .bind(&starts)
+        .bind(&counts)
+        .bind(&sums)
+        .bind(&p50s)
+        .bind(&p95s)
+        .bind(&p99s)
+        .bind(&maxes)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
+    fn drain_aggregate_metrics(&self, closed_before: Option<DateTime<Utc>>) -> Vec<MetricBucket> {
+        self.events.aggregate().drain(closed_before)
     }
 
     async fn metric_buckets(
@@ -1689,7 +1762,36 @@ async fn query_database_size(pool: &PgPool) -> Result<f64> {
     Ok(bytes.max(0) as f64)
 }
 
+/// What a delete-on-success finalize returns of a deleted row: enough for
+/// the aggregate metrics, nothing that names the job.
+struct Delivered {
+    queue: String,
+    enqueued_at: DateTime<Utc>,
+    started_at: Option<DateTime<Utc>>,
+}
+
+impl Delivered {
+    fn from_row(r: &sqlx::postgres::PgRow) -> Result<Self> {
+        Ok(Self {
+            queue: r.try_get("queue_name").map_err(map_sqlx_err)?,
+            enqueued_at: r.try_get("enqueued_at").map_err(map_sqlx_err)?,
+            started_at: r.try_get("started_at").map_err(map_sqlx_err)?,
+        })
+    }
+}
+
 impl PostgresStorage {
+    /// Count `delivered` (deleted on success at `now`) in the aggregate
+    /// metrics of the delete-on-success queues among them.
+    fn record_delivered(&self, delivered: &[Delivered], now: DateTime<Utc>) {
+        self.events.aggregate().record_delivered(
+            delivered
+                .iter()
+                .filter(|d| self.policies.get(&d.queue).deletes_on_success())
+                .map(|d| (d.queue.as_str(), now, d.enqueued_at, d.started_at)),
+        );
+    }
+
     /// Enqueue rows that carry no dedupe key in **one statement**: a
     /// multi-row `INSERT … SELECT FROM unnest(…)` with the wake
     /// `pg_notify` (one per distinct queue) in the same statement, so the
@@ -1908,27 +2010,31 @@ impl PostgresStorage {
     ) -> Result<()> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
         let guard = owner.map_or("", |_| " AND process_id = $2 AND status = 'in_progress'");
-        let sql = format!("DELETE FROM sync_queue WHERE id = $1{guard} RETURNING queue_name");
+        let sql = format!(
+            "DELETE FROM sync_queue WHERE id = $1{guard} \
+             RETURNING queue_name, enqueued_at, started_at"
+        );
         let mut q = sqlx::query(&sql).bind(job_id.as_str());
         if let Some(pid) = owner {
             q = q.bind(pid);
         }
         let row = q.fetch_optional(&mut *tx).await.map_err(map_sqlx_err)?;
         let deleted = if let Some(r) = row {
-            let queue_name: String = r.try_get("queue_name").map_err(map_sqlx_err)?;
+            let delivered = Delivered::from_row(&r)?;
             sqlx::query("DELETE FROM queue_event WHERE job_id = $1")
                 .bind(job_id.as_str())
                 .execute(&mut *tx)
                 .await
                 .map_err(map_sqlx_err)?;
-            clear_queue_cooldown(&mut *tx, &queue_name, now).await?;
-            true
+            clear_queue_cooldown(&mut *tx, &delivered.queue, now).await?;
+            Some(delivered)
         } else {
-            false
+            None
         };
         tx.commit().await.map_err(map_sqlx_err)?;
-        if deleted {
+        if let Some(delivered) = deleted {
             self.events.discard_job(job_id.as_str());
+            self.record_delivered(std::slice::from_ref(&delivered), now);
         }
         Ok(())
     }

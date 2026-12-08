@@ -81,6 +81,24 @@ reproducibility during this window.
   reaper, as for per-slot workers. Handlers can override
   `JobHandler::run_claimed` to read the claimed row without a `get_job`.
   `SQLite` implements the batch calls as loops over the single-job ones.
+- **Aggregate metrics for delete-on-success queues.** Such a queue keeps no
+  `done` rows and no timeline events, so the metrics roller has nothing to
+  roll. Each process instead counts, per queue and minute in memory, jobs
+  enqueued, completed (deleted on success), failed (`dead`) and retried,
+  plus the processing and total latency of the completed ones, and merges
+  every closed minute into `metric_bucket` under `metric::AGG_*`
+  (`JobQueue::add_metric_buckets`: counts and sums add up, p50 is
+  count-weighted, p95/p99/max keep the worst). `QueueRuntime` does this
+  every `AGGREGATE_FLUSH_TICK` and on shutdown; a storage handle used
+  without a runtime (an ingress that only enqueues) runs
+  `spawn_aggregate_flush(storage)` and calls `shutdown()` on it at the
+  end. Counts are always written; latency only from a contribution (one
+  process, one queue, one minute) of at least `AGGREGATE_LATENCY_MIN_SAMPLES`
+  (5) completed jobs, so a stored latency is always made of contributions
+  of five or more (two processes completing 3 + 3 in a minute write a count
+  of 6 and no latency). Rows carry no job id, kind or payload, and are
+  swept with the rest of the rollup after 30 days. Default queues are
+  untouched: they accumulate nothing and the roller is unchanged.
 
 ## What it doesn't give you
 
