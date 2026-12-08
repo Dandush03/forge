@@ -2,6 +2,7 @@
 //
 // The queue's wire contract, exported from the Rust types that define it.
 
+export type { CapabilitiesDto } from './CapabilitiesDto'
 export type { CleanupReportDto } from './CleanupReportDto'
 export type { CronScheduleDto } from './CronScheduleDto'
 export type { CronSetDedupeRequest } from './CronSetDedupeRequest'
@@ -27,12 +28,14 @@ export type { JobsPageDto } from './JobsPageDto'
 export type { KindsQuery } from './KindsQuery'
 export type { MetricSeriesBucket } from './MetricSeriesBucket'
 export type { MetricSeriesQuery } from './MetricSeriesQuery'
+export type { PayloadVisibility } from './PayloadVisibility'
 export type { PodRecord } from './PodRecord'
 export type { ProcessRecord } from './ProcessRecord'
 export type { ProcessesQuery } from './ProcessesQuery'
 export type { QueueConfigRow } from './QueueConfigRow'
 export type { QueueCounts } from './QueueCounts'
 export type { QueueOverviewDto } from './QueueOverviewDto'
+export type { QueuePolicyDto } from './QueuePolicyDto'
 export type { QueueProcessDto } from './QueueProcessDto'
 export type { ResourceBucket } from './ResourceBucket'
 export type { ResourceHostSeries } from './ResourceHostSeries'

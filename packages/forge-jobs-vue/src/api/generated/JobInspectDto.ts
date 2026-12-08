@@ -5,4 +5,12 @@ import type { JsonValue } from "./serde_json/JsonValue";
 /**
  * A single job plus its decoded payload and error history.
  */
-export type JobInspectDto = { row: JobRowDto, payload: JsonValue, error_history: Array<JsonValue>, };
+export type JobInspectDto = { row: JobRowDto, 
+/**
+ * The decoded payload; `null` when [`Self::payload_redacted`].
+ */
+payload: JsonValue, error_history: Array<JsonValue>, 
+/**
+ * The server withheld the payload (see [`CapabilitiesDto::payloads`]).
+ */
+payload_redacted: boolean, };

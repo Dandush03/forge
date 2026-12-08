@@ -1,6 +1,6 @@
 [package]
 name = "forge-jobs-api"
-version = "0.3.7"
+version = "0.4.0"
 authors = ["Daniel Laloush <dandush03@users.noreply.github.com>"]
 edition = "2024"
 rust-version = "1.92"
@@ -55,6 +55,10 @@ forge-jobs = { path = "../forge-jobs", version = "0.4.0" }
 # TypeScript bindings for the wire DTOs — see the `ts` feature. Optional and off
 # by default; `cargo test --features ts` writes them and a consumer pays nothing.
 ts-rs      = { version = "12", optional = true, features = ["chrono-impl", "serde-json-impl"] }
+
+[dev-dependencies]
+# `ServiceExt::oneshot` drives the router in tests without a socket.
+tower = { version = "0.5", features = ["util"] }
 
 [features]
 default = []

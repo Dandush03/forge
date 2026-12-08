@@ -34,6 +34,81 @@ pub struct QueueOverviewDto {
     pub throttled_until: Option<DateTime<Utc>>,
     /// Age (seconds) of the oldest ready job — the queue lag.
     pub oldest_pending_age_seconds: u64,
+    /// The queue's lifecycle policy as registered in the serving process.
+    /// All `false` for a default queue, and also when the server cannot
+    /// know (see [`CapabilitiesDto::policies_known`]).
+    #[serde(default)]
+    pub policy: QueuePolicyDto,
+}
+
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export))]
+/// A queue's lifecycle policy ([`forge_jobs::QueuePolicy`]) on the wire.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct QueuePolicyDto {
+    /// A job that succeeds is deleted, so `done` stays at zero and the
+    /// queue leaves no per-job history (no timeline or latency samples).
+    pub delete_on_success: bool,
+    /// A job never becomes `dead` on its own and never expires: `failed`
+    /// means "waiting for its next attempt" and `max_attempts` is ignored.
+    pub never_dead: bool,
+}
+
+impl From<forge_jobs::QueuePolicy> for QueuePolicyDto {
+    fn from(p: forge_jobs::QueuePolicy) -> Self {
+        Self {
+            delete_on_success: p.deletes_on_success(),
+            never_dead: p.is_never_dead(),
+        }
+    }
+}
+
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export))]
+/// Whether payloads are visible through the API.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum PayloadVisibility {
+    /// Every queue's payloads are returned.
+    #[default]
+    Full,
+    /// No payload is returned, and payload search is refused.
+    Hidden,
+    /// Payloads of the queues in [`CapabilitiesDto::payload_hidden_queues`]
+    /// are hidden; the others are returned.
+    Partial,
+}
+
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export))]
+/// `GET /capabilities` — what this server lets a panel do and show.
+///
+/// A server older than this route answers `404`; a client treats that as
+/// [`CapabilitiesDto::default`] (full access), which is what such a server
+/// offers.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct CapabilitiesDto {
+    /// No mutating route is mounted: the panel should hide every action.
+    pub read_only: bool,
+    /// Whether job and cron payloads are returned.
+    pub payloads: PayloadVisibility,
+    /// With [`PayloadVisibility::Partial`], the queues whose payloads are
+    /// hidden (and whose rows payload search refuses). Empty otherwise.
+    #[serde(default)]
+    pub payload_hidden_queues: Vec<String>,
+    /// Whether [`QueueOverviewDto::policy`] is authoritative: the serving
+    /// process registered every queue's policy. When `false`, a default
+    /// policy may only mean "not registered here".
+    pub policies_known: bool,
+    /// Set when a service owns the queues' configuration and rewrites it at
+    /// its own start (e.g. `max_workers`, backoff): edits made here would
+    /// not survive its next restart. `paused` and retention are not
+    /// rewritten.
+    #[serde(default)]
+    pub config_owner: Option<String>,
 }
 
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
@@ -111,6 +186,7 @@ pub fn overview_dto(
         backoff_max_seconds: u32::try_from(cfg.backoff_max_seconds).unwrap_or(1800),
         throttled_until: cfg.throttled_until,
         oldest_pending_age_seconds,
+        policy: QueuePolicyDto::default(),
     }
 }
 
@@ -165,12 +241,44 @@ pub struct WorkersOverviewDto {
 /// Assemble the worker view from the storage-layer pieces. The handler
 /// gathers the inputs (live pods, all process rows, slot assignments,
 /// configured queue names) and this folds them into the wire shape.
+///
+/// A slot counts as in flight while its heartbeat names a job; see
+/// [`workers_overview_dto_with_held`] to count every job a batched worker
+/// holds.
 #[must_use]
 pub fn workers_overview_dto(
     pods: Vec<PodRecord>,
     processes: &[ProcessRecord],
     slots: &[SlotAssignment],
     queue_names: &[String],
+    now: DateTime<Utc>,
+    stale_before: DateTime<Utc>,
+) -> WorkersOverviewDto {
+    workers_overview_dto_with_held(
+        pods,
+        processes,
+        slots,
+        queue_names,
+        &std::collections::HashMap::<String, u32>::new(),
+        now,
+        stale_before,
+    )
+}
+
+/// [`workers_overview_dto`], counting every job a batched worker holds.
+///
+/// `held` maps a worker slot's `process_id` to the `in_progress` jobs it
+/// owns. A slot's in-flight count
+/// is the larger of that and its heartbeat's current job (0 or 1), so a
+/// batched worker — one process row running many jobs — is counted in
+/// full.
+#[must_use]
+pub fn workers_overview_dto_with_held<S: std::hash::BuildHasher>(
+    pods: Vec<PodRecord>,
+    processes: &[ProcessRecord],
+    slots: &[SlotAssignment],
+    queue_names: &[String],
+    held: &std::collections::HashMap<String, u32, S>,
     now: DateTime<Utc>,
     stale_before: DateTime<Utc>,
 ) -> WorkersOverviewDto {
@@ -187,7 +295,12 @@ pub fn workers_overview_dto(
                 .iter()
                 .filter(|p| p.host_id == pod.host_id && p.heartbeat_at >= stale_before);
             let workers_live = host_procs.clone().count();
-            let in_flight = host_procs.filter(|p| p.current_job.is_some()).count();
+            let in_flight: usize = host_procs
+                .map(|p| {
+                    let owned = held.get(&p.process_id).copied().unwrap_or(0) as usize;
+                    owned.max(usize::from(p.current_job.is_some()))
+                })
+                .sum();
             let slots = slots
                 .iter()
                 .filter(|s| s.host_id == pod.host_id && s.slots > 0)
@@ -313,8 +426,12 @@ impl From<&JobRecord> for JobRowDto {
 #[non_exhaustive]
 pub struct JobInspectDto {
     pub row: JobRowDto,
+    /// The decoded payload; `null` when [`Self::payload_redacted`].
     pub payload: serde_json::Value,
     pub error_history: Vec<serde_json::Value>,
+    /// The server withheld the payload (see [`CapabilitiesDto::payloads`]).
+    #[serde(default)]
+    pub payload_redacted: bool,
 }
 
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
@@ -492,6 +609,9 @@ pub struct CronScheduleDto {
     pub last_error: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    /// The server withheld the payload (`payload` is `null`).
+    #[serde(default)]
+    pub payload_redacted: bool,
 }
 
 impl From<forge_jobs::CronScheduleRecord> for CronScheduleDto {
@@ -510,6 +630,7 @@ impl From<forge_jobs::CronScheduleRecord> for CronScheduleDto {
             last_error: r.last_error,
             created_at: r.created_at,
             updated_at: r.updated_at,
+            payload_redacted: false,
         }
     }
 }
@@ -575,10 +696,13 @@ pub struct IdsRequest {
 
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[cfg_attr(feature = "ts", ts(export))]
-/// Request body for `retry-all-by-status` (queue-wide; no scope).
+/// Request body for `retry-all-by-status` — optional queue scope
+/// (`None` = every queue).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StatusRequest {
     pub status: String,
+    #[serde(default)]
+    pub queue_name: Option<String>,
 }
 
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
@@ -779,6 +903,38 @@ mod tests {
         assert_eq!(
             dto.workers[0].in_flight, 1,
             "stale slot's job not counted in-flight"
+        );
+    }
+
+    // A batched worker is one process row holding many jobs: its
+    // in-flight count is every row it owns, not the one its heartbeat names.
+    #[test]
+    fn a_batched_worker_counts_every_job_it_holds() {
+        let now = Utc::now();
+        let stale_before = now - chrono::Duration::seconds(60);
+        let pods = vec![pod("h1", &["relay"], now)];
+        let procs = vec![
+            proc("h1", "relay", now, true),
+            proc("h1", "idle", now, false),
+        ];
+        let slots = vec![slot("h1", "relay", 37)];
+        let names = vec!["relay".to_owned()];
+        let mut held = std::collections::HashMap::new();
+        held.insert("relay-0-h1".to_owned(), 37);
+        let dto = workers_overview_dto_with_held(
+            pods.clone(),
+            &procs,
+            &slots,
+            &names,
+            &held,
+            now,
+            stale_before,
+        );
+        assert_eq!(dto.workers[0].in_flight, 37);
+        let legacy = workers_overview_dto(pods, &procs, &slots, &names, now, stale_before);
+        assert_eq!(
+            legacy.workers[0].in_flight, 1,
+            "without held counts: heartbeat only"
         );
     }
 

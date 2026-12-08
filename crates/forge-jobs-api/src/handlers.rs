@@ -23,7 +23,7 @@ use crate::dto::{
     CleanupReportDto, CronScheduleDto, DbHealthHostSeries, JobInspectDto, JobRowDto,
     JobsEnqueueRequest, JobsListArgs, JobsPageDto, MetricSeriesBucket, QueueOverviewDto,
     QueueProcessDto, ResourceHostSeries, StorageInfoDto, TimelineBucket, WorkersOverviewDto,
-    overview_dto, workers_overview_dto,
+    overview_dto, workers_overview_dto_with_held,
 };
 use crate::series;
 
@@ -53,7 +53,10 @@ pub async fn queue_overview(storage: &Storage) -> Result<Vec<QueueOverviewDto>, 
             .oldest_ready_at(&cfg.name)
             .await?
             .map_or(0, |t| u64::try_from((now - t).num_seconds()).unwrap_or(0));
-        out.push(overview_dto(cfg, counts, processes, lag));
+        let policy = storage.jobs.queue_policy(&cfg.name).into();
+        let mut dto = overview_dto(cfg, counts, processes, lag);
+        dto.policy = policy;
+        out.push(dto);
     }
     Ok(out)
 }
@@ -72,16 +75,34 @@ pub async fn queue_processes(
 /// wider window wouldn't surface more rows.
 const WORKER_LIVENESS_SECS: i64 = 60;
 
+/// Most `in_progress` rows read to count each worker's held jobs. Far
+/// above any real concurrency (each queue runs at most 64 at once).
+const HELD_SCAN_CAP: usize = 10_000;
+
 /// `GET /queue/workers` — the worker-centric health view.
 ///
 /// One entry per live worker process (pod) with its declared queues,
 /// assigned slots, live/in-flight counts and heartbeat health, plus any
 /// configured queue no live worker is covering.
+///
+/// In-flight counts the `in_progress` rows each worker slot owns, so a
+/// batched worker (one process row holding many jobs) reports all of them,
+/// not only the one its heartbeat names.
 pub async fn queue_workers(storage: &Storage) -> Result<WorkersOverviewDto, Error> {
     let now = Utc::now();
     let stale_before = now - chrono::Duration::seconds(WORKER_LIVENESS_SECS);
     let pods = storage.procs.list_live_pods(stale_before).await?;
     let processes = storage.procs.list(None).await?;
+    let mut held: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+    for row in storage
+        .jobs
+        .list_by_status(None, JobStatus::InProgress, HELD_SCAN_CAP)
+        .await?
+    {
+        if let Some(process_id) = row.process_id {
+            *held.entry(process_id).or_default() += 1;
+        }
+    }
     let slots = storage.procs.list_slot_assignments().await?;
     let queue_names: Vec<String> = storage
         .config
@@ -90,11 +111,12 @@ pub async fn queue_workers(storage: &Storage) -> Result<WorkersOverviewDto, Erro
         .into_iter()
         .map(|q| q.name)
         .collect();
-    Ok(workers_overview_dto(
+    Ok(workers_overview_dto_with_held(
         pods,
         &processes,
         &slots,
         &queue_names,
+        &held,
         now,
         stale_before,
     ))
@@ -302,6 +324,7 @@ pub async fn job_inspect(storage: &Storage, id: &str) -> Result<JobInspectDto, E
         row: dto_row,
         payload: row.payload,
         error_history,
+        payload_redacted: false,
     })
 }
 
@@ -325,20 +348,35 @@ pub async fn jobs_requeue(storage: &Storage, ids: &[String]) -> Result<u64, Erro
 
 /// `POST /jobs/retry-all-failed`.
 pub async fn jobs_retry_all_failed(storage: &Storage) -> Result<u64, Error> {
-    retry_all_in_status(storage, JobStatus::Failed).await
+    retry_all_in_status(storage, JobStatus::Failed, None).await
 }
 
-/// `POST /jobs/retry-all-by-status`.
+/// `POST /jobs/retry-all-by-status` across every queue. See
+/// [`jobs_retry_all_by_status_in`] to scope it to one queue.
 pub async fn jobs_retry_all_by_status(storage: &Storage, status: &str) -> Result<u64, Error> {
-    retry_all_in_status(storage, parse_status(status)?).await
+    jobs_retry_all_by_status_in(storage, status, None).await
 }
 
-async fn retry_all_in_status(storage: &Storage, status: JobStatus) -> Result<u64, Error> {
+/// `POST /jobs/retry-all-by-status` — requeue every job in `status`,
+/// only on `queue_name` when given (`None` = every queue).
+pub async fn jobs_retry_all_by_status_in(
+    storage: &Storage,
+    status: &str,
+    queue_name: Option<&str>,
+) -> Result<u64, Error> {
+    retry_all_in_status(storage, parse_status(status)?, queue_name).await
+}
+
+async fn retry_all_in_status(
+    storage: &Storage,
+    status: JobStatus,
+    queue_name: Option<&str>,
+) -> Result<u64, Error> {
     let mut total = 0u64;
     loop {
         let n = storage
             .jobs
-            .requeue_batch_by_status(None, status, BULK_BATCH)
+            .requeue_batch_by_status(queue_name, status, BULK_BATCH)
             .await?;
         total += n;
         if n < BULK_BATCH as u64 {
