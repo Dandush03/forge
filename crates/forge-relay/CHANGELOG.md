@@ -33,3 +33,15 @@ First release: a durable public HTTP queue server on `forge-jobs` 0.4.
   does not collapse delivery.
 - `relay-bench` example: ingress, drain and combined-load benchmarks
   against a real Postgres.
+- Optional **`[management]`** section: Forge's management API
+  (`forge-jobs-api` 0.4) nested on the ops listener under `path_prefix`
+  (default `/forge`), behind its own token (refused when equal to the ops
+  token), read-only with payloads hidden by default, on its own pool
+  (`max_connections`, default 2) with the relay policy registered. The
+  monitoring panel then shows relay queues read-only, without payloads,
+  with their policy.
+- Delivery latency histograms `forge_relay_delivery_duration_seconds` (one
+  forward attempt) and `forge_relay_delivery_age_seconds` (enqueue to
+  `2xx`), per route, with fixed buckets.
+- `deploy/grafana/forge-relay.json` (dashboard with a `region` variable)
+  and `deploy/prometheus.example.yml` (scrape config adding `region`).

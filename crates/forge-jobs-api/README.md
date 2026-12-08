@@ -13,50 +13,106 @@ binding and gives sidecar tooling a stable JSON contract.
 
 ```toml
 [dependencies]
-forge-jobs     = "0.1"
-forge-jobs-api = "0.1"
+forge-jobs     = "0.4"
+forge-jobs-api = "0.4"
 
 # For Postgres-backed deploys:
-forge-jobs     = { version = "0.1", features = ["postgres"] }
-forge-jobs-api = { version = "0.1", features = ["postgres"] }
+forge-jobs     = { version = "0.4", features = ["postgres"] }
+forge-jobs-api = { version = "0.4", features = ["postgres"] }
+
+# Postgres only, without SQLite compiled in:
+forge-jobs-api = { version = "0.4", default-features = false, features = ["postgres", "tls-rustls-ring"] }
 ```
+
+| Feature | Default | What it does |
+|---|---|---|
+| `sqlite` | yes | `forge-jobs/sqlite`; also required by the `jobs-server` binary |
+| `tls-rustls-ring` | yes | `forge-jobs/tls-rustls-ring` |
+| `postgres` | no | `forge-jobs/postgres` |
 
 ## Use
 
 The crate exposes:
 
-- `forge_jobs_api::router()` — Axum `Router` you mount under your
-  service. Routes are versioned-flat (no `/v1/` prefix today; the
-  internal API is still settling).
+- `forge_jobs_api::build_router(storage)` — the Axum `Router` you mount
+  under your service, with every route and every payload. Routes are
+  versioned-flat (no `/v1/` prefix today).
+- `forge_jobs_api::build_router_with(storage, RouterOptions)` — the same
+  router, shaped: read-only, payloads hidden, and what `GET /capabilities`
+  reports. See [Router options](#router-options).
 - `forge_jobs_api::handlers::*` — pure async functions over
   `&Storage`. Same bodies the Tauri plugin's IPC commands call, so
   the two transports can't drift apart. Test against an in-memory
   SQLite — no router or HTTP container needed.
 - `forge_jobs_api::dto::*` — request/response shapes shared between
-  HTTP and IPC consumers.
+  HTTP and IPC consumers (the TypeScript copies are generated from them).
 - `forge_jobs_api::Error` — handler error type. Implements
   `axum::response::IntoResponse` so each variant maps to a sensible
   HTTP status code (400 / 404 / 409 / 429 / 500).
 
 ### ⚠️ Security — the routes are unauthenticated
 
-`router()` returns an Axum `Router` with **no auth, no rate
-limiting, no body-size limit, no CORS**. Some routes mutate state
-(`POST /queue/:name/backoff`). You MUST either:
+The router has **no auth, no rate limiting, no body-size limit, no
+CORS**. By default it mounts mutating routes (delete, retry, pause,
+backoff…) and returns job payloads. You MUST either:
 
 1. **Bind to loopback** (`127.0.0.1`) so only same-host
    processes can hit it, or
 2. **Mount behind your own middleware** that enforces auth before
-   the request reaches `router()`:
+   the request reaches the router:
    ```rust,ignore
    use axum::Router;
    let app: Router = Router::new()
-       .nest("/api/queue", forge_jobs_api::router(storage))
+       .nest("/api/queue", forge_jobs_api::build_router(storage))
        .layer(my_auth_middleware);
    ```
 
-A future minor release will add an optional `auth` feature with a
-pluggable token check; today, that's on you.
+When the people looking should not be able to change anything or read
+what the jobs carry, mount it read-only with payloads hidden as well —
+authentication decides who gets in, the options decide what is there.
+
+### Router options
+
+```rust,ignore
+use forge_jobs_api::{build_router_with, MutationAccess, PayloadAccess, RouterOptions};
+
+let opts = RouterOptions::default()
+    .with_mutations(MutationAccess::ReadOnly)
+    .with_payloads(PayloadAccess::Hidden)
+    .with_policies_known(true)        // every queue's policy is registered here
+    .with_config_owner("my-service"); // it rewrites max_workers/backoff at start
+let app = build_router_with(storage, opts);
+```
+
+| Option | Values | Effect |
+|---|---|---|
+| `mutations` | `All` (default), `ReadOnly` | `ReadOnly` does not register any mutating route, so they answer `404` (or `405` where a read shares the path). `POST /jobs/list` is a read and stays. |
+| `payloads` | `Full` (default), `Hidden`, `HiddenFor(set)` | Hidden queues: `GET /jobs/inspect/{id}` answers `payload: null` with `payload_redacted: true`; cron schedules on them are redacted the same way; `POST /jobs/list` with a non-empty `payload_search` that could reach them is a `400`, because a search is a content oracle. |
+| `policies_known` | `false` (default) | Says the serving process registered each queue's `QueuePolicy`, so `QueueOverviewDto.policy` is authoritative (a policy is process-local and not stored). |
+| `config_owner` | `None` (default) | Names a service that rewrites the queues' worker count and backoff at its start, so a panel can show those as read-only. |
+
+`build_router(storage)` is `build_router_with(storage, RouterOptions::default())`
+and behaves exactly as before.
+
+### `GET /capabilities`
+
+Always mounted. Tells a client what this router allows, so it can hide
+what it cannot do instead of offering a button that would `404`:
+
+```json
+{
+  "read_only": true,
+  "payloads": "hidden",
+  "payload_hidden_queues": [],
+  "policies_known": true,
+  "config_owner": "forge-relay"
+}
+```
+
+`payloads` is `full`, `hidden` or `partial` (then `payload_hidden_queues`
+names the queues). A client that gets a `404` from this route is talking to
+an older server and should assume full access. The panels in
+`forge-jobs-ui` and `@dandush03/jobs-vue` do exactly that.
 
 ### Wiring it up
 
@@ -64,7 +120,7 @@ pluggable token check; today, that's on you.
 use std::sync::Arc;
 use forge_jobs::storage::{DatabaseConfig, QueuePaths};
 use forge_jobs::{HandlerRegistry, QueueRuntime};
-use forge_jobs_api::router;
+use forge_jobs_api::build_router;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -82,7 +138,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Mount the HTTP API. Bound to loopback because routes are
     // unauthenticated — see the Security section above before
     // changing to 0.0.0.0.
-    let app = router(storage);
+    let app = build_router(storage);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:8080").await?;
     axum::serve(listener, app).await?;
     Ok(())
@@ -106,22 +162,37 @@ Bind address and worker count are env-configured — see
 
 ## Routes
 
+Reads (always mounted):
+
 | Method | Path | Description |
 |---|---|---|
-| `GET` | `/queue/overview` | All queues' status counts + live workers + retention settings |
-| `POST` | `/queue/:name/backoff` | Set per-queue exponential backoff curve |
-| `GET` | `/storage/info` | Backend identifier + boot-time facts |
+| `GET` | `/health` | Liveness |
+| `GET` | `/capabilities` | What this router allows (see above) |
 | `GET` | `/metrics` | Prometheus exposition (queue depth, latency percentiles) |
+| `GET` | `/storage/info` | Backend identifier + boot-time facts |
+| `GET` | `/queue/overview` | Every queue's counts, settings and `policy` |
+| `GET` | `/queue/processes`, `/queue/workers` | Worker processes and slots; a batched worker's `in_flight` counts every job it holds |
+| `GET` | `/queue/timeline`, `/queue/metric-series`, `/queue/resource-series`, `/queue/db-series` | Chart series |
+| `POST` | `/jobs/list` | Filtered job list (the filter is the body) |
+| `GET` | `/jobs/failed`, `/jobs/kinds`, `/jobs/scheduled` | Lists |
+| `GET` | `/jobs/inspect/{id}` | One job, payload redacted where hidden |
+| `GET` | `/cron` | Cron schedules, payload redacted where hidden |
 
-More routes land as the in-process IPC surface formalizes. The
-Tauri-plugin's commands and these handlers share the same DTOs, so
-divergence is structurally impossible.
+Mutations (not mounted when read-only): `POST` `/queue/cleanup`,
+`/queue/{name}/max-workers`, `/queue/{name}/paused`,
+`/queue/{name}/retention`, `/queue/{name}/backoff`, `/jobs/enqueue`,
+`/jobs/enqueue-demo`, `/jobs/run-now/{id}`, `/jobs/retry`,
+`/jobs/retry-all-failed`, `/jobs/retry-all-by-status` (an optional
+`queue_name` scopes it to one queue), `/jobs/delete`, `/jobs/requeue`,
+`/jobs/delete-done-older-than`, `/jobs/delete-by-status` (an optional
+`queue_name` too), and `/cron/{name}/enabled`, `/expr`, `/dedupe`,
+`/trigger`.
 
 ## Status
 
-`0.1` — tracks `forge-jobs` major version. The handler bodies are
+`0.4` — tracks the `forge-jobs` version. The handler bodies are
 stable; route shapes may evolve before `1.0` as we tighten the
-externally-facing contract.
+externally-facing contract. See the [changelog](CHANGELOG.md).
 
 ## License
 

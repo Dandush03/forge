@@ -123,6 +123,12 @@ The TypeScript DTOs are **generated from the Rust**, not hand-written:
 renamed field cannot reach a Vue app as a silent `undefined`. Each stylesheet is one
 file shipped by both stacks, and a test asserts the two copies are byte-identical.
 
+Before it draws anything the panel asks the server `GET /capabilities`: a
+server mounted read-only, or one that withholds payloads, gets a panel with no
+mutating control and a "payload hidden" inspector, and a server without the
+route gets the full panel as before. Several regions — each its own database
+and API — go behind a `RegionSwitcher`, which remounts the panel per region.
+
 To look at any of it: `pnpm preview` and open <http://127.0.0.1:5180/forge/>. The
 gallery runs the whole panel over an in-memory queue, so every tab is live with no
 backend at all — and it is what the Playwright suite drives.
@@ -467,6 +473,22 @@ The file never holds a secret: each `*_env` key names the environment
 variable that carries it, and unknown keys (a literal secret included) are
 refused at startup. Only `FORGE_RELAY_LISTEN`, `FORGE_RELAY_DATABASE_URL`,
 `FORGE_RELAY_OPS_LISTEN` and `FORGE_RELAY_OPS_TOKEN` override the file.
+
+**Watching a relay from the panel.** An optional `[management]` section
+mounts the `forge-jobs-api` routes under a prefix (`/forge` by default) on
+the ops listener, never on the public one, behind a token of their own that
+must differ from the `/metrics` token, on a small pool of their own. It is
+read-only and hides payloads by default, so the panel can show depth, age,
+attempts and errors without ever offering a Delete button or a stored body.
+The panel asks `GET /capabilities` what the server allows and hides what it
+does not; a relay queue shows its policy badges (deletes on delivery, never
+dead), retries counted without a limit, and its worker count and backoff
+marked as set by forge-relay at start. Each region is its own database, so
+point one panel per region at it and switch with the region switcher (both
+stacks ship one); cross-region views belong in Prometheus and Grafana, for
+which the crate ships an example scrape config and a dashboard. Details are
+in the crate README's [Monitoring](crates/forge-relay/README.md#monitoring)
+section.
 
 | path | measured (one instance, route `concurrency = 32`) |
 |---|---|

@@ -258,7 +258,24 @@ verifier = { kind = "bearer", secret_env = "BILLING_TOKEN" }
 | `shutdown_timeout_secs` | `30` | — | how long shutdown waits for in-flight deliveries |
 | `ops_listen` | unset | a socket address; `FORGE_RELAY_OPS_LISTEN` overrides | private listener for `/metrics` |
 | `ops_token_env` | unset | the token (from `FORGE_RELAY_OPS_TOKEN`, else this variable) is required with `ops_listen` and at least 16 characters; naming a variable that is unset or empty is an error unless `FORGE_RELAY_OPS_TOKEN` is set | bearer token of the ops listener |
+| `[management]` | disabled | see [Management settings](#management-settings-management) | the read-only monitoring API for Forge's panel |
 | `[[route]]` | — | at least one; names and paths unique | the routes |
+
+### Management settings (`[management]`)
+
+Optional. Mounts Forge's management API (`forge-jobs-api`) on the **ops
+listener** for the monitoring panel; see [Monitoring](#monitoring).
+
+| key | default | validation | meaning |
+|-----|---------|------------|---------|
+| `enabled` | `false` | — | mount it; while `false` the other keys are not read |
+| `path_prefix` | `/forge` | starts with `/`, at least one segment of letters, digits or `- _ . ~`, no trailing `/`; not `/metrics` or under it | where it is nested on the ops listener |
+| `token_env` | required when enabled | names a set variable; the token is at least 16 characters and **differs from the ops token** | its own bearer token |
+| `read_only` | `true` | — | mount only the reads; `false` also mounts the mutating routes (see the security notes) |
+| `payloads` | `"hidden"` | `"hidden"` or `"full"` | whether job payloads (the stored body and headers, signatures included) are returned |
+| `max_connections` | `2` | 1–16 | its own pool on the regional database |
+
+It requires `ops_listen`; it is never mounted on the public listener.
 
 ### Route settings (`[[route]]`)
 
@@ -403,7 +420,9 @@ Use it for the load balancer, not for restarts.
 
 Only with `ops_listen` and an ops token: `GET /metrics` with
 `Authorization: Bearer <token>` (`401` otherwise), Prometheus text format
-0.0.4. Forge's management router is not mounted anywhere.
+0.0.4. With `[management]` enabled, Forge's management API is nested on the
+same listener under its own prefix and token; otherwise it is not mounted
+anywhere.
 
 | metric | type | labels | meaning |
 |--------|------|--------|---------|
@@ -412,6 +431,10 @@ Only with `ops_listen` and an ops token: `GET /metrics` with
 | `forge_relay_enqueue_failed_total` | counter | `route` | verified requests answered `503` |
 | `forge_relay_deliveries_total` | counter | `route` | requests accepted (`2xx`) by the destination and deleted |
 | `forge_relay_delivery_retries_total` | counter | `route`, `class` = `http_5xx` \| `http_429` \| `http_4xx` \| `http_3xx` \| `http_other` \| `timeout` \| `connect` \| `transport` \| `payload` | delivery attempts rescheduled |
+| `forge_relay_ingress_commits_total` | counter | — | ingress batches committed, one transaction each |
+| `forge_relay_ingress_committed_requests_total` | counter | — | requests in those batches; divided by the commits, the average batch size |
+| `forge_relay_delivery_duration_seconds` | histogram | `route` | one forward attempt to the destination, any outcome; buckets 5 ms – 60 s |
+| `forge_relay_delivery_age_seconds` | histogram | `route` | durable enqueue to the destination's `2xx`; buckets 10 ms – 24 h |
 | `forge_relay_queue_up` | gauge | `route` | `1` when the queue gauges below could be read |
 | `forge_relay_queue_jobs` | gauge | `route`, `status` = `pending` \| `scheduled` \| `in_progress` \| `failed` \| `dead` | queue rows by status; a job waiting for a retry is `failed`; `dead` stays `0` by policy |
 | `forge_relay_queue_oldest_ready_age_seconds` | gauge | `route` | age of the oldest `pending` row ready to run (`0` when none); rows waiting in `failed` for a retry are not covered |
@@ -419,6 +442,14 @@ Only with `ops_listen` and an ops token: `GET /metrics` with
 Counters are per process (sum them across instances); the queue gauges are
 read from the regional database at scrape time and are the same on every
 instance of a region. No series and no log line is per message.
+
+The histograms are standard Prometheus histograms with fixed buckets
+(`_bucket{le=…}`, `_sum`, `_count`), so
+`histogram_quantile(0.95, sum by (route, le) (rate(forge_relay_delivery_age_seconds_bucket[5m])))`
+is a p95 across instances. The age uses the enqueuing instance's clock for
+the start and the delivering one's for the end; skew between them shifts
+it (negative ages count as 0). There is no `region` label: add it at scrape
+time (see [Monitoring](#monitoring)).
 
 ### Shutdown
 
@@ -441,6 +472,81 @@ replicas, WAL archives and backups for as long as their own lifecycle does.
 Nothing here claims immediate physical erasure. A backup configuration for
 these databases has to document that distinction; the relay adds no
 processed-message archive of its own.
+
+## Monitoring
+
+Two views, for two questions:
+
+- **Prometheus and Grafana** — rates, depth and latency over time, across
+  instances and regions. Scrape `/metrics` on every instance's ops listener
+  and add a `region` label per target; the relay adds none itself.
+  [`deploy/prometheus.example.yml`](deploy/prometheus.example.yml) is a scrape
+  config (bearer token from a file, one `region` label per target group) and
+  [`deploy/grafana/forge-relay.json`](deploy/grafana/forge-relay.json) a
+  dashboard: accepted, delivered, retries by class and rejected rates; queue
+  depth and oldest pending age; delivery latency p50/p95/p99 from the
+  histograms — every panel `sum by (route, region)`, with a `region`
+  variable. Import it and pick your Prometheus data source.
+- **Forge's monitoring panel** (`forge-jobs-ui` / `@dandush03/jobs-vue`) —
+  what is in one region's queue right now. Enable `[management]` and point
+  the panel's HTTP client at `http://<ops_listen><path_prefix>` with the
+  management token. For several regions, the panel's region switcher holds
+  one client per region and remounts the panel on a switch; nothing is
+  merged across regions there (that is Grafana's job).
+
+```toml
+[management]
+enabled = true
+token_env = "RELAY_MANAGEMENT_TOKEN"   # not the ops token
+# path_prefix = "/forge", read_only = true, payloads = "hidden", max_connections = 2
+```
+
+### What the panel shows for a relay queue, and why
+
+The API reports `GET /capabilities` = read-only, payloads hidden, policies
+known, `config_owner = "forge-relay"`, and each route's queue carries the
+relay policy (`delete_on_success`, `never_dead`). The panel adapts:
+
+- **No actions.** Inspector Retry/Requeue/Delete, the bulk bar,
+  Retry-all/Purge, the queue knobs, Cleanup now, Run now, cron controls and
+  Enqueue demo are not shown — the routes are not mounted.
+- **No payloads.** The inspector says "Payload hidden by the server." and
+  payload search is not offered (the server refuses it: a search is a
+  content oracle over signed bodies).
+- **Policy badges** "deletes on delivery" and "never dead" on each queue
+  card; `failed` reads "awaiting retry"; attempts are shown as `N`, since
+  `max_attempts` is ignored and "37/5" would look like a bug; there is no
+  `done` count and no retention input.
+- **Workers and backoff are read-only**, marked "set by forge-relay at
+  start": every relay start rewrites a queue's `max_workers` from the
+  route's `concurrency` and its backoff from `retry`, so an edit made
+  elsewhere would not survive a restart. **`paused` persists** across
+  restarts — the relay never resets it — so a paused route stays paused
+  until someone resumes it (with `read_only = false`, or in the database).
+- **Empty timeline, latency and per-queue charts.** A delivered job is
+  deleted with its timeline events, so there is nothing per job to chart.
+  Use the Grafana dashboard for throughput and latency until Forge grows
+  aggregate metrics.
+- **Workers** counts every job a batched worker holds in flight, not just
+  the one its heartbeat names.
+
+### Security of the management API
+
+- It lives only on the ops listener, behind its own token, which must differ
+  from the ops token: the `/metrics` scraper cannot read queue contents, and
+  the panel's token cannot scrape. Every path under the prefix, unknown
+  ones included, answers `401` without it.
+- `payloads = "full"` returns stored bodies and headers, **signature headers
+  included**, to anyone with the token. Leave it hidden unless the panel's
+  users may see the traffic itself.
+- `read_only = false` mounts deletes and bulk actions. Deleting a relay job
+  drops a request that was acknowledged but not delivered; "Delete all" /
+  "Retry all" without a queue act on every queue of the database. Keep it
+  read-only in production.
+- Its pool runs with the relay policy registered, so its views, and a
+  cleanup if mutations are on, treat route queues as the relay does. Any
+  *other* process sharing the database must register the policy too (see
+  [Retention](#retention)), or its own cleanup could purge relay rows.
 
 ## Deployment: multiple instances and regions
 
@@ -473,15 +579,20 @@ starve ingress.
   (see Architecture), up to `min(4, delivery_max_connections)` per process,
   opened on the first claim and closed after a minute idle.
 
+- **Management** (`management.max_connections`, default 2, only with
+  `[management]` enabled): the monitoring API's own pool, so a panel left
+  open cannot take connections from ingress or delivery.
+
 Each process also holds one `LISTEN` connection per pool and up to 2 for
 `/readyz`. The budget of a process is therefore
 
 ```text
 ingress_max_connections + delivery_max_connections
   + min(4, delivery_max_connections) (claims) + 2 (LISTEN) + 2 (readiness)
+  [+ management.max_connections + 1 (its LISTEN), when enabled]
 ```
 
-24 at the defaults. Keep the sum over every instance of a region, plus
+24 at the defaults, 27 with the management API at its defaults. Keep the sum over every instance of a region, plus
 anything else on that server, under its `max_connections` (100 by default).
 Ten instances at the defaults need 240: raise `max_connections` or lower the
 pools.
@@ -692,6 +803,9 @@ Caveats:
 - Never expose the ops listener: bind `ops_listen` to a private interface and
   keep its port off any public load balancer. Its token must be at least 16
   characters.
+- The optional management API shares that listener under its own token
+  (distinct from the ops token), read-only with payloads hidden by default;
+  see [Security of the management API](#security-of-the-management-api).
 - Secrets reach the process only through environment variables named in the
   file (`*_env`) or the `FORGE_RELAY_*` overrides; the file itself must not
   hold one, and the parser refuses literal secret keys.

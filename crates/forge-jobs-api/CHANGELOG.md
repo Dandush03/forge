@@ -1,0 +1,32 @@
+# Changelog
+
+All notable changes to `forge-jobs-api` are documented here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crate uses
+[Semantic Versioning](https://semver.org/). Entries start at 0.4.0.
+
+## [0.4.0] - unreleased
+
+### Added
+
+- `build_router_with(storage, RouterOptions)`: `MutationAccess::ReadOnly`
+  mounts only the reads (`POST /jobs/list` included); `PayloadAccess::Hidden`
+  and `HiddenFor(queues)` withhold payloads from `GET /jobs/inspect/{id}` and
+  `GET /cron` (`payload: null`, `payload_redacted: true`) and refuse a
+  `payload_search` that could reach a hidden queue with a `400`;
+  `policies_known` and `config_owner` are reported to clients.
+- `GET /capabilities` (`CapabilitiesDto`): read-only, payload visibility,
+  `payload_hidden_queues`, `policies_known`, `config_owner`.
+- `QueueOverviewDto.policy` (`QueuePolicyDto`: `delete_on_success`,
+  `never_dead`), read from the serving process's registered policies.
+- `StatusRequest.queue_name`: `POST /jobs/retry-all-by-status` can be scoped
+  to one queue.
+- Features `sqlite` and `tls-rustls-ring` (both default) forwarding to
+  `forge-jobs`, so a Postgres-only consumer can leave SQLite out with
+  `default-features = false`. The `jobs-server` binary requires `sqlite`.
+
+### Changed
+
+- `GET /queue/workers`: a batched worker's slot reports `in_flight` as the
+  number of jobs its process holds in progress, not 0 or 1.
+- `build_router(storage)` is `build_router_with(storage, RouterOptions::default())`;
+  its routes and responses are unchanged apart from the added fields.
