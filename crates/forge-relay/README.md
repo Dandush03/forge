@@ -523,12 +523,64 @@ relay policy (`delete_on_success`, `never_dead`). The panel adapts:
   elsewhere would not survive a restart. **`paused` persists** across
   restarts — the relay never resets it — so a paused route stays paused
   until someone resumes it (with `read_only = false`, or in the database).
-- **Empty timeline, latency and per-queue charts.** A delivered job is
-  deleted with its timeline events, so there is nothing per job to chart.
-  Use the Grafana dashboard for throughput and latency until Forge grows
-  aggregate metrics.
+- **Throughput and latency from aggregate metrics.** A delivered job is
+  deleted and leaves no timeline event, so the charts read per-minute
+  aggregates instead (see below): the Overview timeline, its latency charts
+  and the per-queue metrics show enqueued, delivered ("completed"), retried
+  and failed counts and processing/total latency, and each queue card shows
+  **delivered (last hour)** in place of a `done` count. There is no
+  `started` count. Below a minute's resolution (the `5m` and `30m` windows)
+  a minute's numbers sit whole in the bucket where the minute starts, and
+  the timeline header says "delete-on-success queues at 1-minute
+  resolution".
+- **The Jobs tab offers no Done tab** for a relay queue (or for "All
+  queues" when every queue is a relay queue): no `done` row ever exists.
+- **The card names processes and slots apart**: `processes 1 · slots 37`
+  is one batched worker process allowed 37 deliveries at once (the route's
+  `concurrency`), not one worker out of 37.
 - **Workers** counts every job a batched worker holds in flight, not just
   the one its heartbeat names.
+
+![The panel on a relay region: throughput and latency from aggregate metrics](../../docs/screenshots/relay_overview.png)
+
+### Aggregate metrics: what is kept, and the latency threshold
+
+Each relay process counts, per route queue and per minute, in memory:
+requests **enqueued** (ingress), **delivered** (`2xx`, then deleted),
+**retried** and **failed** attempts, and the processing (claim to delete)
+and total (enqueue to delete) latency of the delivered ones. Once a minute
+has ended, each process merges its share into Forge's `metric_bucket` table
+under the names `agg_enqueued`, `agg_completed`, `agg_retried`,
+`agg_failed`, `agg_proc_ms` and `agg_total_ms` (adding to what other
+processes wrote; nothing is overwritten), and on shutdown it writes the
+current minute too. A row holds a queue name, a metric name, a minute and
+numbers — no request id, header, body or destination answer.
+
+- **Counts are always recorded.**
+- **Latency is recorded only from at least 5 deliveries.** Latency rows are
+  written only from a contribution — one process's flush of one route and
+  minute — holding at least `forge_jobs::AGGREGATE_LATENCY_MIN_SAMPLES` (5)
+  deliveries; a smaller contribution writes its counts and drops its
+  latency. Contributions of several instances merge into one row (p50
+  count-weighted, p95/p99/max the worst), so a stored latency is always made
+  of contributions of at least five deliveries each. Two instances each
+  delivering 3 requests in a minute record a count of 6 and **no** latency;
+  5 + 3 record the five's latency only.
+- **What the threshold does not hide.** Percentiles are nearest-rank values
+  (rounded to three significant digits above one second), so a p99 or max
+  of a five-delivery minute is one of those five deliveries' timing. The
+  guarantee is that it is one among at least five in the same route and
+  minute, with nothing stored that ties it to a request — not that it is
+  smoothed away.
+- **Best effort.** The numbers are held in memory until written: a process
+  that is killed loses its unwritten minutes, and a failed write loses that
+  flush (logged at `WARN`), like any chart data. Deliveries are never
+  affected.
+- **Retention.** The rows are swept with every other `metric_bucket` row
+  after 30 days by Forge's cleanup loop (the delivery runtime runs it).
+
+Grafana (Prometheus counters and histograms per instance) remains the view
+for alerting and for anything finer than a minute.
 
 ### Security of the management API
 

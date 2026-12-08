@@ -520,6 +520,27 @@ where
     }
 }
 
+/// The relay queues' `metric_bucket` rows as `(queue, metric, count)`.
+/// Asserting on these is asserting the aggregate metrics hold only numbers
+/// per queue and minute: nothing else is selected because nothing else is
+/// in the row.
+async fn aggregate_rows(pool: &PgPool) -> Vec<(String, String, i64)> {
+    sqlx::query_as(
+        "SELECT queue, metric, count FROM metric_bucket WHERE queue = ANY($1) ORDER BY metric",
+    )
+    .bind(vec![SIGNED, TOKEN])
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+fn aggregate_total(rows: &[(String, String, i64)], metric: &str) -> i64 {
+    rows.iter()
+        .filter(|(_, m, _)| m == metric)
+        .map(|(_, _, n)| n)
+        .sum()
+}
+
 async fn start(config: Config) -> RunningRelay {
     app::start(config).await.expect("relay starts")
 }
@@ -1256,6 +1277,47 @@ async fn delivery_is_byte_identical_forwards_host_and_headers_and_leaves_nothing
             .contains("forge_relay_deliveries_total{route=\"signed\"} 1")
     );
     relay.shutdown().await;
+
+    // Shutdown wrote the aggregate metrics: counts per queue and minute,
+    // and still nothing of the request anywhere (metric_bucket included).
+    let agg = aggregate_rows(&pool).await;
+    assert_eq!(aggregate_total(&agg, forge_jobs::metric::AGG_ENQUEUED), 1);
+    assert_eq!(aggregate_total(&agg, forge_jobs::metric::AGG_COMPLETED), 1);
+    assert!(
+        agg.iter()
+            .all(|(q, m, _)| q == SIGNED && forge_jobs::metric::AGGREGATE.contains(&m.as_str())),
+        "only aggregate rows of the route's queue: {agg:?}"
+    );
+    assert!(
+        agg.iter()
+            .all(|(_, m, _)| m != forge_jobs::metric::AGG_PROC_MS
+                && m != forge_jobs::metric::AGG_TOTAL_MS),
+        "one delivery is under the latency threshold"
+    );
+    for needle in [
+        marker,
+        hex_marker.as_str(),
+        hex_sig.as_str(),
+        b64_body.as_str(),
+        b64_sig.as_str(),
+        job_id.as_str(),
+    ] {
+        let n: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM metric_bucket t WHERE t::text LIKE '%' || $1 || '%'",
+        )
+        .bind(needle)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(n, 0, "{needle} in metric_bucket");
+    }
+    let events: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM queue_event WHERE queue_name = ANY($1)")
+            .bind(vec![SIGNED, TOKEN])
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(events, 0, "still no timeline rows after shutdown");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1326,6 +1388,24 @@ async fn a_backlog_is_delivered_in_batches_including_a_v2_row_and_leaves_no_rows
             .contains("forge_relay_deliveries_total{route=\"signed\"} 31")
     );
     relay.shutdown().await;
+
+    // 30 through ingress (the 31st was written straight into the queue),
+    // 31 delivered, all of them counted, still no event row.
+    let agg = aggregate_rows(&pool).await;
+    assert_eq!(aggregate_total(&agg, forge_jobs::metric::AGG_ENQUEUED), 30);
+    assert_eq!(aggregate_total(&agg, forge_jobs::metric::AGG_COMPLETED), 31);
+    let latency = aggregate_total(&agg, forge_jobs::metric::AGG_TOTAL_MS);
+    assert!(
+        latency == 0 || latency >= forge_jobs::AGGREGATE_LATENCY_MIN_SAMPLES,
+        "latency only from contributions of at least the threshold: {latency}"
+    );
+    let events: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM queue_event WHERE queue_name = ANY($1)")
+            .bind(vec![SIGNED, TOKEN])
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(events, 0, "still no timeline rows after shutdown");
 }
 
 #[tokio::test(flavor = "multi_thread")]

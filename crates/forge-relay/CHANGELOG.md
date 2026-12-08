@@ -45,3 +45,11 @@ First release: a durable public HTTP queue server on `forge-jobs` 0.4.
   `2xx`), per route, with fixed buckets.
 - `deploy/grafana/forge-relay.json` (dashboard with a `region` variable)
   and `deploy/prometheus.example.yml` (scrape config adding `region`).
+- **Aggregate metrics** for the panel: per route and minute, requests
+  enqueued (ingress, flushed by `forge_jobs::spawn_aggregate_flush`),
+  delivered, retried and failed, and delivery latency, merged into
+  `metric_bucket` by every instance, the current minute on shutdown. Counts
+  always; latency only from at least 5 deliveries per instance and minute.
+  The panel's timeline, latency and per-queue charts now show relay
+  throughput, and its queue cards "delivered (last hour)". Still no
+  per-request history: no `queue_event` row, no payload, no id.

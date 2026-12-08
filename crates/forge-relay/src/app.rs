@@ -14,8 +14,8 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use forge_jobs::{
-    DefaultRouter, HandlerRegistry, PostgresStorage, QueueHandle, QueueRuntime, Storage,
-    StorageError,
+    AggregateFlush, DefaultRouter, HandlerRegistry, PostgresStorage, QueueHandle, QueueRuntime,
+    Storage, StorageError,
 };
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -91,6 +91,9 @@ pub struct RunningRelay {
     stop: watch::Sender<bool>,
     servers: JoinSet<()>,
     queue: QueueHandle,
+    /// Writes the ingress pool's aggregate metrics (`agg_enqueued`): that
+    /// pool has no queue runtime to do it.
+    ingress_aggregates: AggregateFlush,
     storage: Storage,
     metrics: Arc<Metrics>,
     shutdown_timeout: std::time::Duration,
@@ -123,9 +126,13 @@ impl RunningRelay {
 
     /// Stop accepting requests, let in-flight requests finish, then stop the
     /// workers and wait up to `shutdown_timeout` for in-flight deliveries.
+    ///
+    /// The aggregate metrics held in memory (enqueued at ingress, delivered
+    /// by the workers) are written last, the current minute included.
     pub async fn shutdown(mut self) {
         let _ = self.stop.send(true);
         while self.servers.join_next().await.is_some() {}
+        self.ingress_aggregates.shutdown().await;
         self.queue.shutdown_graceful(self.shutdown_timeout).await;
     }
 }
@@ -149,6 +156,9 @@ pub async fn start(config: Config) -> Result<RunningRelay, RelayError> {
             .jobs
             .set_queue_policy(&route.name, relay_policy())?;
     }
+    // Ingress counts its enqueues per minute in memory; the queue runtime
+    // below flushes the delivery side's counts for its own pool.
+    let ingress_aggregates = forge_jobs::spawn_aggregate_flush(ingress_storage.clone());
 
     let metrics = Arc::new(Metrics::new(config.routes.iter().map(|r| r.name.as_str())));
     let route_metrics = |name: &str| {
@@ -221,6 +231,7 @@ pub async fn start(config: Config) -> Result<RunningRelay, RelayError> {
         stop,
         servers,
         queue,
+        ingress_aggregates,
         storage,
         metrics,
         shutdown_timeout: config.shutdown_timeout,
