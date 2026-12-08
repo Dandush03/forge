@@ -14,8 +14,8 @@
 
 use chrono::{DateTime, Utc};
 use forge_jobs::{
-    DeleteOutcome, EnqueueRequest, JobId, JobRecord, JobStatus, NOOP_ECHO_KIND, Storage,
-    TimelineEventType, cleanup_once,
+    DeleteOutcome, EnqueueRequest, JobId, JobRecord, JobStatus, METRICS_BUCKET_SECS,
+    NOOP_ECHO_KIND, Storage, TimelineEventType, cleanup_once, metric,
 };
 
 use crate::Error;
@@ -53,12 +53,36 @@ pub async fn queue_overview(storage: &Storage) -> Result<Vec<QueueOverviewDto>, 
             .oldest_ready_at(&cfg.name)
             .await?
             .map_or(0, |t| u64::try_from((now - t).num_seconds()).unwrap_or(0));
-        let policy = storage.jobs.queue_policy(&cfg.name).into();
+        let policy = storage.jobs.queue_policy(&cfg.name);
+        let delivered_last_hour = if policy.deletes_on_success() {
+            Some(delivered_since(storage, &cfg.name, now - chrono::Duration::hours(1), now).await?)
+        } else {
+            None
+        };
         let mut dto = overview_dto(cfg, counts, processes, lag);
-        dto.policy = policy;
+        dto.policy = policy.into();
+        dto.delivered_last_hour = delivered_last_hour;
         out.push(dto);
     }
     Ok(out)
+}
+
+/// Jobs of the delete-on-success `queue` delivered in `[from, to]`, summed
+/// from its `agg_completed` rollup rows (one indexed range read).
+async fn delivered_since(
+    storage: &Storage,
+    queue: &str,
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+) -> Result<u64, Error> {
+    let rows = storage
+        .jobs
+        .metric_buckets(Some(queue), &[metric::AGG_COMPLETED], from, to)
+        .await?;
+    Ok(rows
+        .iter()
+        .map(|r| u64::try_from(r.count).unwrap_or(0))
+        .sum())
 }
 
 /// `GET /queue/processes` — live workers, optionally scoped to a queue.
@@ -523,6 +547,13 @@ pub async fn queue_enqueue_demo(
 
 /// `GET /queue/timeline` — bucketed enqueue/start/retry/complete/fail
 /// counts + per-bucket latency percentiles over `[from, to)`.
+///
+/// Default queues come from the event log and the `done` rows;
+/// delete-on-success queues, which keep neither, from their per-minute
+/// aggregate rows ([`metric::AGGREGATE`]), folded into the same fields
+/// (`started` stays theirs to omit). Below a minute's resolution a
+/// minute's aggregates land whole in the bucket holding its start, and
+/// every bucket says so ([`TimelineBucket::aggregate_minute_resolution`]).
 pub async fn queue_timeline_range(
     storage: &Storage,
     from: DateTime<Utc>,
@@ -553,6 +584,7 @@ pub async fn queue_timeline_range(
             total_p50_ms: 0,
             total_p95_ms: 0,
             total_p99_ms: 0,
+            aggregate_minute_resolution: false,
         })
         .collect();
 
@@ -586,18 +618,87 @@ pub async fn queue_timeline_range(
             total[i].push(u64::try_from(lat.total_ms.max(0)).unwrap_or(0));
         }
     }
+    let mut proc_merge = vec![series::LatencyMerge::default(); n_buckets];
+    let mut total_merge = vec![series::LatencyMerge::default(); n_buckets];
+    for i in 0..n_buckets {
+        for (samples, merge) in [
+            (&mut processing[i], &mut proc_merge[i]),
+            (&mut total[i], &mut total_merge[i]),
+        ] {
+            samples.sort_unstable();
+            merge.add(
+                u64::try_from(samples.len()).unwrap_or(u64::MAX),
+                series::percentile(samples, 50),
+                series::percentile(samples, 95),
+                series::percentile(samples, 99),
+            );
+        }
+    }
+
+    let fine = fold_aggregates(
+        storage,
+        (from, usable_to, bucket_seconds),
+        &mut buckets,
+        &mut proc_merge,
+        &mut total_merge,
+    )
+    .await?;
+
     for (i, bucket) in buckets.iter_mut().enumerate() {
-        processing[i].sort_unstable();
-        total[i].sort_unstable();
-        bucket.processing_p50_ms = series::percentile(&processing[i], 50);
-        bucket.processing_p95_ms = series::percentile(&processing[i], 95);
-        bucket.processing_p99_ms = series::percentile(&processing[i], 99);
-        bucket.total_p50_ms = series::percentile(&total[i], 50);
-        bucket.total_p95_ms = series::percentile(&total[i], 95);
-        bucket.total_p99_ms = series::percentile(&total[i], 99);
+        (
+            bucket.processing_p50_ms,
+            bucket.processing_p95_ms,
+            bucket.processing_p99_ms,
+        ) = proc_merge[i].percentiles();
+        (
+            bucket.total_p50_ms,
+            bucket.total_p95_ms,
+            bucket.total_p99_ms,
+        ) = total_merge[i].percentiles();
+        bucket.aggregate_minute_resolution = fine;
     }
 
     Ok(buckets)
+}
+
+/// Fold the per-minute aggregate rows of delete-on-success queues into the
+/// timeline's `buckets` (counts) and latency merges. A minute belongs to
+/// the window when it starts inside it, and lands in the bucket holding
+/// its start (a minute that began before `from` is left out rather than
+/// added to the first bucket on top of the minute starting there).
+/// Returns whether the timeline is finer than a minute and holds aggregate
+/// rows.
+async fn fold_aggregates(
+    storage: &Storage,
+    (from, usable_to, bucket_seconds): (DateTime<Utc>, DateTime<Utc>, i64),
+    buckets: &mut [TimelineBucket],
+    proc_merge: &mut [series::LatencyMerge],
+    total_merge: &mut [series::LatencyMerge],
+) -> Result<bool, Error> {
+    let n_buckets = buckets.len();
+    let agg = storage
+        .jobs
+        .metric_buckets(None, metric::AGGREGATE, from, usable_to)
+        .await?;
+    let fine = bucket_seconds < METRICS_BUCKET_SECS && !agg.is_empty();
+    for r in &agg {
+        let Some(i) = series::bucket_index(r.bucket_start, from, bucket_seconds, n_buckets) else {
+            continue;
+        };
+        let count = u64::try_from(r.count).unwrap_or(0);
+        let b = &mut buckets[i];
+        match r.metric.as_str() {
+            metric::AGG_ENQUEUED => b.enqueued += count,
+            metric::AGG_COMPLETED => b.completed += count,
+            metric::AGG_FAILED => b.failed += count,
+            metric::AGG_RETRIED => b.retried += count,
+            metric::AGG_PROC_MS => proc_merge[i].add_row(r),
+            metric::AGG_TOTAL_MS => total_merge[i].add_row(r),
+            _ => {}
+        }
+    }
+
+    Ok(fine)
 }
 
 // ── metric series (per-queue + per-pod, from the rollup) ─────────────

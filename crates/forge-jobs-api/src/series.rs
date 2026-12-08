@@ -24,13 +24,20 @@ pub const TIMELINE_MAX_BUCKETS: usize = 2_000;
 /// enough for monitoring percentiles.
 pub const TIMELINE_LATENCY_CAP: usize = 50_000;
 
-/// Per-queue throughput + latency metrics read in one scan.
+/// Per-queue throughput + latency metrics read in one scan: the roller's,
+/// and the aggregate ones of delete-on-success queues
+/// ([`metric::AGGREGATE`]), which fold into the same fields.
 pub const QUEUE_METRICS: &[&str] = &[
     metric::ENQUEUED,
     metric::COMPLETED,
     metric::FAILED,
     metric::PROC_MS,
     metric::TOTAL_MS,
+    metric::AGG_ENQUEUED,
+    metric::AGG_COMPLETED,
+    metric::AGG_FAILED,
+    metric::AGG_PROC_MS,
+    metric::AGG_TOTAL_MS,
 ];
 
 /// Per-pod resource gauges read in one scan.
@@ -102,6 +109,69 @@ pub fn series_window(
     (bucket_seconds, n_buckets, usable_to)
 }
 
+/// Percentiles of one timeline bucket merged from several sources: the
+/// raw samples of default queues and the per-minute aggregate rows of
+/// delete-on-success queues. p50 is count-weighted, p95/p99 take the worst
+/// source (ADR 0009's convention for merging percentiles).
+#[derive(Default, Clone, Copy)]
+pub struct LatencyMerge {
+    n: u64,
+    p50_wsum: f64,
+    p95: u64,
+    p99: u64,
+}
+
+impl LatencyMerge {
+    /// Add a source of `n` samples with these percentiles.
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "sample counts and latency ms are far inside f64's exact range"
+    )]
+    pub fn add(&mut self, n: u64, p50: u64, p95: u64, p99: u64) {
+        if n == 0 {
+            return;
+        }
+        self.n += n;
+        self.p50_wsum = (p50 as f64).mul_add(n as f64, self.p50_wsum);
+        self.p95 = self.p95.max(p95);
+        self.p99 = self.p99.max(p99);
+    }
+
+    /// Add a rollup row (an `agg_proc_ms` / `agg_total_ms` bucket).
+    #[allow(
+        clippy::cast_sign_loss,
+        clippy::cast_possible_truncation,
+        reason = "latency ms are non-negative and rounded for display"
+    )]
+    pub fn add_row(&mut self, r: &MetricBucket) {
+        let ms = |v: Option<f64>| v.unwrap_or(0.0).max(0.0).round() as u64;
+        self.add(
+            u64::try_from(r.count.max(0)).unwrap_or(0),
+            ms(r.p50),
+            ms(r.p95),
+            ms(r.p99),
+        );
+    }
+
+    /// `(p50, p95, p99)`, zeros when nothing was added.
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_truncation,
+        reason = "rounded for display"
+    )]
+    pub fn percentiles(&self) -> (u64, u64, u64) {
+        if self.n == 0 {
+            return (0, 0, 0);
+        }
+        (
+            (self.p50_wsum / self.n as f64).round() as u64,
+            self.p95,
+            self.p99,
+        )
+    }
+}
+
 /// Per-output-bucket accumulator for the per-queue series. Counts sum;
 /// latency p50 is count-weighted, p95/p99 take the worst sub-bucket
 /// (percentiles don't merge exactly — ADR 0009).
@@ -140,16 +210,16 @@ pub fn aggregate_series(
         let a = &mut acc[i];
         let count = r.count.max(0) as u64;
         match r.metric.as_str() {
-            metric::ENQUEUED => a.enqueued += count,
-            metric::COMPLETED => a.completed += count,
-            metric::FAILED => a.failed += count,
-            metric::PROC_MS => {
+            metric::ENQUEUED | metric::AGG_ENQUEUED => a.enqueued += count,
+            metric::COMPLETED | metric::AGG_COMPLETED => a.completed += count,
+            metric::FAILED | metric::AGG_FAILED => a.failed += count,
+            metric::PROC_MS | metric::AGG_PROC_MS => {
                 a.proc_count += count;
                 a.proc_p50_wsum = r.p50.unwrap_or(0.0).mul_add(count as f64, a.proc_p50_wsum);
                 a.proc_p95_max = a.proc_p95_max.max(r.p95.unwrap_or(0.0));
                 a.proc_p99_max = a.proc_p99_max.max(r.p99.unwrap_or(0.0));
             }
-            metric::TOTAL_MS => {
+            metric::TOTAL_MS | metric::AGG_TOTAL_MS => {
                 a.total_count += count;
                 a.total_p50_wsum = r.p50.unwrap_or(0.0).mul_add(count as f64, a.total_p50_wsum);
                 a.total_p95_max = a.total_p95_max.max(r.p95.unwrap_or(0.0));

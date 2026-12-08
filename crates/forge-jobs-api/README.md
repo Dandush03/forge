@@ -172,11 +172,20 @@ Reads (always mounted):
 | `GET` | `/storage/info` | Backend identifier + boot-time facts |
 | `GET` | `/queue/overview` | Every queue's counts, settings and `policy` |
 | `GET` | `/queue/processes`, `/queue/workers` | Worker processes and slots; a batched worker's `in_flight` counts every job it holds |
-| `GET` | `/queue/timeline`, `/queue/metric-series`, `/queue/resource-series`, `/queue/db-series` | Chart series |
+| `GET` | `/queue/timeline`, `/queue/metric-series`, `/queue/resource-series`, `/queue/db-series` | Chart series (see below) |
 | `POST` | `/jobs/list` | Filtered job list (the filter is the body) |
 | `GET` | `/jobs/failed`, `/jobs/kinds`, `/jobs/scheduled` | Lists |
 | `GET` | `/jobs/inspect/{id}` | One job, payload redacted where hidden |
 | `GET` | `/cron` | Cron schedules, payload redacted where hidden |
+
+A delete-on-success queue keeps no events and no `done` rows, so its
+throughput and latency come from the per-minute aggregate rows its
+processes merge into the rollup (`agg_*`, see the `forge-jobs` README).
+`/queue/timeline` and `/queue/metric-series` fold them into the same
+fields as every other queue's; a timeline finer than a minute marks each
+bucket `aggregate_minute_resolution: true`, because such a minute sits
+whole in the bucket where it starts. `/queue/overview` reports a
+delete-on-success queue's `delivered_last_hour` (`null` for the others).
 
 Mutations (not mounted when read-only): `POST` `/queue/cleanup`,
 `/queue/{name}/max-workers`, `/queue/{name}/paused`,

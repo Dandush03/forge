@@ -20,6 +20,15 @@ All notable changes to `forge-jobs-api` are documented here. The format follows
   `never_dead`), read from the serving process's registered policies.
 - `StatusRequest.queue_name`: `POST /jobs/retry-all-by-status` can be scoped
   to one queue.
+- The aggregate metrics of delete-on-success queues (`agg_*` rollup rows)
+  are folded into `GET /queue/timeline` and `GET /queue/metric-series`
+  (enqueued, completed, failed, retried and the latency percentiles), so
+  such queues chart like any other. `TimelineBucket.aggregate_minute_resolution`
+  marks a response finer than a minute that holds them (each minute sits in
+  the bucket where it starts).
+- `QueueOverviewDto.delivered_last_hour`: a delete-on-success queue's
+  deliveries in the last hour, from `agg_completed`; `null` for other
+  queues.
 - Features `sqlite` and `tls-rustls-ring` (both default) forwarding to
   `forge-jobs`, so a Postgres-only consumer can leave SQLite out with
   `default-features = false`. The `jobs-server` binary requires `sqlite`.

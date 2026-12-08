@@ -39,6 +39,12 @@ pub struct QueueOverviewDto {
     /// know (see [`CapabilitiesDto::policies_known`]).
     #[serde(default)]
     pub policy: QueuePolicyDto,
+    /// Jobs delivered (succeeded and deleted) in the last hour, from the
+    /// aggregate metrics, for a delete-on-success queue, which keeps no
+    /// `done` rows to count. `None` for every other queue. Covers the
+    /// minutes the serving processes have flushed: up to a minute behind.
+    #[serde(default)]
+    pub delivered_last_hour: Option<u64>,
 }
 
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
@@ -187,6 +193,7 @@ pub fn overview_dto(
         throttled_until: cfg.throttled_until,
         oldest_pending_age_seconds,
         policy: QueuePolicyDto::default(),
+        delivered_last_hour: None,
     }
 }
 
@@ -499,6 +506,13 @@ pub struct TimelineBucket {
     pub total_p50_ms: u64,
     pub total_p95_ms: u64,
     pub total_p99_ms: u64,
+    /// Set on every bucket of a response finer than a minute that folds in
+    /// the per-minute aggregate metrics of delete-on-success queues: those
+    /// queues keep no per-job events, so a minute's counts and latency sit
+    /// whole in the bucket holding the minute's start instead of being
+    /// spread over the finer buckets.
+    #[serde(default)]
+    pub aggregate_minute_resolution: bool,
 }
 
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
