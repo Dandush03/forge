@@ -103,6 +103,17 @@ else; regions never exchange rows.
   claimed within about that time. When the destination answers faster than
   a claim takes, the worker waits (up to one claim's time) for a full batch
   of free slots instead of claiming for the first slot that frees.
+- **Plans that survive a backlog.** Autovacuum usually analyzes the queue
+  table while it is drained, and from such statistics Postgres plans every
+  statement for a nearly empty queue: once a backlog forms, a claim sorts
+  every ready row and delivery falls further behind (measured: 10,000 req/s
+  delivering 2,400 msg/s). So the claim runs on connections of its own
+  started with `enable_sort = off` (one round trip, as before), which walk
+  the claim index in order whatever the statistics say, and a worker whose
+  claim cycles stay slow (three in a row of 100 ms or more, each claiming a
+  full batch) runs `ANALYZE sync_queue` in the background, at most every
+  5 s and never waiting on a vacuum for more than 500 ms. This needs the
+  relay's role to own `sync_queue`, as it does when the relay creates it.
 
 ## Run
 
@@ -391,17 +402,21 @@ starve ingress.
   slots do not each hold a connection: the HTTP request runs without one. Add
   about two connections per route beyond the first when many routes are busy
   at once.
+- **Claims** (no setting): batched claims run on connections of their own
+  (see Architecture), up to `min(4, delivery_max_connections)` per process,
+  opened on the first claim and closed after a minute idle.
 
 Each process also holds one `LISTEN` connection per pool and up to 2 for
 `/readyz`. The budget of a process is therefore
 
 ```text
-ingress_max_connections + delivery_max_connections + 2 (LISTEN) + 2 (readiness)
+ingress_max_connections + delivery_max_connections
+  + min(4, delivery_max_connections) (claims) + 2 (LISTEN) + 2 (readiness)
 ```
 
-20 at the defaults. Keep the sum over every instance of a region, plus
+24 at the defaults. Keep the sum over every instance of a region, plus
 anything else on that server, under its `max_connections` (100 by default).
-Ten instances at the defaults need 200: raise `max_connections` or lower the
+Ten instances at the defaults need 240: raise `max_connections` or lower the
 pools.
 
 ### Failure boundaries
@@ -471,7 +486,11 @@ as the server sets it).
   insert, claim, delete). At 5,000 req/s a minute left 318,000 dead tuples
   against 15,000 live ones, with autovacuum running throttled by its stock
   cost delay; dead entries slow every claim and delete until vacuum removes
-  them. Forge already sets the table's scale factors low (0.05 / 1,000
+  them. Five minutes at 8,000 req/s grew the table to 7.8 GB with 3.6
+  million dead tuples against 3,400 live rows, and while a slow vacuum
+  holds the table its statistics cannot be refreshed, so a backlog that
+  forms then (see Architecture) lasts up to one vacuum pass. **On a
+  production relay database, lift the throttle for this table.** Forge already sets the table's scale factors low (0.05 / 1,000
   rows). On a busy relay database also lift the throttle and look more
   often, as a server or per-table setting chosen by the operator (no
   migration does this):
@@ -504,6 +523,15 @@ delivery.
 | 5,000 msg/s | 0.52 cores | 24 MiB | 0.47 cores | 234 MiB |
 | 8,000 msg/s | 0.85 cores | 24 MiB | 0.76 cores | 239 MiB |
 | 10,000 msg/s | 1.15 cores | 24 MiB | 1.16 cores | 244 MiB (334 MiB after 60 s) |
+
+These rates held flat in every run of the current build: 10 of 10 one-minute
+runs at 8,000 and 10,000 req/s and a 5-minute soak at 8,000 (7,494 msg/s
+delivered of 7,533 in; relay 0.9 cores, Postgres 1.6 cores and 600 MiB with
+its table bloated by vacuum lag). The build before the stale-statistics fix
+(`f246e54`) collapsed in 6 of 19 runs at those rates, to as little as 2,000
+msg/s, with Postgres at its busiest; see [Benchmarks](#benchmarks).
+Postgres CPU in those later runs was higher than in the table (1.2–1.3
+cores at 8,000, 1.4–1.8 at 10,000) as vacuum fell behind.
 
 Roughly **0.11 relay cores and 0.11 Postgres cores per 1,000 msg/s**
 (about 4,500 msg/s per core for the pair), and a relay that stays near
@@ -539,6 +567,15 @@ Caveats:
 - **Bodies.** 64 KiB bodies cost far more WAL and checkpoint I/O per
   message than 1 KiB ones (see [Tuning](#tuning)); size Postgres disk
   throughput for `rate × body size × ~3`.
+- **10,000 msg/s is the edge of one `concurrency = 32` route, not a
+  comfortable rate.** It runs flat, but a backlog that forms there (a
+  destination outage, a vacuum stall) holds level instead of draining: a
+  claim from a backlog takes about twice as long. At 8,000 a provoked
+  backlog drained within the minute. Plan on 8,000 per 32 slots, or raise
+  `concurrency`.
+- **Vacuum.** Every rate here assumes autovacuum keeps up; with the stock
+  throttle it does not for long at these rates (see Tuning). Lift it for
+  `sync_queue`.
 - **The destination.** These are instant answers. Delivery capacity per
   route is `concurrency / (destination latency + claim time)`; a 50 ms
   destination at `concurrency = 32` takes about 590 msg/s, and costs the
@@ -660,6 +697,21 @@ claims of half a batch), the per-round numbers, resource use and the
 rejected options are in [docs/benchmarks.md](../../docs/benchmarks.md#delivery-under-combined-load-second-round);
 the first round's before → after (`51ba836` → the batched build) follows it
 there.
+
+A third round found that build (`f246e54`) bimodal: at 8,000 and 10,000 req/s some
+runs collapsed to 2,000–6,600 msg/s delivered, because autovacuum had
+analyzed the queue table while it was drained and the planner then sorted
+the whole backlog on every claim. Interleaved in one session after the fix
+(60 s each):
+
+| paced | `f246e54` | new |
+|---|---|---|
+| 10,000 req/s | 2 of 4 runs fell behind (2,039 and 6,639 msg/s), two left a backlog of 4,800 and 11,600 rows | 5 of 5 flat (9,461–9,677 msg/s) |
+| 8,000 req/s | 1 of 4 fell behind (5,842 msg/s) | 5 of 5 flat, and a 5-minute soak flat |
+| stale statistics forced, then a 3 s pause | stayed collapsed (2,384 / 3,074 msg/s) until an autovacuum analyzed | plans back in about 4 s; at 8,000 drained, at 10,000 level |
+
+How it was found, the rejected fixes and the limits are in
+[docs/benchmarks.md](../../docs/benchmarks.md#delivery-collapse-under-stale-statistics-third-round).
 
 ## Tests
 

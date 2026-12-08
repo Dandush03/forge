@@ -152,6 +152,239 @@ delivery is a `2xx` from the destination followed by the job row's deletion.
 > below the same scenarios in the rounds); compare rows within it, not with
 > other tables.
 
+## Delivery collapse under stale statistics (third round)
+
+Verification of the second round (`f246e54`) found delivery under
+combined load bimodal: of five 60 s runs on one fresh container, 10,000
+req/s delivered 5,620 msg/s once and 9,521 / 9,738 the other times, and
+8,000 req/s delivered 3,554 msg/s with Postgres at 1.91 cores, its highest
+CPU at its lowest delivery. A pathological state, not noise. This round
+reproduced it, found the cause, fixed it, and measured the fix against
+`f246e54` in the same session.
+
+### Reproduced
+
+Eleven 60 s runs of `f246e54` in a row on one container (1 KiB, one
+instance, `concurrency = 32`, instant destination, 64 clients, paced; each
+run its own database), sampling `pg_stat_statements` per statement, the
+table's live and dead tuples, autovacuum's progress and an `EXPLAIN
+(ANALYZE, BUFFERS)` of the claim every 2 s:
+
+| run | paced | delivered msg/s | backlog | Postgres CPU | full claim, worst |
+|---|---|---|---|---|---|
+| 1 | 5,000 | 4,961 | flat | 0.65 cores | 1 ms |
+| 2 | 10,000 | 9,614 | +161 rows/s, 1,385 at the end | 1.53 cores | 10 ms |
+| 3 | 10,000 | 2,645 | +7,231 rows/s, 437,392 at the end | 1.74 cores | 972 ms |
+| 4 | 8,000 | 7,864 | flat | 1.38 cores | 3 ms |
+| 5 | 10,000 | 2,399 | +7,493 rows/s, 452,830 at the end | 1.88 cores | 930 ms |
+| 6 | 6,000 | 5,937 | flat | 1.04 cores | 1 ms |
+| 7 | 8,000 | 7,781 | flat | 1.25 cores | 29 ms |
+| 8 | 8,000 | 5,427 | +2,493 rows/s, 150,430 at the end | 1.31 cores | 457 ms |
+| 9 | 6,000 | 5,952 | flat | 0.79 cores | 1 ms |
+| 10 | 10,000 | 9,805 | flat | 1.67 cores | 9 ms |
+| 11 | 8,000 | 7,886 | flat | 1.21 cores | 4 ms |
+
+Three of eleven collapsed (10,000: two of four; 8,000: one of four; 6,000
+and 5,000: none). Postgres burnt the most CPU in the runs that delivered
+least, as in the verification. With the interleaved runs under *After*,
+`f246e54` collapsed in 6 of its 19 natural runs this session.
+
+In this series every collapse began the moment the table's first
+autovacuum (vacuum, then analyze) finished, 20–50 s into the run. In the
+third run:
+
+| time | claims (per 2 s) | full claim | ready rows |
+|---|---|---|---|
+| before the first autovacuum | ~1,050 cursor + 10 full | 0.4–0.7 ms | 2–60 |
+| the analyze lands (21 s) | 516 cursor + 8 full | 20 ms | 7,020 |
+| 24 s | 253 cursor + 10 full | 132 ms | 18,328 |
+| 30 s on | full claims only, 9 → 2 | 201 → 973 ms | +10,000 a second |
+
+The full claim, every 200 ms by design, now took longer than 200 ms, so
+every claim became a full one; each took longer as the backlog grew (47,000
+→ 189,000 buffers), and fewer ran. The plan, under load:
+
+```text
+Limit (rows=32) — 436 ms
+  LockRows
+    Sort  Sort Method: external merge  Disk: 8280kB
+      Bitmap Heap Scan on sync_queue (actual rows=150861)  Heap Blocks: exact=63094 lossy=33120
+        Bitmap Index Scan on jq_queue_status_completed (rows=92 estimated, actual rows=285519)
+```
+
+The planner expected 92 ready rows and found 150,861. The statistics it
+trusted came from the autovacuum's analyze, taken while the queue was
+drained: 5,800 live rows against 280,000 dead, almost none ready. From those
+it reckons a sort of every ready row cheap, and the ordered walk of
+`jq_claim_ready` dear. Harmless while the queue is drained; once anything
+(here, the vacuum itself) lets a backlog form, every claim sorts all of it,
+claims fall further behind, and the backlog grows: positive feedback.
+
+**Does it recover?** Only when autovacuum happens to analyze again while the
+backlog is in the table. No natural collapse did within its 60 s. A 180 s run collapsed at
+45 s and got its plans back at about 70 s, when the next autovacuum
+analyzed a table holding 186,000 ready rows; at 10,000 req/s it then had no
+headroom to drain them. Provoking the state on purpose (an `ANALYZE` 8 s into
+the run, while the queue is drained, then the queue paused 3 s so a backlog
+forms) collapsed `f246e54` three times out of three: two runs stayed
+collapsed to the end (2,384 and 3,074 msg/s delivered at 10,000 and 8,000),
+one got its plans back 21 s later when autovacuum happened to analyze
+with the backlog present.
+
+Under the provoked state the other statements went the same way: the claim's
+update joined its picked rows by scanning the table once per row (2.3
+million rows filtered to update 32), and the batched delete and the
+heartbeat looked their ids up by walking the whole of `jq_claim`, whose last
+column is `id`, instead of the primary key (100 ms to 660 ms each). The
+statistics are the cause; the sort is only the most frequent symptom.
+
+### What was tried
+
+| attempt | result |
+|---|---|
+| `SET LOCAL enable_sort = off` in a transaction per claim | plans right, but three round trips a claim instead of one: a claim cycle went from 2.8 to 4.6 ms and 10,000 req/s delivered 7,200–8,400 msg/s |
+| the claim on its own connections, started with `enable_sort = off` (one round trip) | 13 of 13 natural runs flat; under the provoked state 2 of 4 still collapsed (155 and 6,130 msg/s), through the update's join and the delete |
+| the same with `enable_seqscan = off` too | the id lookups moved to whole-index walks of `jq_claim`; all four provoked runs fell behind, two to about 250 msg/s |
+| refreshing the statistics when a claim cycle stays slow, alone | provoked runs recover; natural runs had more short episodes than before, the refresh firing on ordinary vacuum stalls and re-analyzing drained tables |
+| update by id array (`id = ANY (ARRAY(...))`) instead of the join | natural runs worse: under drained statistics the planner walked `jq_claim` for the ids |
+
+### The fix
+
+Two changes in forge-jobs, both in the batched claim path the relay uses;
+no migration, index or dependency, the same statements, the same
+durability and the same ownership guard on delete and reschedule.
+
+1. **The batched claim runs on connections of its own, started with
+   `enable_sort = off`.** The setting travels as a startup option, so a
+   claim stays one round trip. Without sort plans the planner cannot
+   choose to fetch and sort every ready row; it walks `jq_claim_ready` in
+   claim order and stops at the batch, whatever the statistics say. These
+   connections open on demand, at most `min(4, delivery_max_connections)`,
+   close after a minute idle, and run nothing else; every other statement
+   plans as before.
+2. **A worker refreshes the queue table's statistics when its claim cycles
+   stay slow in a backlog.** Three claim cycles in a row of 100 ms or more
+   (claim and delete together), each claiming a full batch, run `ANALYZE
+   sync_queue` in the background: at most once per 5 s per worker, one at
+   a time, with `lock_timeout = 500ms` so a running vacuum is never kept
+   waiting or cancelled (autovacuum yields to a lock waiter after
+   `deadlock_timeout`, 1 s). That mends the plans the setting cannot reach:
+   the claim's update join, the batched delete and the heartbeat. ANALYZE
+   samples 30,000 rows whatever the table's size and took 10–140 ms here.
+   The relay's database role must own `sync_queue` for it (Postgres skips
+   the table with a warning otherwise, and only the first change then
+   applies).
+
+Tests: a Postgres test builds the stale state (a table analyzed while
+nothing was ready, then 5,000 ready rows) and checks from
+`pg_stat_user_indexes` that a batched claim walks `jq_claim_ready` and
+neither sorts through `jq_claim` / `jq_queue_status_completed` nor scans
+the table; without the claim connections' setting it fails. Two more check
+that the refresh analyzes the table and gives up within its timeout behind
+a vacuum's lock, and a unit test checks when the refresh fires (only after
+three slow cycles in a row, not twice in 5 s, not while one runs).
+
+### After
+
+Natural runs, the two builds interleaved on one container in the same
+session (the order of the table; 60 s each, the 300 s soak last; host load
+average 8–14):
+
+| run | build | paced | in | delivered | backlog at the end | relay + Postgres CPU | full claim, worst |
+|---|---|---|---|---|---|---|---|
+| 1 | new | 10,000 | 9,888 | 9,643 | 260 | 1.16 + 1.62 | 13 ms |
+| 2 | `f246e54` | 10,000 | 9,873 | 2,039 | 469,080 | 0.73 + 1.92 | 1154 ms |
+| 3 | `f246e54` | 8,000 | 7,904 | 7,860 | 0 | 0.95 + 1.33 | 3 ms |
+| 4 | new | 8,000 | 7,809 | 7,758 | 0 | 0.93 + 1.27 | 6 ms |
+| 5 | new | 10,000 | 9,812 | 9,664 | 0 | 1.14 + 1.40 | 6 ms |
+| 6 | `f246e54` | 10,000 | 9,566 | 9,290 | 4,786 | 1.16 + 1.61 | 7 ms |
+| 7 | `f246e54` | 8,000 | 7,845 | 7,724 | 0 | 0.87 + 1.08 | 2 ms |
+| 8 | new | 8,000 | 7,332 | 7,287 | 0 | 0.87 + 1.19 | 5 ms |
+| 9 | new | 10,000 | 9,870 | 9,677 | 0 | 1.17 + 1.65 | 12 ms |
+| 10 | `f246e54` | 10,000 | 9,876 | 9,478 | 11,633 | 1.20 + 1.70 | 9 ms |
+| 11 | `f246e54` | 8,000 | 7,868 | 7,704 | 0 | 0.86 + 0.95 | 1 ms |
+| 12 | new | 8,000 | 7,724 | 7,675 | 0 | 0.90 + 1.20 | 4 ms |
+| 13 | new | 10,000 | 9,558 | 9,461 | 0 | 1.14 + 1.44 | 5 ms |
+| 14 | `f246e54` | 10,000 | 9,731 | 6,639 | 182,367 | 0.96 + 1.64 | 614 ms |
+| 15 | `f246e54` | 8,000 | 7,962 | 5,842 | 123,971 | 0.81 + 1.23 | 278 ms |
+| 16 | new | 8,000 | 7,934 | 7,882 | 0 | 0.93 + 1.21 | 2 ms |
+| 17 | new | 8,000 (300 s) | 7,533 | 7,494 | 0 | 0.91 + 1.57 | 59 ms |
+| 18 | new | 10,000 | 9,883 | 9,614 | 848 | 1.23 + 1.76 | 12 ms |
+| 19 | new | 8,000 | 7,932 | 7,876 | 0 | 0.91 + 1.21 | 4 ms |
+
+- **New build: 10 of 10 runs at 8,000 and 10,000 flat**, plus the 5-minute
+  soak at 8,000 (7,494 msg/s delivered of 7,533 in, no backlog). The few
+  hundred rows left at 10,000 are the batches in flight at the cut, not
+  growth. The worst full claim was 13 ms in a minute's run and 59 ms in
+  the soak (a vacuum pass), against 278–1,154 ms in the collapses.
+- **`f246e54` in the same sequence: 3 of 8 collapsed** (2,039 msg/s at
+  10,000; 6,639 at 10,000; 5,842 at 8,000) and two more ended with a
+  backlog of 4,800 and 11,600 rows.
+- The refresh ran once in 5 of the 10 one-minute runs and once in the
+  soak: a vacuum pass slows claims enough to trigger it, and an analyze
+  then is cheap.
+
+Provoked (the same drained `ANALYZE` and 3 s pause as above), new build:
+plans were back about 4 s after the pause in each run (the refresh, then
+claims at 0.6–1 ms). At 8,000 the backlog drained within the run (7,888
+delivered, none left). At 10,000 the backlog of 47,000 and 83,000 rows
+stayed level to the end (9,009 and 8,367 msg/s averaged over the run,
+about 9,600 once recovered): with a backlog in the table a claim takes
+about 1 ms instead of 0.3–0.5, which leaves `concurrency = 32` no headroom
+at 10,000 req/s. It drains when the rate drops or with `concurrency = 64`.
+
+**Does a backlog recover now?** Yes, at the rate the route has spare. The
+plans come back within seconds, so the backlog drains at the difference
+between the route's capacity and the incoming rate, with a 32-slot route
+about 15,000 msg/s from a backlog with an instant destination (the drain
+benchmark) against the paced rate. A backlog that forms at the very edge
+of capacity holds level until the load drops.
+
+#### What is still not fixed
+
+- **Vacuum is the bound.** With autovacuum at its stock throttle, a vacuum
+  of this table takes tens of seconds while the relay leaves 25,000 dead
+  tuples a second behind it. The soak's table ended at 7.8 GB of heap with
+  3.6 million dead tuples against 3,400 live rows. ANALYZE cannot run while
+  a vacuum holds the table, so an episode can last one vacuum pass. On a
+  relay database set `autovacuum_vacuum_cost_delay = 0` for `sync_queue`
+  (see the relay's README, Tuning); in the second round that alone gave
+  +3–8 % at 11,000–12,000 req/s.
+- **10,000 req/s is the edge for `concurrency = 32`**, not a comfortable
+  rate: everything flat here, but a backlog that forms there does not
+  drain. 8,000 req/s held with a backlog drained in every provoked run.
+- These are one laptop's numbers (one host for client, destination and
+  relay; Postgres 16 in a colima VM; stock Postgres settings) under heavy
+  unrelated load. Ingress itself fell below the paced rate in a few runs
+  (7,300–7,800 at 8,000).
+
+Resources: at 8,000 msg/s the relay used 0.9 cores and 25 MiB and Postgres
+1.1–1.3 cores and 340–390 MiB (1.6 cores and 600 MiB across the 5-minute
+soak, its table bloated as above); at 10,000, 1.15–1.2 and 1.4–1.8 cores.
+The collapsed runs used *more* Postgres CPU (1.6–1.9 cores) to deliver a
+quarter as much.
+
+### Commands (this round)
+
+The combined run of the second round, 60 s, paced, one at a time on one
+container (`relay-bench` gives each its own database), with the same
+`ps` / `docker stats` sampler, plus every 2 s `pg_stat_statements`
+(per-statement calls and time), `pg_stat_user_tables` (live and dead
+tuples, vacuum and analyze counts), `pg_stat_progress_vacuum` and an
+`EXPLAIN (ANALYZE, BUFFERS)` of the full claim:
+
+```sh
+docker run -d --name relay-bench-pg -e POSTGRES_PASSWORD=postgres \
+  -p 127.0.0.1:55433:5432 postgres:16 \
+  -c shared_preload_libraries=pg_stat_statements
+BENCH_MODES=combined BENCH_INSTANCES=1 BENCH_BODY_BYTES=1024 BENCH_CLIENTS=64 \
+  BENCH_ROUTE_CONCURRENCY=32 BENCH_LATENCY_MS=0 BENCH_RATE=8000 \
+  BENCH_DURATION_SECS=60 BENCH_RELAY_BIN=<build> target/release/examples/relay-bench
+# provoked: 8 s after the first claim, in the run's database
+#   ANALYZE sync_queue;  then 2 s later
+#   UPDATE queue SET paused = true WHERE name = 'bench';  and 3 s later false
+```
+
 ## Delivery under combined load (second round)
 
 The first round (below) left one instance unable to keep up with a paced
