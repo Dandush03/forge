@@ -212,11 +212,27 @@ test('the Retries and Dead tabs each show their own rows', async ({ page }) => {
   await expect(panel(page).locator('.queue-failed-title')).toContainText('☠ Dead')
 })
 
-test('retrying every dead job empties the tab', async ({ page }) => {
+test('retrying every dead job names the queues first, then empties the tab', async ({ page }) => {
   await openTab(page, 'Dead')
   await panel(page).locator('.queue-failed-retry-all').click()
+  // Across every queue, the confirmation lists the queues it reaches.
+  const modal = panel(page).locator('.queue-confirm')
+  await expect(modal).toContainText('Retry every `dead` job in:')
+  await expect(modal).toContainText('default (')
+  await modal.locator('.queue-confirm-go').click()
   await expect(panel(page).locator('.queue-panel-note')).toContainText('Requeued')
   await expect(panel(page).locator('.queue-empty')).toContainText('exhausted its retries')
+})
+
+test('the Retries tab scopes its bulk actions to one queue', async ({ page }) => {
+  await openTab(page, 'Retries')
+  await panel(page).locator('.queue-failed-scope').selectOption('mail')
+  await expect(panel(page).locator('.queue-failed-row td:first-child')).toHaveText(
+    Array(await panel(page).locator('.queue-failed-row').count()).fill('mail'),
+  )
+  await panel(page).locator('.queue-jobs-purge').click()
+  await expect(panel(page).locator('.queue-confirm')).toContainText('in `mail`')
+  await panel(page).locator('.queue-confirm-cancel').click()
 })
 
 test('the Cron tab pauses, edits and fires a schedule', async ({ page }) => {

@@ -10,6 +10,7 @@
  * asserting the same number tomorrow.
  */
 import type {
+  CapabilitiesDto,
   CronScheduleDto,
   JobRowDto,
   QueueClient,
@@ -39,6 +40,102 @@ interface World {
   jobs: JobRowDto[]
   queues: QueueOverviewDto[]
   cron: CronScheduleDto[]
+}
+
+/**
+ * Which kind of server the fake imitates.
+ *
+ * `relay` is a `forge-relay` management mount: read-only, payloads hidden, every
+ * queue deleting on delivery and never dead — so `done` stays at zero and a request
+ * that has failed for a day shows 37 attempts against a `max_attempts` nobody
+ * enforces. It is how the panel looks pointed at a relay, without running one.
+ */
+export interface FakeOptions {
+  readonly relay?: boolean
+}
+
+/** The capabilities a fake server reports. */
+function capabilitiesFor(relay: boolean): CapabilitiesDto {
+  return relay
+    ? {
+        read_only: true,
+        payloads: 'hidden',
+        payload_hidden_queues: [],
+        policies_known: true,
+        config_owner: 'forge-relay',
+      }
+    : {
+        read_only: false,
+        payloads: 'full',
+        payload_hidden_queues: [],
+        policies_known: false,
+        config_owner: null,
+      }
+}
+
+/** A relay world: two routes, nothing done, nothing dead, long retry streaks. */
+function relaySeed(now: number): World {
+  const rand = lcg(20261208)
+  const statuses = ['pending', 'pending', 'in_progress', 'failed']
+  const routes = ['orders', 'payments']
+  const jobs: JobRowDto[] = Array.from({ length: 48 }, (_, i) => {
+    const status = statuses[Math.floor(rand() * statuses.length)]!
+    const enqueued = new Date(now - Math.floor(rand() * 86_400) * 1000).toISOString()
+    return {
+      id: `req-${String(i).padStart(4, '0')}`,
+      queue_name: routes[i % routes.length]!,
+      kind: 'forge_relay.request',
+      status,
+      priority: 0,
+      attempts: status === 'failed' ? 30 + Math.floor(rand() * 20) : status === 'pending' ? 0 : 1,
+      max_attempts: 5,
+      enqueued_at: enqueued,
+      scheduled_at: enqueued,
+      started_at: status === 'pending' ? null : enqueued,
+      completed_at: null,
+      last_error: status === 'failed' ? 'http_503' : null,
+      process_id: status === 'in_progress' ? `${routes[i % 2]}-batch-host-0` : null,
+      dedupe_key: null,
+      heartbeat_at: status === 'in_progress' ? new Date(now - 3000).toISOString() : null,
+    }
+  })
+  const queues: QueueOverviewDto[] = routes.map((name, r) => {
+    const mine = jobs.filter((j) => j.queue_name === name)
+    const of = (st: string) => mine.filter((j) => j.status === st).length
+    return {
+      name,
+      paused: r === 1,
+      max_workers: r === 0 ? 37 : 8,
+      counts: {
+        pending: of('pending'),
+        scheduled: 0,
+        in_progress: of('in_progress'),
+        done: 0,
+        failed: of('failed'),
+        dead: 0,
+      },
+      // One batched worker per route: a single process row holding every in-flight job.
+      processes: [
+        {
+          process_id: `${name}-batch-host-0`,
+          queue_name: name,
+          host_id: 'host-0',
+          started_at: new Date(now - 3600_000).toISOString(),
+          heartbeat_at: new Date(now - 2000).toISOString(),
+          current_job_id: mine.find((j) => j.status === 'in_progress')?.id ?? null,
+        },
+      ],
+      retain_done_days: 7,
+      retain_dead_days: 30,
+      backoff_enabled: true,
+      backoff_base_seconds: 5,
+      backoff_max_seconds: 300,
+      throttled_until: null,
+      oldest_pending_age_seconds: 12,
+      policy: { delete_on_success: true, never_dead: true },
+    }
+  })
+  return { jobs, queues, cron: [] }
 }
 
 /** Build the world, at a fixed instant so every label is reproducible. */
@@ -119,6 +216,7 @@ function seed(now: number): World {
     backoff_max_seconds: 3600,
     throttled_until: null,
     oldest_pending_age_seconds: 42,
+    policy: { delete_on_success: false, never_dead: false },
   }))
   const cron: CronScheduleDto[] = [
     {
@@ -135,6 +233,7 @@ function seed(now: number): World {
       last_error: null,
       created_at: new Date(now - 86_400_000).toISOString(),
       updated_at: new Date(now - 86_400_000).toISOString(),
+      payload_redacted: false,
     },
     {
       name: 'hourly-digest',
@@ -150,6 +249,7 @@ function seed(now: number): World {
       last_error: 'SMTP timeout after 30s',
       created_at: new Date(now - 86_400_000).toISOString(),
       updated_at: new Date(now - 3600_000).toISOString(),
+      payload_redacted: false,
     },
   ]
   return { jobs, queues, cron }
@@ -222,8 +322,9 @@ function bucketCount(from: string, to: string, bucketSecs: number): number {
  * `now` is a parameter so the gallery's timestamps are fixed relative to page load
  * rather than to wall-clock time, which keeps a browser test's assertions stable.
  */
-export function fakeQueue(now = Date.now()): QueueClient {
-  const world = seed(now)
+export function fakeQueue(now = Date.now(), options: FakeOptions = {}): QueueClient {
+  const relay = options.relay === true
+  const world = relay ? relaySeed(now) : seed(now)
   const byId = (id: string) => world.jobs.find((j) => j.id === id)
   const setStatus = (ids: string[], status: string) => {
     let n = 0
@@ -240,6 +341,7 @@ export function fakeQueue(now = Date.now()): QueueClient {
   return {
     health: () => Promise.resolve('ok'),
     storageInfo: () => Promise.resolve({ backend: 'sqlite', detail: 'gallery' } as never),
+    capabilities: () => Promise.resolve(capabilitiesFor(relay)),
 
     queueOverview: () => Promise.resolve(world.queues),
     processes: () => Promise.resolve(world.queues.flatMap((q) => q.processes)),
@@ -354,7 +456,9 @@ export function fakeQueue(now = Date.now()): QueueClient {
         ? Promise.reject(new Error(`no such job: ${id}`))
         : Promise.resolve({
             row,
-            payload: { to: 'someone@example.test', attempt: row.attempts },
+            // A relay withholds the payload: it carries signed requests, not data to browse.
+            payload: relay ? null : { to: 'someone@example.test', attempt: row.attempts },
+            payload_redacted: relay,
             error_history:
               row.last_error === null
                 ? []
@@ -384,7 +488,16 @@ export function fakeQueue(now = Date.now()): QueueClient {
       Promise.resolve(setStatus(world.jobs.filter((j) => j.status === 'failed').map((j) => j.id), 'pending')),
     retryAllByStatus: (body) =>
       Promise.resolve(
-        setStatus(world.jobs.filter((j) => j.status === body.status).map((j) => j.id), 'pending'),
+        setStatus(
+          world.jobs
+            .filter(
+              (j) =>
+                j.status === body.status &&
+                (body.queue_name === null || body.queue_name === undefined || j.queue_name === body.queue_name),
+            )
+            .map((j) => j.id),
+          'pending',
+        ),
       ),
     requeue: (body) => Promise.resolve(setStatus(body.ids, 'pending')),
     remove: (body) => {
@@ -394,7 +507,11 @@ export function fakeQueue(now = Date.now()): QueueClient {
     },
     removeByStatus: (body) => {
       const before = world.jobs.length
-      world.jobs = world.jobs.filter((j) => j.status !== body.status)
+      world.jobs = world.jobs.filter(
+        (j) =>
+          j.status !== body.status ||
+          (body.queue_name !== null && body.queue_name !== undefined && j.queue_name !== body.queue_name),
+      )
       return Promise.resolve(before - world.jobs.length)
     },
     removeDoneOlderThan: () => {
