@@ -51,6 +51,7 @@ use forge_jobs::{
     QueueRuntime, Storage,
 };
 use serde_json::json;
+use sqlx::Connection;
 use sqlx::postgres::PgPoolOptions;
 use testcontainers_modules::postgres::Postgres;
 use testcontainers_modules::testcontainers::ContainerAsync;
@@ -1428,6 +1429,159 @@ async fn finalize_delete_batch_deletes_only_in_progress_rows_of_its_owner() {
     assert_eq!(left.status, JobStatus::Pending, "the status guard holds");
     assert!(b.storage.get_job(&ids[1]).await.unwrap().is_none());
     assert!(b.storage.get_job(&ids[2]).await.unwrap().is_none());
+}
+
+/// Scans of `sync_queue` as the statistics hold them: one entry per index,
+/// and `seq` for sequential scans of the table.
+async fn scans(pool: &sqlx::PgPool) -> std::collections::HashMap<String, i64> {
+    sqlx::query_as::<_, (String, i64)>(
+        "SELECT indexrelname::text, idx_scan FROM pg_stat_user_indexes WHERE relname = 'sync_queue'
+         UNION ALL
+         SELECT 'seq', seq_scan FROM pg_stat_user_tables WHERE relname = 'sync_queue'",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap()
+    .into_iter()
+    .collect()
+}
+
+/// Fill `queue` the way a queue table looks after autovacuum analyzed it
+/// while drained and a backlog formed after: 5,000 rows, all but the last
+/// ten taken when the statistics were gathered, then 5,000 more ready ones.
+/// Ids are the row numbers, zero-padded to eight digits.
+async fn stale_backlog(url: &str, queue: &str) {
+    let insert = |from: u32, to: u32| {
+        format!(
+            "INSERT INTO sync_queue (id, queue_name, kind, payload, status, priority, enqueued_at, scheduled_at)
+             SELECT lpad(g::text, 8, '0'), '{queue}', 'k', '{{}}'::jsonb, 'pending', 0,
+                    now() - interval '1 hour' + g * interval '1 ms', now() - interval '1 hour' + g * interval '1 ms'
+               FROM generate_series({from}, {to}) g"
+        )
+    };
+    // A connection of its own: closing it reports its scans to the
+    // statistics before anything else is counted.
+    let mut setup = sqlx::PgConnection::connect(url).await.unwrap();
+    for sql in [
+        "ALTER TABLE sync_queue SET (autovacuum_enabled = false)".to_owned(),
+        insert(1, 5_000),
+        "UPDATE sync_queue SET status = 'in_progress' WHERE id <= '00004990'".to_owned(),
+        "ANALYZE sync_queue".to_owned(),
+        insert(5_001, 10_000),
+    ] {
+        sqlx::query(&sql).execute(&mut setup).await.unwrap();
+    }
+    setup.close().await.unwrap();
+}
+
+/// [`scans`] once every earlier statement's counts are in. A backend that
+/// goes idle with counts it could not send yet (it sends at most once a
+/// second) sends them up to 10 s later, so the bootstrap's migrations (each
+/// index build counts as a sequential scan) can land late: wait for two
+/// reads 11 s apart to agree, at most three times.
+async fn settled_scans(pool: &sqlx::PgPool) -> std::collections::HashMap<String, i64> {
+    let mut last = scans(pool).await;
+    for _ in 0..3 {
+        tokio::time::sleep(Duration::from_secs(11)).await;
+        let now = scans(pool).await;
+        if now == last {
+            return now;
+        }
+        last = now;
+    }
+    panic!("scan counts did not settle: {last:?}");
+}
+
+/// With statistics that say nothing is ready, a claim from the backlog
+/// still walks `jq_claim_ready` in order and finds its rows by primary key,
+/// instead of sorting every ready row or reading the whole table.
+#[tokio::test]
+async fn claim_batch_walks_the_claim_index_when_stale_statistics_say_nothing_is_ready() {
+    let b = bootstrap().await;
+    let pool = b.storage.pool();
+    stale_backlog(&b.url, "stale").await;
+
+    let before = settled_scans(pool).await;
+    let claimed = b.storage.claim_batch("stale", "w", 32).await.unwrap();
+    let ids: Vec<&str> = claimed.iter().map(|j| j.id.as_str()).collect();
+    let expected: Vec<String> = (4_991..=5_022).map(|n| format!("{n:08}")).collect();
+    assert_eq!(ids, expected, "the oldest ready rows, in claim order");
+
+    // A backend reports its counts when it goes idle; wait for them.
+    let mut after = scans(pool).await;
+    for _ in 0..150 {
+        if after["jq_claim_ready"] > before["jq_claim_ready"] {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        after = scans(pool).await;
+    }
+    assert!(
+        after["jq_claim_ready"] > before["jq_claim_ready"],
+        "the claim walks jq_claim_ready: {before:?} -> {after:?}"
+    );
+    for other in [
+        "seq",
+        "jq_claim",
+        "jq_queue_status_completed",
+        "jq_inflight_heartbeat",
+        "jq_status_enqueued",
+    ] {
+        assert_eq!(
+            after[other], before[other],
+            "the claim does not read the table through {other}"
+        );
+    }
+}
+
+/// `refresh_statistics` analyzes the queue table.
+#[tokio::test]
+async fn refresh_statistics_before_the_queue_table() {
+    let b = bootstrap().await;
+    let pool = b.storage.pool();
+    let analyze_count = || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT analyze_count FROM pg_stat_user_tables WHERE relname = 'sync_queue'",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    };
+    let before = analyze_count().await;
+    b.storage.refresh_statistics().await.unwrap();
+    // The count is reported when the backend goes idle; wait for it.
+    let mut now = analyze_count().await;
+    for _ in 0..150 {
+        if now > before {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        now = analyze_count().await;
+    }
+    assert_eq!(now, before + 1);
+}
+
+/// A vacuum holds the lock `ANALYZE` needs: the refresh gives up within its
+/// lock timeout rather than wait behind it (or make autovacuum give way).
+#[tokio::test]
+async fn refresh_statistics_gives_up_behind_a_vacuum_lock() {
+    let b = bootstrap().await;
+    let mut vacuum = sqlx::PgConnection::connect(&b.url).await.unwrap();
+    sqlx::query("BEGIN").execute(&mut vacuum).await.unwrap();
+    sqlx::query("LOCK TABLE sync_queue IN SHARE UPDATE EXCLUSIVE MODE")
+        .execute(&mut vacuum)
+        .await
+        .unwrap();
+    let started = std::time::Instant::now();
+    let refreshed = b.storage.refresh_statistics().await;
+    assert!(refreshed.is_err(), "the lock was not free");
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "gave up within the lock timeout: {:?}",
+        started.elapsed()
+    );
+    sqlx::query("ROLLBACK").execute(&mut vacuum).await.unwrap();
+    b.storage.refresh_statistics().await.unwrap();
 }
 
 // ── Batched workers of two processes on one database ──────────────────

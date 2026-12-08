@@ -263,6 +263,16 @@ pub trait JobQueue: Send + Sync + std::fmt::Debug {
         self.claim_batch(queue, process_id, max).await
     }
 
+    /// Refresh the planner's statistics for the queue table, so that plans
+    /// follow how many rows it holds now. Batched workers call it when a
+    /// claim from a backlog runs slow (see the batched worker's
+    /// `StatsRefresh`). It must not block on, or cancel, a vacuum of the
+    /// table; skipping the refresh then is fine. The default does nothing,
+    /// for backends without such statistics.
+    async fn refresh_statistics(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// [`Self::heartbeat_job`] for many rows owned by `process_id`: one
     /// status per id, in the order given.
     ///

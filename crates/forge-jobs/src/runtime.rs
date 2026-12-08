@@ -464,6 +464,7 @@ impl QueueRuntime {
                         max_claim,
                         cursor: std::sync::Mutex::default(),
                         job_micros: std::sync::atomic::AtomicU64::new(0),
+                        refresh: std::sync::Mutex::default(),
                     }),
                     shutdown.clone(),
                 ));

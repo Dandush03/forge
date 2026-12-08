@@ -124,7 +124,15 @@ pub struct PostgresStorage {
     /// Set by [`PostgresStorage::defer_wakes`]: plain enqueues commit
     /// without `NOTIFY` and this sender wakes their queues just after.
     deferred_wake: std::sync::OnceLock<Arc<DeferredWake>>,
+    /// The batched claim's own connections, opened on its first claim (see
+    /// [`PostgresStorage::claim_pool`]).
+    claim_pool: std::sync::OnceLock<PgPool>,
 }
+
+/// At most this many connections claim batches at once. Each batched worker
+/// (one per queue) runs one claim at a time, and a claim holds its
+/// connection for about a millisecond.
+const CLAIM_POOL_MAX: u32 = 4;
 
 /// Queues whose plain enqueues committed and whose wake has not been sent
 /// yet, plus the kick of the task that sends it (see
@@ -279,7 +287,10 @@ impl PostgresStorage {
                 .bind(after.id.as_str())
             },
         );
-        let rows = query.fetch_all(&self.pool).await.map_err(map_sqlx_err)?;
+        let rows = query
+            .fetch_all(self.claim_pool())
+            .await
+            .map_err(map_sqlx_err)?;
 
         let mut jobs = rows.iter().map(row_to_job).collect::<Result<Vec<_>>>()?;
         // RETURNING has no order: restore the claim order.
@@ -450,6 +461,41 @@ impl PostgresStorage {
             wake,
             listener_cancel,
             deferred_wake: std::sync::OnceLock::new(),
+            claim_pool: std::sync::OnceLock::new(),
+        })
+    }
+
+    /// The connections batched claims run on: the storage's own settings,
+    /// with sort plans off for the session (`enable_sort = off`, a startup
+    /// option, so a claim stays one round trip). Nothing else runs on them.
+    ///
+    /// Why: the planner's choice for the claim's `ORDER BY ... LIMIT`
+    /// hangs on how many ready rows the statistics say there are, and a
+    /// queue table is usually analyzed (by autovacuum) while it is drained.
+    /// From then on the planner prefers to fetch every ready row and sort
+    /// them over walking `jq_claim_ready` in order: cheap while the queue
+    /// is drained, ruinous once a backlog forms, when each claim sorts the
+    /// whole backlog (150,000 rows took 400 ms and more, measured) and
+    /// claims fall further behind. Without sort plans the claim walks the
+    /// claim index in order, whose cost stays with the rows it takes. The
+    /// batched worker also refreshes the statistics when claims turn slow
+    /// ([`JobQueue::refresh_statistics`]), which mends the plans of the
+    /// other statements too; this keeps the claim, the most frequent of
+    /// them, from needing it.
+    ///
+    /// Connections open on demand (at most [`CLAIM_POOL_MAX`], never more
+    /// than the storage's own cap) and close after a minute idle.
+    fn claim_pool(&self) -> &PgPool {
+        self.claim_pool.get_or_init(|| {
+            let options = (*self.pool.connect_options())
+                .clone()
+                .options([("enable_sort", "off")]);
+            PgPoolOptions::new()
+                .max_connections(CLAIM_POOL_MAX.min(self.max_connections).max(1))
+                .min_connections(0)
+                .idle_timeout(Duration::from_secs(60))
+                .acquire_timeout(Duration::from_secs(10))
+                .connect_lazy_with(options)
         })
     }
 
@@ -707,6 +753,25 @@ impl JobQueue for PostgresStorage {
     ) -> Result<Vec<JobRecord>> {
         self.claim_batch_from(queue, process_id, max, Some(after))
             .await
+    }
+
+    /// `ANALYZE sync_queue`, waiting at most 500 ms for its lock. A vacuum
+    /// of the table holds that lock, and autovacuum gives way to whoever
+    /// waits on it for `deadlock_timeout` (1 s by default): giving up first
+    /// leaves the vacuum alone, which matters more, and it analyzes the
+    /// table itself when it is done. A role that does not own the table
+    /// gets a warning from Postgres and no refresh.
+    async fn refresh_statistics(&self) -> Result<()> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN; SET LOCAL lock_timeout = '500ms'")
+            .await
+            .map_err(map_sqlx_err)?;
+        sqlx::query("ANALYZE sync_queue")
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+        tx.commit().await.map_err(map_sqlx_err)
     }
 
     async fn heartbeat_jobs(

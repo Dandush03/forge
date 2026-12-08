@@ -40,6 +40,12 @@
 //!   few rows and the rest: half a batch on average, so half the throughput
 //!   when the destination is fast. Jobs slower than a claim never wait.
 //!
+//! And one thing gets them out of a backlog again: **a claim cycle that
+//! runs slow while claims come back full refreshes the queue table's
+//! statistics**
+//! ([`crate::JobQueue::refresh_statistics`], at most every
+//! [`REFRESH_EVERY`] per worker, see [`StatsRefresh`]).
+//!
 //! Lowering the share (or pausing the queue) stops new claims; jobs already
 //! running finish. A crash leaves every held row `in_progress` until its
 //! heartbeat goes stale and the reaper revives it, as for a per-slot worker.
@@ -76,6 +82,8 @@ pub(super) struct BatchEnv {
     pub cursor: Mutex<ClaimCursor>,
     /// Smoothed run time of the queue's jobs, in microseconds.
     pub job_micros: AtomicU64,
+    /// When this worker last refreshed the queue table's statistics.
+    pub refresh: Mutex<StatsRefresh>,
 }
 
 /// Fold `sample` into the smoothed value `into` (weight 1/8).
@@ -94,6 +102,71 @@ pub(super) const CURSOR_MARGIN: chrono::TimeDelta = chrono::TimeDelta::milliseco
 /// Longest a worker waits for more of its jobs to finish before a claim
 /// smaller than a batch.
 pub(super) const LINGER_MAX: Duration = Duration::from_millis(5);
+
+/// A claim cycle (the claim and the batched delete beside it) that came back
+/// full and took at least this long is slow (see [`StatsRefresh`]). A
+/// healthy cycle takes a few milliseconds, and a few tens while vacuum
+/// lags; one whose statements read the whole table takes hundreds.
+pub(super) const SLOW_CYCLE: Duration = Duration::from_millis(100);
+
+/// This many slow cycles in a row are taken as a sign that the planner
+/// works from stale statistics: one slow cycle is as likely a vacuum or
+/// checkpoint stall, which a refresh would not help.
+pub(super) const SLOW_STREAK: u32 = 3;
+
+/// A worker refreshes the queue table's statistics at most this often, and
+/// never while its last refresh is still running. Short, because one
+/// refresh can land before the backlog is in the table and count it as
+/// drained again: the next slow claim tries again.
+pub(super) const REFRESH_EVERY: Duration = Duration::from_secs(5);
+
+/// When to refresh the queue table's statistics.
+///
+/// A queue table is usually analyzed (by autovacuum) while it is drained:
+/// almost every row is dead and none is ready. From those statistics the
+/// planner reckons the table a few hundred rows, and plans the claim, the
+/// batched delete and the heartbeat to read all of it: sort every ready row,
+/// or walk a whole index for a few ids. Harmless while the queue is drained;
+/// once a backlog forms, every statement costs the whole backlog, claims
+/// fall further behind, and delivery does not recover until autovacuum
+/// happens to analyze again (measured: a paced 10,000 req/s route fell to
+/// 2,100–2,400 msg/s, its claims or its deletes taking 100 ms to over a
+/// second). Claim cycles that stay slow yet come back full are that state,
+/// so the worker refreshes the statistics then, while the backlog is in the
+/// table to be counted.
+#[derive(Debug, Default)]
+pub(super) struct StatsRefresh {
+    last: Option<Instant>,
+    /// Slow full cycles in a row.
+    streak: u32,
+    /// Set while a refresh runs; cleared by the refresh task.
+    running: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl StatsRefresh {
+    /// Whether a claim cycle that came back full and took `took` calls, at
+    /// `now`, for a refresh: the last [`SLOW_STREAK`] full cycles were
+    /// slow, the last refresh started [`REFRESH_EVERY`] ago or more and has
+    /// ended. If so, it is recorded as started, and the returned flag is to
+    /// be cleared when it ends.
+    fn due(&mut self, now: Instant, took: Duration) -> Option<Arc<std::sync::atomic::AtomicBool>> {
+        let recent = self
+            .last
+            .is_some_and(|at| now.saturating_duration_since(at) < REFRESH_EVERY);
+        if took < SLOW_CYCLE {
+            self.streak = 0;
+            return None;
+        }
+        self.streak += 1;
+        if self.streak < SLOW_STREAK || recent || self.running.load(Ordering::Acquire) {
+            return None;
+        }
+        self.streak = 0;
+        self.last = Some(now);
+        self.running.store(true, Ordering::Release);
+        Some(self.running.clone())
+    }
+}
 
 /// The claim-order position after which a queue's next claim scans, and
 /// when its last full claim started.
@@ -260,8 +333,9 @@ pub(super) async fn batch_worker_loop(
         };
         let started = Instant::now();
         let ((), claimed) = tokio::join!(flush(&env, &process_id, &held, &mut delivered), claim);
+        let cycle = started.elapsed();
         if want > 0 {
-            claim_time = smooth(claim_time, started.elapsed()).min(LINGER_MAX);
+            claim_time = smooth(claim_time, cycle).min(LINGER_MAX);
         }
         let mut got = 0;
         if let Some(claimed) = claimed {
@@ -283,6 +357,9 @@ pub(super) async fn batch_worker_loop(
                 }
             }
             backlog = got == want;
+            if backlog {
+                refresh_statistics_if_due(&env, cycle);
+            }
             if got == want {
                 // A full claim: more work may be waiting for the slots
                 // still free.
@@ -359,6 +436,26 @@ async fn claim(
     };
     lock_cursor(env).advance(&jobs, full);
     Ok(jobs)
+}
+
+/// Refresh the queue table's statistics, in a task of its own, when a claim
+/// cycle that came back full took `took` and [`StatsRefresh`] says so.
+fn refresh_statistics_if_due(env: &BatchEnv, took: Duration) {
+    let due = env
+        .refresh
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .due(Instant::now(), took);
+    let Some(running) = due else { return };
+    let storage = env.storage.clone();
+    let queue = env.queue_name.clone();
+    tokio::spawn(async move {
+        tracing::info!(%queue, ?took, "batch worker: a claim cycle ran slow under a backlog; refreshing the queue table's statistics");
+        if let Err(e) = storage.jobs.refresh_statistics().await {
+            tracing::warn!(?e, %queue, "batch worker: statistics refresh failed");
+        }
+        running.store(false, Ordering::Release);
+    });
 }
 
 fn lock_cursor(env: &BatchEnv) -> std::sync::MutexGuard<'_, ClaimCursor> {
@@ -636,5 +733,37 @@ mod tests {
             Duration::from_secs(60) / 8,
             "a hung job counts as at most a minute"
         );
+    }
+
+    #[test]
+    fn statistics_are_refreshed_after_slow_cycles_in_a_row_once_an_interval_one_at_a_time() {
+        let mut refresh = StatsRefresh::default();
+        let t0 = Instant::now();
+        let slow = SLOW_CYCLE;
+        let quick = SLOW_CYCLE.checked_sub(Duration::from_millis(1)).unwrap();
+        let streak = |refresh: &mut StatsRefresh, at: Instant| {
+            (1..SLOW_STREAK).for_each(|_| assert!(refresh.due(at, slow).is_none()));
+            refresh.due(at, slow)
+        };
+        assert!(refresh.due(t0, quick).is_none(), "a quick cycle is healthy");
+        for _ in 1..SLOW_STREAK {
+            assert!(refresh.due(t0, slow).is_none(), "one stall is not enough");
+        }
+        // A quick cycle starts the count again: the full streak is needed.
+        assert!(refresh.due(t0, quick).is_none());
+        // Due after a slow streak.
+        let running = streak(&mut refresh, t0).unwrap();
+        let soon = t0 + REFRESH_EVERY.checked_sub(Duration::from_millis(1)).unwrap();
+        assert!(
+            streak(&mut refresh, soon).is_none(),
+            "not twice within the interval"
+        );
+        let later = t0 + REFRESH_EVERY;
+        assert!(
+            streak(&mut refresh, later).is_none(),
+            "not while the last refresh runs"
+        );
+        running.store(false, Ordering::Release);
+        assert!(refresh.due(later, slow).is_some());
     }
 }
