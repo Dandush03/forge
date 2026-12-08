@@ -51,7 +51,10 @@ tower       = "0.5"
 tower-http  = { version = "0.6", features = ["trace"] }
 tracing-subscriber = { workspace = true }
 
-forge-jobs = { path = "../forge-jobs", version = "0.4.0" }
+# Default features off so a Postgres-only consumer (forge-relay) does not pull
+# the SQLite backend and its C build through this crate; the `sqlite` and
+# `tls-rustls-ring` features below restore forge-jobs' defaults for everyone else.
+forge-jobs = { path = "../forge-jobs", version = "0.4.0", default-features = false }
 # TypeScript bindings for the wire DTOs — see the `ts` feature. Optional and off
 # by default; `cargo test --features ts` writes them and a consumer pays nothing.
 ts-rs      = { version = "12", optional = true, features = ["chrono-impl", "serde-json-impl"] }
@@ -59,9 +62,15 @@ ts-rs      = { version = "12", optional = true, features = ["chrono-impl", "serd
 [dev-dependencies]
 # `ServiceExt::oneshot` drives the router in tests without a socket.
 tower = { version = "0.5", features = ["util"] }
+# The tests run against an in-memory SQLite whatever features are chosen.
+forge-jobs = { path = "../forge-jobs", features = ["sqlite"] }
 
 [features]
-default = []
+# forge-jobs' own defaults, so `forge-jobs-api = "0.4"` builds what it always did.
+default = ["sqlite", "tls-rustls-ring"]
+# The embedded backend; the `jobs-server` binary needs it.
+sqlite = ["forge-jobs/sqlite"]
+tls-rustls-ring = ["forge-jobs/tls-rustls-ring"]
 # Emit TypeScript for every DTO that crosses the wire. Test-time only, and it
 # needs the same feature on forge-jobs so the types it embeds come with it.
 ts = ["dep:ts-rs", "forge-jobs/ts"]
@@ -74,6 +83,7 @@ postgres = ["forge-jobs/postgres"]
 [[bin]]
 name = "jobs-server"
 path = "src/bin/jobs-server.rs"
+required-features = ["sqlite"]
 
 [lints]
 workspace = true
