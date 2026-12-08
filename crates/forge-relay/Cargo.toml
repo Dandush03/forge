@@ -8,12 +8,16 @@ description = "A durable public HTTP queue server on forge-jobs: each configured
 license = "MIT OR Apache-2.0"
 repository.workspace = true
 readme = "README.md"
-# A deployable service, not a library for crates.io.
-publish = false
+keywords = ["queue", "relay", "http", "postgres", "durable"]
+categories = ["command-line-utilities", "web-programming::http-server", "asynchronous"]
+publish = true
+# The rehearsal stack and the container recipe build from the repository
+# root and drive Docker; they are of no use in the published crate.
+exclude = ["deploy/", "Dockerfile"]
 
 [dependencies]
 # Postgres-only, ring for TLS: no SQLite, so no C toolchain beyond what ring needs.
-forge-jobs  = { path = "../forge-jobs", default-features = false, features = ["postgres", "tls-rustls-ring"] }
+forge-jobs  = { path = "../forge-jobs", version = "0.4.0", default-features = false, features = ["postgres", "tls-rustls-ring"] }
 tokio       = { workspace = true }
 serde       = { workspace = true }
 serde_json  = { workspace = true }

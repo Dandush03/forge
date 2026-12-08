@@ -15,10 +15,10 @@ on Postgres (deployed service).** Battle-tested against ~2K tickets +
 
 ```toml
 [dependencies]
-forge-jobs = "0.1"
+forge-jobs = "0.4"
 
 # Enable the optional Postgres adapter for deployed multi-replica use:
-forge-jobs = { version = "0.1", features = ["postgres"] }
+forge-jobs = { version = "0.4", features = ["postgres"] }
 ```
 
 Pre-publish (using the workspace directly):
@@ -30,7 +30,7 @@ forge-jobs = { git = "https://github.com/dandush03/forge" }
 
 ## Status
 
-`0.1` — internal API mostly stable. A few naming passes may happen
+`0.4` — internal API mostly stable. A few naming passes may happen
 pre-`1.0`. Pin a specific version if you want byte-for-byte
 reproducibility during this window.
 
@@ -62,6 +62,14 @@ reproducibility during this window.
   prove a retry would also fail (`thread_not_found`, 404, deleted
   upstream resource) skip the retry budget entirely. No more burning
   five attempts × backoff curve for a permanently-gone resource.
+- **Opt-in queue policies** (`QueuePolicy`, registered per queue with
+  `QueueRuntime::with_queue_policy`): `delete_on_success()` deletes a job
+  row the moment its handler succeeds, and `never_dead()` never moves a job
+  to `dead` or expires one that has not succeeded. Policies live in code,
+  not in the database: every process sharing the queue must register them.
+- **`JobOutcome::Retry { after, reason }`**: retry one job no sooner than
+  `after` (an upstream `Retry-After`) without cooling down the whole queue,
+  unlike `Throttled`.
 - **Opt-in batched queues** for high-volume, short jobs:
   `QueueRuntime::with_claim_batch(queue, n)` runs one worker per process
   that keeps the queue's share of `max_workers` jobs in flight, claims up

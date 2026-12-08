@@ -18,6 +18,71 @@ detail (header names, signature prefixes, handshake parameters) is
 configuration. Examples of real provider integrations live in the projects
 that consume the relay.
 
+## Headline numbers
+
+| path | measured (one instance, route `concurrency = 32`) |
+|---|---|
+| ingress only, 1 KiB, 64 clients | ~19,000–21,000 req/s, p99 ~4–9 ms |
+| ingress only, 1 KiB, 16 clients | ~6,800 req/s |
+| ingress only, 64 KiB bodies | ~2,700 req/s |
+| ingress at quiet load, p50 / p99 | ~1.6 / 2.1 ms |
+| drain only (backlog, ingress stopped) | ~9,000–15,500 msg/s |
+| combined, backlog flat over 60 s | 8,000 req/s held in every run; 10,000 req/s held in every run after the stale-statistics fix, but a backlog formed at 10,000 holds level instead of draining |
+| **planning figure** | **8,000 msg/s per instance at `concurrency = 32`** |
+| resources at 8,000–10,000 msg/s | relay ~0.85–1.2 cores, ~21–25 MB RSS; Postgres ~0.9–1.3 cores, ~270–290 MB |
+
+> **Laptop numbers, not a production capacity claim.** Apple M5 Max laptop,
+> Postgres 16 in a colima VM (14 vCPU), `fsync` and `synchronous_commit`
+> on, 1 KiB bodies unless stated, one relay instance, route
+> `concurrency = 32`, a destination that answers instantly, and the host
+> under other load (load average 7–13). Measure on your own hardware before
+> sizing; see [Sizing](#sizing) and [Benchmarks](#benchmarks).
+
+## Install and run
+
+```sh
+cargo install forge-relay --locked
+```
+
+It needs Rust 1.92 or newer and a C compiler (for `ring`); it has no SQLite
+and no other native dependency. Write a routes file, for example
+`relay.toml`:
+
+```toml
+listen = "0.0.0.0:8080"
+database_url_env = "RELAY_DATABASE_URL"
+
+[[route]]
+name = "orders"
+path = "/in/orders"
+destination_url = "https://app.internal/hooks/orders"
+forward_headers = ["content-type"]
+verifier = { kind = "bearer", secret_env = "ORDERS_TOKEN" }
+```
+
+Then point the relay at it and give it the variables the file names:
+
+```sh
+export FORGE_RELAY_CONFIG=./relay.toml                      # required: the routes file
+export RELAY_DATABASE_URL=postgres://relay:…@db.internal/relay  # named by database_url_env
+export ORDERS_TOKEN=…                                       # named by the route's secret_env
+export RUST_LOG=info                                        # optional
+forge-relay
+```
+
+```sh
+curl -i -H "Authorization: Bearer $ORDERS_TOKEN" \
+  -H 'content-type: application/json' -d '{"id":1}' \
+  http://127.0.0.1:8080/in/orders                           # 200 once it is stored
+```
+
+The relay creates Forge's schema on start, so its database role needs DDL
+rights on its own database and should own `sync_queue` (see
+[Architecture](#architecture)). `FORGE_RELAY_LISTEN`,
+`FORGE_RELAY_DATABASE_URL`, `FORGE_RELAY_OPS_LISTEN` and
+`FORGE_RELAY_OPS_TOKEN` override the file's global settings. Every key is in
+[Configuration](#configuration).
+
 ## What it is, and what it is not
 
 It is:
@@ -115,7 +180,7 @@ else; regions never exchange rows.
   5 s and never waiting on a vacuum for more than 500 ms. This needs the
   relay's role to own `sync_queue`, as it does when the relay creates it.
 
-## Run
+## Run from the repository
 
 ```sh
 export FORGE_RELAY_CONFIG=/etc/forge-relay/relay.toml
@@ -124,8 +189,9 @@ export ORDERS_SECRET=…          # whatever variables relay.toml names
 cargo run -p forge-relay --release
 ```
 
-Or as a container, built from the repository root, with the routes file
-mounted at `/etc/forge-relay/relay.toml`:
+Or as a container, built from the root of the forge repository (the
+`Dockerfile` is not in the published crate), with the routes file mounted
+at `/etc/forge-relay/relay.toml`:
 
 ```sh
 docker build -f crates/forge-relay/Dockerfile -t forge-relay .
@@ -146,7 +212,8 @@ and parse errors never quote the file. Unknown keys anywhere are refused.
 Four global settings can be overridden from the environment, and the
 environment wins: `FORGE_RELAY_LISTEN`, `FORGE_RELAY_DATABASE_URL`,
 `FORGE_RELAY_OPS_LISTEN`, `FORGE_RELAY_OPS_TOKEN`. Nothing else is read from
-the environment except the variables the file names (and `RUST_LOG`).
+the environment except the variables the file names (and `RUST_LOG`). A
+variable that is set but empty counts as unset.
 
 ```toml
 listen = "0.0.0.0:8080"
@@ -190,7 +257,7 @@ verifier = { kind = "bearer", secret_env = "BILLING_TOKEN" }
 | `readiness_timeout_secs` | `2` | — | deadline of the `/readyz` probe (and of acquiring its connection) |
 | `shutdown_timeout_secs` | `30` | — | how long shutdown waits for in-flight deliveries |
 | `ops_listen` | unset | a socket address; `FORGE_RELAY_OPS_LISTEN` overrides | private listener for `/metrics` |
-| `ops_token_env` | unset | the token (from `FORGE_RELAY_OPS_TOKEN`, else this variable) is required with `ops_listen` and at least 16 characters; naming an unset variable is an error | bearer token of the ops listener |
+| `ops_token_env` | unset | the token (from `FORGE_RELAY_OPS_TOKEN`, else this variable) is required with `ops_listen` and at least 16 characters; naming a variable that is unset or empty is an error unless `FORGE_RELAY_OPS_TOKEN` is set | bearer token of the ops listener |
 | `[[route]]` | — | at least one; names and paths unique | the routes |
 
 ### Route settings (`[[route]]`)
@@ -510,42 +577,54 @@ as the server sets it).
 
 Measured on one laptop (Apple M5 Max; Postgres 16 in a colima VM with
 14 vCPUs, stock settings, `fsync` and `synchronous_commit` on, `fdatasync`
-about 60 µs; client, mock destination and relay on the same host), one
-instance at the defaults, 1 KiB bodies, `concurrency = 32`, an instant
-destination, paced load with a flat backlog. CPU is cores in use over the
-window; memory is the relay's RSS and the Postgres container's memory
-(page cache excluded). Each message is one ingress request plus one
-delivery.
+about 60 µs; client, mock destination and relay on the same host, which
+carried other load, load average 7–13), one instance at the defaults,
+1 KiB bodies, `concurrency = 32`, an instant destination, paced load with a
+flat backlog. CPU is cores in use over the window; memory is the relay's
+RSS and the Postgres container's memory (page cache excluded). Each
+message is one ingress request plus one delivery. **These are laptop
+numbers, not a production capacity claim.**
 
 | sustained rate (in = out) | relay CPU | relay RSS | Postgres CPU | Postgres memory |
 |---|---|---|---|---|
-| 2,000 msg/s | 0.22 cores | 24 MiB | 0.19 cores | 226 MiB |
-| 5,000 msg/s | 0.52 cores | 24 MiB | 0.47 cores | 234 MiB |
-| 8,000 msg/s | 0.85 cores | 24 MiB | 0.76 cores | 239 MiB |
-| 10,000 msg/s | 1.15 cores | 24 MiB | 1.16 cores | 244 MiB (334 MiB after 60 s) |
+| 1,000 msg/s | ~0.12 cores | ~21–25 MB | ~0.12 cores | — |
+| 8,000–10,000 msg/s | ~0.85–1.2 cores | ~21–25 MB | ~0.9–1.3 cores | ~270–290 MB (601 MiB in the 5-minute soak at 8,000) |
 
-These rates held flat in every run of the current build: 10 of 10 one-minute
-runs at 8,000 and 10,000 req/s and a 5-minute soak at 8,000 (7,494 msg/s
-delivered of 7,533 in; relay 0.9 cores, Postgres 1.6 cores and 600 MiB with
-its table bloated by vacuum lag). The build before the stale-statistics fix
-(`f246e54`) collapsed in 6 of 19 runs at those rates, to as little as 2,000
-msg/s, with Postgres at its busiest; see [Benchmarks](#benchmarks).
-Postgres CPU in those later runs was higher than in the table (1.2–1.3
-cores at 8,000, 1.4–1.8 at 10,000) as vacuum fell behind.
+The rule of thumb is **~0.11 relay cores and ~0.11 Postgres cores per
+1,000 msg/s**, with a relay that stays near 25 MB whatever the rate. In
+runs where vacuum fell behind, Postgres used more (up to 1.4–1.8 cores at
+10,000 in the third benchmark round), which is why vacuum is tuned below.
+Ingress alone (deliveries paused) took about 1.1 relay cores and 1.1
+Postgres cores for 21,000 req/s.
 
-Roughly **0.11 relay cores and 0.11 Postgres cores per 1,000 msg/s**
-(about 4,500 msg/s per core for the pair), and a relay that stays near
-25 MiB whatever the rate. Ingress alone (deliveries paused) took 1.1 relay
-cores and 1.1 Postgres cores for 21,000 req/s.
+Combined steady state, backlog flat over 60 s: 8,000 req/s held in every
+run (7,849 and 7,682 msg/s delivered in two verification runs, and a
+5-minute soak flat), and 10,000 req/s held in every 60 s run after the
+stale-statistics fix (9,606 and 9,378 msg/s delivered). The build before
+that fix (`f246e54`) collapsed in some runs at those rates, to as little as
+2,000 msg/s; see [Benchmarks](#benchmarks).
 
-Starting points, with headroom for bursts, vacuum and checkpoints (about
-2× the measured CPU):
+**Plan on 8,000 msg/s per instance at `concurrency = 32`.** `concurrency`
+is a regional total split across a region's instances, so adding instances
+adds availability and ingress headroom but does not raise one route's
+delivery ceiling: for more, raise `concurrency` (up to 64) or split the
+traffic over routes, and measure.
 
-| sustained rate | relay instances | Postgres |
+Starting point per region:
+
+| | relay | Postgres |
 |---|---|---|
-| up to 2,000 msg/s | 2 × (1 vCPU, 256 MiB) for availability | 2 vCPU, 4 GiB, SSD |
-| up to 5,000 msg/s | 2 × (1 vCPU, 256 MiB) | 2–4 vCPU, 8 GiB, SSD with fast `fsync` |
-| up to 10,000 msg/s | 2 × (2 vCPU, 512 MiB); one route needs `concurrency` ≥ 32 (64 for margin) | 4 vCPU, 8–16 GiB, NVMe; vacuum tuned as above |
+| hundreds of msg/s | 2 instances × (1 vCPU, 512 MB), for availability | 1 vCPU, 2 GB, SSD |
+| up to the planning figure (8,000 msg/s) | 2 instances × (1 vCPU, 512 MB) | 2 vCPU, 4 GB, SSD |
+
+And on that database:
+
+- `ALTER TABLE sync_queue SET (autovacuum_vacuum_cost_delay = 0);` (see
+  [Tuning](#tuning));
+- the relay's database role owns `sync_queue` (it does when the relay
+  created it), so the stale-statistics refresh can run `ANALYZE`;
+- budget **24 connections per relay process** at the defaults (see
+  [Pools and the connection budget](#pools-and-the-connection-budget)).
 
 Caveats:
 
@@ -626,6 +705,7 @@ Caveats:
 
 ## Rehearsal
 
+In the forge repository (not in the published crate),
 `deploy/compose.rehearsal.yml` and `deploy/rehearse.sh` run a **single-host
 logical simulation** of one `signed` route (`deploy/relay.rehearsal.toml`:
 `hmac_sha256` in `x-signature` plus a `query_echo` handshake): two regions
@@ -672,6 +752,15 @@ cargo build --release -p forge-relay --bin forge-relay --example relay-bench
 BENCH_DATABASE_URL=postgres://postgres:postgres@127.0.0.1:55433/postgres \
   target/release/examples/relay-bench
 ```
+
+What the optimisation work before 0.1.0 bought, from the first internal
+build (`51ba836`) to this release, same laptop and settings as [Sizing](#sizing):
+
+| measure | first build | 0.1.0 |
+|---|---|---|
+| ingress, 1 KiB, 64 clients | 2,210 req/s | ~21,000 req/s |
+| drain, `concurrency = 32`, instant destination | 791 msg/s | ~11,500 msg/s |
+| highest combined rate with a flat backlog | under 1,000 req/s | 8,000–10,000 req/s |
 
 Delivery under combined load, old (`26eeb2d`, the first batched build)
 against new in the same session, one instance at the defaults,
