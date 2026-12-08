@@ -64,6 +64,7 @@ jobs:
             forge-relay:
               - *workspace
               - 'crates/forge-jobs/**'
+              - 'crates/forge-jobs-api/**'
               - 'crates/forge-relay/**'
 
   # ── Global: formatting (cheap, whole-workspace) ──────────────────────
