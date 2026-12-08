@@ -70,6 +70,13 @@ pub const MAX_BATCH_WINDOW: Duration = Duration::from_millis(1000);
 /// Largest accepted `ingress_batch_max_requests`.
 pub const MAX_BATCH_REQUESTS: usize = 10_000;
 
+/// Default mount point of the management API on the operations listener.
+pub const DEFAULT_MANAGEMENT_PREFIX: &str = "/forge";
+/// Default size of the management API's own connection pool.
+pub const DEFAULT_MANAGEMENT_CONNECTIONS: u32 = 2;
+/// Largest accepted `management.max_connections`.
+pub const MAX_MANAGEMENT_CONNECTIONS: u32 = 16;
+
 /// Paths a route may not take: the public health endpoints and the private
 /// operations endpoint.
 pub const RESERVED_PATHS: &[&str] = &["/livez", "/readyz", "/metrics"];
@@ -204,6 +211,35 @@ pub struct Route {
     pub challenge: Option<Challenge>,
 }
 
+/// Whether the management API returns payloads.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ManagementPayloads {
+    /// No payload leaves the relay, and payload search is refused (the
+    /// default).
+    #[default]
+    Hidden,
+    /// Payloads, including the stored signature headers, are returned.
+    Full,
+}
+
+/// The optional management API (forge-jobs-api) mounted on the operations
+/// listener, for Forge's monitoring panel.
+#[derive(Debug, Clone)]
+pub struct Management {
+    /// Where it is nested on the operations listener, e.g. `/forge`.
+    pub path_prefix: String,
+    /// Its own bearer token; never the operations (`/metrics`) token.
+    pub token: Secret,
+    /// Mount only the reads (the default).
+    pub read_only: bool,
+    /// Whether payloads are returned.
+    pub payloads: ManagementPayloads,
+    /// Connections of its own pool on the regional database.
+    pub max_connections: u32,
+}
+
 /// Everything the relay needs, resolved and validated.
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -238,6 +274,8 @@ pub struct Config {
     pub ops_listen: Option<SocketAddr>,
     /// Bearer token of the operations listener.
     pub ops_token: Option<Secret>,
+    /// The management API on the operations listener, when enabled.
+    pub management: Option<Management>,
     /// The routes, at least one.
     pub routes: Vec<Route>,
 }
@@ -262,8 +300,22 @@ struct FileConfig {
     shutdown_timeout_secs: Option<u64>,
     ops_listen: Option<SocketAddr>,
     ops_token_env: Option<String>,
+    management: Option<FileManagement>,
     #[serde(default, rename = "route")]
     routes: Vec<FileRoute>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileManagement {
+    #[serde(default)]
+    enabled: bool,
+    path_prefix: Option<String>,
+    token_env: Option<String>,
+    read_only: Option<bool>,
+    #[serde(default)]
+    payloads: ManagementPayloads,
+    max_connections: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -408,6 +460,11 @@ impl Config {
             }
             None => None,
         };
+        let management = file
+            .management
+            .map(|m| resolve_management(m, &env))
+            .transpose()?
+            .flatten();
         let routes = file
             .routes
             .into_iter()
@@ -436,6 +493,7 @@ impl Config {
             shutdown_timeout: secs(file.shutdown_timeout_secs, 30),
             ops_listen: override_or("ops_listen", file.ops_listen)?,
             ops_token,
+            management,
             routes,
         };
         config.validate()?;
@@ -502,18 +560,75 @@ impl Config {
             }
         }
         match (&self.ops_listen, &self.ops_token) {
-            (Some(_), None) => Err(ConfigError::Missing {
-                key: "ops_token".to_owned(),
-                hint: format!(
-                    "required with ops_listen: set {ENV_PREFIX}OPS_TOKEN or `ops_token_env`"
-                ),
-            }),
-            (Some(_), Some(t)) if t.expose().len() < 16 => {
-                Err(invalid("ops_token", "must be at least 16 characters"))
+            (Some(_), None) => {
+                return Err(ConfigError::Missing {
+                    key: "ops_token".to_owned(),
+                    hint: format!(
+                        "required with ops_listen: set {ENV_PREFIX}OPS_TOKEN or `ops_token_env`"
+                    ),
+                });
             }
-            _ => Ok(()),
+            (Some(_), Some(t)) if t.expose().len() < 16 => {
+                return Err(invalid("ops_token", "must be at least 16 characters"));
+            }
+            _ => {}
         }
+        self.management
+            .as_ref()
+            .map_or(Ok(()), |m| m.validate(self))
     }
+}
+
+impl Management {
+    /// The management rules: it lives on the operations listener, under a
+    /// prefix of its own, behind a token of its own.
+    pub fn validate(&self, config: &Config) -> Result<(), ConfigError> {
+        if config.ops_listen.is_none() {
+            return Err(ConfigError::Missing {
+                key: "ops_listen".to_owned(),
+                hint: "management.enabled needs the private operations listener; it is never \
+                       mounted on the public one"
+                    .to_owned(),
+            });
+        }
+        validate_prefix(&self.path_prefix).map_err(|r| invalid("management.path_prefix", r))?;
+        if self.token.expose().len() < 16 {
+            return Err(invalid(
+                "management.token_env",
+                "the token must be at least 16 characters",
+            ));
+        }
+        if config.ops_token.as_ref().is_some_and(|ops| {
+            crate::verifier::tokens_match(ops.expose().as_bytes(), self.token.expose().as_bytes())
+        }) {
+            return Err(invalid(
+                "management.token_env",
+                "must differ from the operations token: the /metrics scraper must not be able \
+                 to read the management API",
+            ));
+        }
+        if !(1..=MAX_MANAGEMENT_CONNECTIONS).contains(&self.max_connections) {
+            return Err(invalid(
+                "management.max_connections",
+                format!("must be 1-{MAX_MANAGEMENT_CONNECTIONS}"),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// A management prefix: one or more plain segments, no trailing `/`, and
+/// clear of `/metrics`, which the operations listener serves itself.
+fn validate_prefix(prefix: &str) -> Result<(), String> {
+    validate_path_shape(prefix)?;
+    if prefix == "/" || prefix.ends_with('/') {
+        return Err("must name at least one segment and not end with `/`".to_owned());
+    }
+    let lower = prefix.to_ascii_lowercase();
+    if lower == "/metrics" || lower.starts_with("/metrics/") {
+        return Err("must not be or sit under `/metrics`".to_owned());
+    }
+    Ok(())
 }
 
 impl Route {
@@ -730,6 +845,36 @@ fn resolve_route(
     })
 }
 
+/// The `[management]` table: `None` while disabled (its other keys unread).
+fn resolve_management(
+    m: FileManagement,
+    env: &impl Fn(&str) -> Option<String>,
+) -> Result<Option<Management>, ConfigError> {
+    if !m.enabled {
+        return Ok(None);
+    }
+    let token_env = m.token_env.ok_or_else(|| ConfigError::Missing {
+        key: "management.token_env".to_owned(),
+        hint: "required when management.enabled: name the variable that holds its bearer token"
+            .to_owned(),
+    })?;
+    let token = env(&token_env)
+        .map(Secret)
+        .ok_or_else(|| ConfigError::Missing {
+            key: "management.token_env".to_owned(),
+            hint: unset(&token_env),
+        })?;
+    Ok(Some(Management {
+        path_prefix: m
+            .path_prefix
+            .unwrap_or_else(|| DEFAULT_MANAGEMENT_PREFIX.to_owned()),
+        token,
+        read_only: m.read_only.unwrap_or(true),
+        payloads: m.payloads,
+        max_connections: m.max_connections.unwrap_or(DEFAULT_MANAGEMENT_CONNECTIONS),
+    }))
+}
+
 /// `reqwest::Url`'s parse error, without naming the `url` crate directly.
 mod url_error {
     pub(super) type ParseError = <reqwest::Url as std::str::FromStr>::Err;
@@ -760,6 +905,15 @@ fn valid_name(name: &str) -> bool {
 }
 
 fn validate_path(path: &str) -> Result<(), String> {
+    validate_path_shape(path)?;
+    let normalized = path.trim_end_matches('/').to_ascii_lowercase();
+    if RESERVED_PATHS.contains(&normalized.as_str()) {
+        return Err(format!("`{path}` is reserved for health or operations"));
+    }
+    Ok(())
+}
+
+fn validate_path_shape(path: &str) -> Result<(), String> {
     if !path.starts_with('/') || path.len() > 256 {
         return Err("must start with `/` and be at most 256 characters".to_owned());
     }
@@ -772,10 +926,6 @@ fn validate_path(path: &str) -> Result<(), String> {
             "only letters, digits and `/ - _ . ~`, without empty segments (no parameters or wildcards)"
                 .to_owned(),
         );
-    }
-    let normalized = path.trim_end_matches('/').to_ascii_lowercase();
-    if RESERVED_PATHS.contains(&normalized.as_str()) {
-        return Err(format!("`{path}` is reserved for health or operations"));
     }
     Ok(())
 }
@@ -830,6 +980,7 @@ mod tests {
     const ENV: &[(&str, &str)] = &[
         ("RELAY_DB", "postgres://u:pw@db/relay"),
         ("RELAY_OPS", "ops-token-0123456789"),
+        ("RELAY_MGMT", "management-token-0123456789"),
         ("SIGNED_SECRET", "signed-secret-value"),
         ("SIGNED_HANDSHAKE_TOKEN", "handshake-token-value"),
         ("TOKEN_ROUTE_TOKEN", "route-token-value"),
@@ -1020,6 +1171,101 @@ mod tests {
         assert!(e.contains("at least 16"), "{e}");
         let e = err(&EXAMPLE.replace("ops_token_env = \"RELAY_OPS\"", ""));
         assert!(e.contains("ops_token"), "{e}");
+    }
+
+    fn with_management(table: &str) -> String {
+        format!("{EXAMPLE}\n        [management]\n{table}\n")
+    }
+
+    #[test]
+    fn management_is_off_by_default_and_ignored_while_disabled() {
+        assert!(load(EXAMPLE).unwrap().management.is_none());
+        let c = load(&with_management(
+            "enabled = false\ntoken_env = \"UNSET_VAR\"",
+        ))
+        .unwrap();
+        assert!(c.management.is_none(), "a disabled section reads nothing");
+        assert!(err(&with_management("enabled = false\nbogus = 1")).contains("bogus"));
+    }
+
+    #[test]
+    fn management_defaults_are_read_only_hidden_and_small() {
+        let c = load(&with_management(
+            "enabled = true\ntoken_env = \"RELAY_MGMT\"",
+        ))
+        .unwrap();
+        let m = c.management.unwrap();
+        assert_eq!(m.path_prefix, "/forge");
+        assert!(m.read_only);
+        assert_eq!(m.payloads, ManagementPayloads::Hidden);
+        assert_eq!(m.max_connections, 2);
+        assert_eq!(m.token.expose(), "management-token-0123456789");
+        assert!(
+            !format!("{m:?}").contains("management-token"),
+            "token redacted"
+        );
+        let tuned = load(&with_management(
+            "enabled = true\ntoken_env = \"RELAY_MGMT\"\npath_prefix = \"/ops/forge\"\n\
+             read_only = false\npayloads = \"full\"\nmax_connections = 3",
+        ))
+        .unwrap()
+        .management
+        .unwrap();
+        assert_eq!(tuned.path_prefix, "/ops/forge");
+        assert!(!tuned.read_only);
+        assert_eq!(tuned.payloads, ManagementPayloads::Full);
+        assert_eq!(tuned.max_connections, 3);
+    }
+
+    #[test]
+    fn management_rules_are_checked() {
+        let on = "enabled = true\ntoken_env = \"RELAY_MGMT\"";
+        let e = err(&with_management("enabled = true"));
+        assert!(e.contains("management.token_env"), "{e}");
+        let e = err(&with_management(
+            "enabled = true\ntoken_env = \"UNSET_VAR\"",
+        ));
+        assert!(e.contains("UNSET_VAR"), "{e}");
+        let e = err(&with_management(on).replace("ops_listen = \"127.0.0.1:9090\"", ""));
+        assert!(e.contains("ops_listen"), "{e}");
+        for bad in [
+            "/metrics",
+            "/Metrics/x",
+            "/",
+            "/forge/",
+            "forge",
+            "/a//b",
+            "/{x}",
+        ] {
+            let e = err(&with_management(&format!("{on}\npath_prefix = \"{bad}\"")));
+            assert!(e.contains("management.path_prefix"), "{bad}: {e}");
+        }
+        for bad in ["0", "17"] {
+            let e = err(&with_management(&format!("{on}\nmax_connections = {bad}")));
+            assert!(e.contains("management.max_connections"), "{e}");
+        }
+        let e = err(&with_management(&format!("{on}\npayloads = \"some\"")));
+        assert!(e.contains("unknown variant"), "{e}");
+        // The same token as the /metrics scraper is refused, without echoing it.
+        let same = "enabled = true\ntoken_env = \"RELAY_OPS\"";
+        let e = err(&with_management(same));
+        assert!(e.contains("must differ from the operations token"), "{e}");
+        assert!(!e.contains("ops-token-0123456789"), "{e}");
+        let env: Vec<_> = ENV
+            .iter()
+            .copied()
+            .map(|(k, v)| {
+                if k == "RELAY_MGMT" {
+                    (k, "short")
+                } else {
+                    (k, v)
+                }
+            })
+            .collect();
+        let e = Config::from_toml(&with_management(on), env_of(&env))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("at least 16"), "{e}");
     }
 
     #[test]

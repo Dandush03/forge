@@ -18,6 +18,9 @@ exclude = ["deploy/", "Dockerfile"]
 [dependencies]
 # Postgres-only, ring for TLS: no SQLite, so no C toolchain beyond what ring needs.
 forge-jobs  = { path = "../forge-jobs", version = "0.4.0", default-features = false, features = ["postgres", "tls-rustls-ring"] }
+# The read-only management API for Forge's monitoring panel (`[management]`).
+# Default features off: no SQLite backend, the relay's own TLS choice.
+forge-jobs-api = { path = "../forge-jobs-api", version = "0.4.0", default-features = false }
 tokio       = { workspace = true }
 serde       = { workspace = true }
 serde_json  = { workspace = true }

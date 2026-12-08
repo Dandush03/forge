@@ -1,5 +1,6 @@
 //! Wiring: storage, the queue policy, Forge workers, the public listener,
-//! the optional private operations listener, and graceful shutdown.
+//! the optional private operations listener (with the optional management
+//! API), and graceful shutdown.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -7,8 +8,9 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::Router;
-use axum::extract::State;
+use axum::extract::{Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use forge_jobs::{
@@ -20,7 +22,7 @@ use tokio::sync::watch;
 use tokio::task::JoinSet;
 
 use crate::batcher::{BatchLimits, Batcher};
-use crate::config::{Config, Route, Secret};
+use crate::config::{Config, Management, ManagementPayloads, Route, Secret};
 use crate::delivery::{DeliveryHandler, Forwarder, RouteDelivery};
 use crate::health::Readiness;
 use crate::ingress::{self, RouteIngress, Shared};
@@ -207,20 +209,7 @@ pub async fn start(config: Config) -> Result<RunningRelay, RelayError> {
         stopped.clone(),
     );
 
-    let ops_addr = match (config.ops_listen, config.ops_token.clone()) {
-        (Some(addr), Some(token)) => {
-            let listener = bind(addr).await?;
-            let bound = local_addr(&listener, addr)?;
-            let ops = Arc::new(OpsState {
-                token,
-                storage: storage.clone(),
-                metrics: metrics.clone(),
-            });
-            serve(&mut servers, listener, ops_router(ops), stopped);
-            Some(bound)
-        }
-        _ => None,
-    };
+    let ops_addr = start_ops(&config, &storage, &metrics, &mut servers, stopped).await?;
 
     for route in &config.routes {
         log_route(route);
@@ -236,6 +225,42 @@ pub async fn start(config: Config) -> Result<RunningRelay, RelayError> {
         metrics,
         shutdown_timeout: config.shutdown_timeout,
     })
+}
+
+/// Bind the private operations listener, when configured: `/metrics`, and
+/// the management API under its prefix when enabled.
+async fn start_ops(
+    config: &Config,
+    storage: &Storage,
+    metrics: &Arc<Metrics>,
+    servers: &mut JoinSet<()>,
+    stopped: watch::Receiver<bool>,
+) -> Result<Option<SocketAddr>, RelayError> {
+    let (Some(addr), Some(token)) = (config.ops_listen, config.ops_token.clone()) else {
+        return Ok(None);
+    };
+    let listener = bind(addr).await?;
+    let bound = local_addr(&listener, addr)?;
+    let ops = Arc::new(OpsState {
+        token,
+        storage: storage.clone(),
+        metrics: metrics.clone(),
+    });
+    let mut router = ops_router(ops);
+    if let Some(management) = &config.management {
+        router = router.nest(
+            &management.path_prefix,
+            management_router(config, management).await?,
+        );
+        tracing::info!(
+            prefix = %management.path_prefix,
+            read_only = management.read_only,
+            payloads = ?management.payloads,
+            "management API mounted on the operations listener",
+        );
+    }
+    serve(servers, listener, router, stopped);
+    Ok(Some(bound))
 }
 
 /// A Forge storage handle on the regional database with a pool of `max`
@@ -336,21 +361,70 @@ struct OpsState {
     metrics: Arc<Metrics>,
 }
 
-/// The private operations router: `/metrics` behind a bearer token. Forge's
-/// management router is never mounted.
+/// The private operations router: `/metrics` behind the operations token.
+/// The management API, when enabled, is nested beside it behind its own.
 fn ops_router(state: Arc<OpsState>) -> Router {
     Router::new()
         .route("/metrics", get(metrics))
         .with_state(state)
 }
 
-async fn metrics(State(state): State<Arc<OpsState>>, headers: HeaderMap) -> Response {
+/// Forge's management API (forge-jobs-api) over its own small pool, with
+/// the relay policy registered on every route's queue — so the reported
+/// policies and any cleanup it runs are the relay's — behind its own bearer
+/// token. Read-only and with payloads hidden unless configured otherwise.
+async fn management_router(config: &Config, m: &Management) -> Result<Router, RelayError> {
+    let storage = open_storage(config, m.max_connections, false).await?;
+    for route in &config.routes {
+        storage.jobs.set_queue_policy(&route.name, relay_policy())?;
+    }
+    let opts = forge_jobs_api::RouterOptions::default()
+        .with_mutations(if m.read_only {
+            forge_jobs_api::MutationAccess::ReadOnly
+        } else {
+            forge_jobs_api::MutationAccess::All
+        })
+        .with_payloads(match m.payloads {
+            ManagementPayloads::Full => forge_jobs_api::PayloadAccess::Full,
+            _ => forge_jobs_api::PayloadAccess::Hidden,
+        })
+        .with_policies_known(true)
+        .with_config_owner(WORKER_PREFIX);
+    let token = Arc::new(m.token.clone());
+    Ok(forge_jobs_api::build_router_with(Arc::new(storage), opts)
+        // Its own fallback, so an unknown path under the prefix passes
+        // the token check too instead of falling through unauthenticated.
+        .fallback(|| async { StatusCode::NOT_FOUND })
+        .layer(middleware::from_fn_with_state(
+            token,
+            require_management_token,
+        )))
+}
+
+/// Every management request, unknown paths included, needs the management
+/// token: a `401` says nothing about which routes exist.
+async fn require_management_token(
+    State(token): State<Arc<Secret>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if !bearer_matches(request.headers(), &token) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    next.run(request).await
+}
+
+fn bearer_matches(headers: &HeaderMap, token: &Secret) -> bool {
     let given = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
         .unwrap_or_default();
-    if !crate::verifier::tokens_match(given.as_bytes(), state.token.expose().as_bytes()) {
+    crate::verifier::tokens_match(given.as_bytes(), token.expose().as_bytes())
+}
+
+async fn metrics(State(state): State<Arc<OpsState>>, headers: HeaderMap) -> Response {
+    if !bearer_matches(&headers, &state.token) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     (

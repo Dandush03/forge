@@ -50,6 +50,7 @@ const SIGNED_SECRET: &str = "test-signed-secret-not-real";
 const HANDSHAKE_TOKEN: &str = "test-handshake-token-not-real";
 const ROUTE_TOKEN: &str = "test-route-token-not-real";
 const OPS_TOKEN: &str = "test-ops-token-0123456789";
+const MGMT_TOKEN: &str = "test-management-token-0123456789";
 const PUBLIC_HOST: &str = "relay-public.example.test";
 const SIGNED_DEST_PATH: &str = "/signed/in";
 const TOKEN_DEST_PATH: &str = "/token/in";
@@ -231,6 +232,7 @@ fn test_env(db: &TestDb) -> Vec<(&'static str, String)> {
     vec![
         ("TEST_RELAY_DATABASE_URL", db.url.clone()),
         ("TEST_RELAY_OPS_TOKEN", OPS_TOKEN.to_owned()),
+        ("TEST_RELAY_MGMT_TOKEN", MGMT_TOKEN.to_owned()),
         ("TEST_SIGNED_SECRET", SIGNED_SECRET.to_owned()),
         ("TEST_HANDSHAKE_TOKEN", HANDSHAKE_TOKEN.to_owned()),
         ("TEST_ROUTE_TOKEN", ROUTE_TOKEN.to_owned()),
@@ -240,6 +242,19 @@ fn test_env(db: &TestDb) -> Vec<(&'static str, String)> {
 fn config2(db: &TestDb, signed_dest: &str, token_dest: &str) -> Config {
     let env = test_env(db);
     Config::from_toml(&routes_toml(signed_dest, token_dest), |name| {
+        env.iter().find(|(k, _)| *k == name).map(|(_, v)| v.clone())
+    })
+    .expect("test config is valid")
+}
+
+/// [`config`] plus a `[management]` table.
+fn config_with_management(db: &TestDb, management: &str) -> Config {
+    let env = test_env(db);
+    let text = format!(
+        "{}\n[management]\n{management}\n",
+        routes_toml("http://127.0.0.1:9/unused", "http://127.0.0.1:9/unused")
+    );
+    Config::from_toml(&text, |name| {
         env.iter().find(|(k, _)| *k == name).map(|(_, v)| v.clone())
     })
     .expect("test config is valid")
@@ -1339,6 +1354,23 @@ async fn a_503_is_retried_and_the_job_is_deleted_after_the_200() {
         text.contains("forge_relay_deliveries_total{route=\"signed\"} 1"),
         "{text}"
     );
+    // Two forward attempts were timed; one delivery's age was recorded.
+    assert!(
+        text.contains("forge_relay_delivery_duration_seconds_count{route=\"signed\"} 2"),
+        "{text}"
+    );
+    assert!(
+        text.contains("forge_relay_delivery_age_seconds_count{route=\"signed\"} 1"),
+        "{text}"
+    );
+    assert!(
+        text.contains("forge_relay_delivery_age_seconds_bucket{route=\"signed\",le=\"+Inf\"} 1"),
+        "{text}"
+    );
+    assert!(
+        text.contains("forge_relay_delivery_age_seconds_count{route=\"token\"} 0"),
+        "{text}"
+    );
     relay.shutdown().await;
 }
 
@@ -1603,4 +1635,192 @@ async fn cleanup_at_large_ages_never_removes_undelivered_jobs() {
     for row in rows(&pool).await {
         assert_eq!(Envelope::from_payload(&row.payload).unwrap(), envelope);
     }
+}
+
+// ─── management API ────────────────────────────────────────────────────
+
+/// A request to the operations listener with an optional bearer token.
+async fn ops_request(
+    relay: &RunningRelay,
+    method: reqwest::Method,
+    path: &str,
+    token: Option<&str>,
+    body: Option<serde_json::Value>,
+) -> (StatusCode, String) {
+    let mut req = client().request(
+        method,
+        format!("http://{}{path}", relay.ops_addr().unwrap()),
+    );
+    if let Some(t) = token {
+        req = req.bearer_auth(t);
+    }
+    if let Some(b) = body {
+        req = req
+            .header("content-type", "application/json")
+            .body(b.to_string());
+    }
+    let resp = req.send().await.unwrap();
+    (resp.status(), resp.text().await.unwrap())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_management_api_is_not_mounted_by_default() {
+    let db = test_db().await;
+    let cfg = config(&db, "http://127.0.0.1:9/unused");
+    assert!(cfg.management.is_none());
+    let relay = start(cfg).await;
+    for token in [None, Some(OPS_TOKEN), Some(MGMT_TOKEN)] {
+        let (status, _) = ops_request(
+            &relay,
+            reqwest::Method::GET,
+            "/forge/capabilities",
+            token,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+    relay.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_management_api_is_read_only_hides_payloads_and_needs_its_own_token() {
+    use reqwest::Method;
+    let db = test_db().await;
+    let cfg = config_with_management(&db, "enabled = true\ntoken_env = \"TEST_RELAY_MGMT_TOKEN\"");
+    let storage = db.storage(&cfg).await;
+    pause_all(&storage, true).await;
+    let relay = start(cfg).await;
+    let pool = db.pool().await;
+
+    let body = sample_body("management-secret-marker");
+    let sig = sign(&body);
+    assert_eq!(
+        post_on_signed(&relay, &body, Some(&sig)).await,
+        StatusCode::OK
+    );
+    let stored = rows(&pool).await;
+    assert_eq!(stored.len(), 1);
+    let id = stored[0].id.clone();
+
+    // Its own token: none, a wrong one and the /metrics token are refused,
+    // on real and unknown paths alike.
+    for path in [
+        "/forge/capabilities",
+        "/forge/queue/overview",
+        "/forge/nope",
+    ] {
+        for token in [None, Some("wrong-token-0123456789"), Some(OPS_TOKEN)] {
+            let (status, _) = ops_request(&relay, Method::GET, path, token, None).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{path} with {token:?}");
+        }
+    }
+    // And the management token cannot scrape /metrics.
+    let (status, _) = ops_request(&relay, Method::GET, "/metrics", Some(MGMT_TOKEN), None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = ops_request(&relay, Method::GET, "/metrics", Some(OPS_TOKEN), None).await;
+    assert_eq!(status, StatusCode::OK, "the scrape still works");
+    // Nothing of it on the public listener.
+    let (status, _, _) = get(format!("http://{}/forge/capabilities", relay.public_addr())).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let mgmt = Some(MGMT_TOKEN);
+    let (status, caps) = ops_request(&relay, Method::GET, "/forge/capabilities", mgmt, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let caps: serde_json::Value = serde_json::from_str(&caps).unwrap();
+    assert_eq!(caps["read_only"], true);
+    assert_eq!(caps["payloads"], "hidden");
+    assert_eq!(caps["policies_known"], true);
+    assert_eq!(caps["config_owner"], "forge-relay");
+
+    // The relay policy is reported for every route's queue.
+    let (_, overview) = ops_request(&relay, Method::GET, "/forge/queue/overview", mgmt, None).await;
+    let overview: serde_json::Value = serde_json::from_str(&overview).unwrap();
+    for name in [SIGNED, TOKEN] {
+        let q = overview
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|q| q["name"] == name)
+            .unwrap_or_else(|| panic!("{name} in the overview"));
+        assert_eq!(
+            q["policy"],
+            serde_json::json!({ "delete_on_success": true, "never_dead": true })
+        );
+    }
+
+    // The job is listed and inspectable, without its payload.
+    let list = serde_json::json!({ "filter": {}, "limit": 10, "offset": 0 });
+    let (status, page) =
+        ops_request(&relay, Method::POST, "/forge/jobs/list", mgmt, Some(list)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page.contains(&id));
+    let (status, job) = ops_request(
+        &relay,
+        Method::GET,
+        &format!("/forge/jobs/inspect/{id}"),
+        mgmt,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let job_json: serde_json::Value = serde_json::from_str(&job).unwrap();
+    assert_eq!(job_json["payload"], serde_json::Value::Null);
+    assert_eq!(job_json["payload_redacted"], true);
+    for leaked in [page.as_str(), job.as_str()] {
+        assert!(
+            !leaked.contains("management-secret-marker"),
+            "body leaked: {leaked}"
+        );
+        assert!(!leaked.contains(&sig), "signature leaked: {leaked}");
+        assert!(!leaked.contains("body_b64"), "envelope leaked: {leaked}");
+    }
+    // A payload search would be a content oracle.
+    let search = serde_json::json!({
+        "filter": { "payload_search": "management-secret" }, "limit": 10, "offset": 0
+    });
+    let (status, _) =
+        ops_request(&relay, Method::POST, "/forge/jobs/list", mgmt, Some(search)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // No destructive route exists, and nothing moved.
+    for (path, body) in [
+        (
+            "/forge/jobs/delete".to_owned(),
+            serde_json::json!({ "ids": [id] }),
+        ),
+        (
+            "/forge/jobs/delete-by-status".to_owned(),
+            serde_json::json!({ "status": "pending" }),
+        ),
+        (
+            "/forge/jobs/retry-all-by-status".to_owned(),
+            serde_json::json!({ "status": "failed" }),
+        ),
+        (
+            "/forge/jobs/requeue".to_owned(),
+            serde_json::json!({ "ids": [id] }),
+        ),
+        ("/forge/jobs/enqueue-demo".to_owned(), serde_json::json!({})),
+        ("/forge/queue/cleanup".to_owned(), serde_json::json!({})),
+        (
+            format!("/forge/queue/{SIGNED}/paused"),
+            serde_json::json!({ "paused": false }),
+        ),
+        (
+            format!("/forge/queue/{SIGNED}/max-workers"),
+            serde_json::json!({ "n": 9 }),
+        ),
+    ] {
+        let (status, _) = ops_request(&relay, Method::POST, &path, mgmt, Some(body)).await;
+        assert!(
+            status == StatusCode::NOT_FOUND || status == StatusCode::METHOD_NOT_ALLOWED,
+            "{path} answered {status}"
+        );
+    }
+    let after = rows(&pool).await;
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].id, id);
+    assert_eq!(after[0].status, "pending");
+    relay.shutdown().await;
 }
