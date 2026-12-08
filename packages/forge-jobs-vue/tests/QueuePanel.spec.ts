@@ -136,7 +136,7 @@ describe('QueueCard', () => {
     const { wrapper } = await card({
       processes: [processRow(), processRow({ process_id: 'p2', current_job_id: 'j9' })],
     })
-    expect(wrapper.find('.queue-card-meta').text()).toBe('workers 2/4 · in-flight 1')
+    expect(wrapper.find('.queue-card-meta').text()).toBe('processes 2 · slots 4 · in-flight 1')
   })
 
   it('shows the dot state', async () => {

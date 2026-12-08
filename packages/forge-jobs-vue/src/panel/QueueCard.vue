@@ -71,6 +71,13 @@ onBeforeUnmount(() => clearInterval(tick))
 
 const liveWorkers = computed(() => props.queue.processes.length)
 /**
+ * A delete-on-success queue's deliveries in the last hour, from the server's
+ * aggregate metrics; `null` on any other queue, or from an older server.
+ */
+const delivered = computed(() =>
+  policy.value.delete_on_success ? (props.queue.delivered_last_hour ?? null) : null,
+)
+/**
  * The larger of the heartbeats naming a job and the queue's `in_progress` count: a
  * batched worker is one process row running many jobs, and its heartbeat names
  * only one of them.
@@ -155,8 +162,11 @@ function cleanupNow(): void {
       <span :class="pulseClass(queue.paused, liveWorkers)" />
       <h3 class="queue-card-name">{{ queue.name }}</h3>
       <span v-for="badge in badges" :key="badge" class="queue-policy-badge">{{ badge }}</span>
-      <span class="queue-card-meta">
-        workers {{ liveWorkers }}/{{ queue.max_workers }} · in-flight {{ inFlight }}
+      <span
+        class="queue-card-meta"
+        title="Processes: live worker processes on this queue. Slots: jobs it may run at once."
+      >
+        processes {{ liveWorkers }} · slots {{ queue.max_workers }} · in-flight {{ inFlight }}
       </span>
       <span
         v-if="throttled !== null"
@@ -166,8 +176,8 @@ function cleanupNow(): void {
         throttled · resuming in {{ throttled }}s
       </span>
       <div class="queue-card-controls">
-        <label v-if="tunable" class="queue-card-workers">
-          Workers
+        <label v-if="tunable" class="queue-card-workers" title="Jobs this queue may run at once">
+          Slots
           <input
             type="number"
             :min="LIMITS.workers.min"
@@ -176,7 +186,9 @@ function cleanupNow(): void {
             @change="setWorkers"
           />
         </label>
-        <span v-else class="queue-card-workers">Workers {{ queue.max_workers }}</span>
+        <span v-else class="queue-card-workers" title="Jobs this queue may run at once">
+          Slots {{ queue.max_workers }}
+        </span>
         <button
           v-if="!readOnly"
           class="queue-card-pause"
@@ -203,6 +215,15 @@ function cleanupNow(): void {
       >
         <span class="queue-chip-n">{{ queue.counts[chip.key] }}</span>
         <span class="queue-chip-label">{{ chip.label }}</span>
+      </li>
+      <!-- It counts its deliveries instead, from the aggregate metrics. -->
+      <li
+        v-if="delivered !== null"
+        class="queue-chip is-done"
+        :class="{ 'is-zero': delivered === 0 }"
+      >
+        <span class="queue-chip-n">{{ delivered }}</span>
+        <span class="queue-chip-label">delivered (last hour)</span>
       </li>
     </ul>
 

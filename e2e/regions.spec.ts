@@ -83,3 +83,46 @@ test('a link can open on the relay region', async ({ page }) => {
   await expect(regions(page).locator('.queue-region-tab').nth(1)).toHaveClass(/is-active/)
   await expect(regions(page).locator('.queue-panel-mode').first()).toHaveText('read-only')
 })
+
+test('the relay Overview shows its throughput from the aggregate metrics', async ({ page }) => {
+  await regions(page).locator('.queue-region-tab', { hasText: 'eu-west' }).click()
+  await openTab(page, 'Overview')
+  const totals = regions(page).locator('.queue-timeline-totals')
+  // Delivered requests leave no `done` row and no event, yet the timeline counts them.
+  await expect(totals).toContainText('completed')
+  const completed = async () => {
+    const m = /(\d+) completed/.exec(await totals.innerText())
+    return m === null ? 0 : Number(m[1])
+  }
+  await expect.poll(completed).toBeGreaterThan(0)
+  // A minute's resolution is exact: no note at the default hour.
+  await expect(totals.locator('.queue-metrics-sub')).toHaveCount(0)
+  // Finer than a minute, the panel says the relay numbers are per minute.
+  await regions(page)
+    .locator('.queue-timeline .charts-period', { hasText: '5m' })
+    .first()
+    .click()
+  await expect(totals.locator('.queue-metrics-sub')).toHaveText(
+    '· delete-on-success queues at 1-minute resolution',
+  )
+})
+
+test('a relay card counts deliveries and names processes and slots apart', async ({ page }) => {
+  await regions(page).locator('.queue-region-tab', { hasText: 'eu-west' }).click()
+  await openTab(page, 'Queues')
+  const card = regions(page).locator('.queue-card').first()
+  await expect(card.locator('.queue-card-meta')).toHaveText(/^\s*processes 1 · slots 37 · in-flight \d+\s*$/)
+  await expect(card.locator('.queue-card-workers')).toHaveText('Slots 37')
+  const delivered = card.locator('.queue-chip', { hasText: 'delivered (last hour)' })
+  await expect(delivered).toHaveCount(1)
+  await expect(delivered.locator('.queue-chip-n')).toHaveText(/^[1-9]\d*$/)
+})
+
+test('the Jobs tab offers Done only where a done row can exist', async ({ page }) => {
+  const subtabs = () => regions(page).locator('.queue-jobs-subtabs .queue-subtab')
+  await openTab(page, 'Jobs')
+  await expect(subtabs()).toContainText(['Done'])
+  await regions(page).locator('.queue-region-tab', { hasText: 'eu-west' }).click()
+  await openTab(page, 'Jobs')
+  await expect(subtabs()).toHaveText(['All', 'Pending', 'In progress', 'Failed', 'Dead'])
+})

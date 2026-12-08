@@ -74,6 +74,11 @@ pub struct QueueOverview {
     /// All `false` from a server that predates the field.
     #[serde(default)]
     pub policy: QueuePolicy,
+    /// Jobs delivered in the last hour, from the aggregate metrics, on a
+    /// delete-on-success queue (which keeps no `done` rows). `None` on any
+    /// other queue, and from a server that predates the field.
+    #[serde(default)]
+    pub delivered_last_hour: Option<u64>,
 }
 
 /// A queue's lifecycle policy (mirror of the API's `QueuePolicyDto`).
@@ -325,6 +330,11 @@ pub struct TimelineBucket {
     pub total_p95_ms: u64,
     #[serde(default)]
     pub total_p99_ms: u64,
+    /// The response is finer than a minute and folds in the per-minute
+    /// aggregates of delete-on-success queues: each such minute sits whole
+    /// in the bucket holding its start.
+    #[serde(default)]
+    pub aggregate_minute_resolution: bool,
 }
 
 /// One bucket of a per-queue metric series (mirror of the plugin's

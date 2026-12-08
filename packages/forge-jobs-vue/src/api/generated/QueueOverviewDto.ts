@@ -20,4 +20,11 @@ oldest_pending_age_seconds: number,
  * All `false` for a default queue, and also when the server cannot
  * know (see [`CapabilitiesDto::policies_known`]).
  */
-policy: QueuePolicyDto, };
+policy: QueuePolicyDto, 
+/**
+ * Jobs delivered (succeeded and deleted) in the last hour, from the
+ * aggregate metrics, for a delete-on-success queue, which keeps no
+ * `done` rows to count. `None` for every other queue. Covers the
+ * minutes the serving processes have flushed: up to a minute behind.
+ */
+delivered_last_hour: number | null, };

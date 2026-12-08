@@ -41,6 +41,14 @@ pub fn JobTable(
     // so the box is not offered — and a half-typed search is dropped when it
     // goes away.
     let search_hidden = Memo::new(move |_| queue_filter.with(|q| access.search_hidden(q)));
+    // A delete-on-success queue keeps no `done` row, so a Done tab there
+    // would always be empty: it is not offered, and leaving it drops it.
+    let hide_done = Memo::new(move |_| queue_filter.with(|q| access.done_never_kept(q)));
+    Effect::new(move |_| {
+        if hide_done.get() && status_filter.with_untracked(|s| s == "done") {
+            status_filter.set(String::new());
+        }
+    });
     Effect::new(move |_| {
         if search_hidden.get() && !search.with_untracked(String::is_empty) {
             search.set(String::new());
@@ -331,13 +339,18 @@ pub fn JobTable(
                     let s_value = (*s).to_owned();
                     let s_for_sel = (*s).to_owned();
                     let label = pretty_status(s);
-                    view! {
-                        <button
-                            class="queue-subtab"
-                            class:active=move || status_filter.with(|cur| cur == &s_for_sel)
-                            on:click=move |_| status_filter.set(s_value.clone())
-                        >{ label }</button>
-                    }
+                    let is_done = *s == "done";
+                    move || (!(is_done && hide_done.get())).then(|| {
+                        let s_value = s_value.clone();
+                        let s_for_sel = s_for_sel.clone();
+                        view! {
+                            <button
+                                class="queue-subtab"
+                                class:active=move || status_filter.with(|cur| cur == &s_for_sel)
+                                on:click=move |_| status_filter.set(s_value.clone())
+                            >{ label }</button>
+                        }
+                    })
                 }).collect_view() }
             </nav>
 

@@ -70,6 +70,18 @@ export function policyOf(queues: readonly QueueOverviewDto[], queue: string): Qu
   return queues.find((q) => q.name === queue)?.policy ?? DEFAULT_POLICY
 }
 
+/**
+ * Whether a filter on `queue` (`''` = every queue) can never match a `done` row:
+ * the queue deletes its jobs on success, or every queue listed does. The Jobs tab
+ * does not offer a Done tab that would always be empty. No queues known: offer it.
+ */
+export function doneNeverKept(queues: readonly QueueOverviewDto[], queue: string): boolean {
+  if (queue === '') {
+    return queues.length > 0 && queues.every((q) => (q.policy ?? DEFAULT_POLICY).delete_on_success)
+  }
+  return policyOf(queues, queue).delete_on_success
+}
+
 /** Whether `queue`'s payloads are withheld (`null` capabilities: not known yet, so yes). */
 export function payloadHidden(caps: CapabilitiesDto | null, queue: string): boolean {
   if (caps === null) {

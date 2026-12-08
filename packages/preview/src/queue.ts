@@ -133,9 +133,155 @@ function relaySeed(now: number): World {
       throttled_until: null,
       oldest_pending_age_seconds: 12,
       policy: { delete_on_success: true, never_dead: true },
+      delivered_last_hour: deliveredLastHour(name, now),
     }
   })
   return { jobs, queues, cron: [] }
+}
+
+/**
+ * The server writes latency for a minute only from at least this many deliveries
+ * (`forge_jobs::AGGREGATE_LATENCY_MIN_SAMPLES`); a quieter minute has counts only.
+ */
+const AGG_LATENCY_MIN = 5
+
+interface Percentiles {
+  readonly p50: number
+  readonly p95: number
+  readonly p99: number
+}
+
+/**
+ * One minute of a relay route as `metric_bucket` holds it: the `agg_*` rows a
+ * delete-on-success queue leaves instead of per-job events. Latency is absent when
+ * fewer than {@link AGG_LATENCY_MIN} requests were delivered that minute.
+ */
+interface AggMinute {
+  readonly enqueued: number
+  readonly completed: number
+  readonly failed: number
+  readonly retried: number
+  readonly proc: Percentiles | null
+  readonly total: Percentiles | null
+}
+
+/**
+ * `queue`'s aggregate row for the minute starting at `minuteMs`: a function of the
+ * two, so every window asks the same minute the same question. Traffic follows a
+ * slow wave with quiet stretches below the latency threshold.
+ */
+function aggMinute(queue: string, minuteMs: number): AggMinute {
+  const rand = lcg(Math.floor(minuteMs / 60_000) + nameSeed(queue))
+  rand()
+  const t = minuteMs / 60_000
+  const wave = Math.max(Math.sin(t / 9) * 18 + Math.sin(t / 170) * 14 + 26, 0)
+  const completed = Math.round(wave * (queue === 'payments' ? 0.4 : 1) + rand() * 6)
+  const timed = completed >= AGG_LATENCY_MIN
+  const proc = 80 + Math.round(rand() * 120)
+  const total = proc + 40 + Math.round(rand() * 200)
+  return {
+    enqueued: completed + Math.round(rand() * 3),
+    completed,
+    failed: 0,
+    retried: Math.round(rand() * 2),
+    proc: timed ? { p50: proc, p95: proc * 3, p99: proc * 6 } : null,
+    total: timed ? { p50: total, p95: total * 3, p99: total * 8 } : null,
+  }
+}
+
+/** What a relay card shows beside its counts: deliveries in the last hour. */
+function deliveredLastHour(queue: string, now: number): number {
+  const last = now - (now % 60_000) - 60_000
+  let n = 0
+  for (let m = last - 59 * 60_000; m <= last; m += 60_000) {
+    n += aggMinute(queue, m).completed
+  }
+  return n
+}
+
+/** Percentiles merged the way the server merges them: p50 count-weighted, the tail worst. */
+class LatencyMerge {
+  private n = 0
+  private p50Sum = 0
+  private p95 = 0
+  private p99 = 0
+
+  add(n: number, p: Percentiles | null): void {
+    if (p === null || n === 0) {
+      return
+    }
+    this.n += n
+    this.p50Sum += p.p50 * n
+    this.p95 = Math.max(this.p95, p.p95)
+    this.p99 = Math.max(this.p99, p.p99)
+  }
+
+  get(): Percentiles {
+    return this.n === 0
+      ? { p50: 0, p95: 0, p99: 0 }
+      : { p50: Math.round(this.p50Sum / this.n), p95: this.p95, p99: this.p99 }
+  }
+}
+
+/**
+ * A relay's timeline, folded from its per-minute aggregate rows as
+ * `forge-jobs-api` folds them: a minute is in the window when it starts inside it
+ * and lands whole in the bucket holding its start, there is no `started` count,
+ * and a window finer than a minute says so.
+ */
+function relayBuckets(
+  queues: readonly string[],
+  from: number,
+  to: number,
+  bucketSecs: number,
+): TimelineBucket[] {
+  const n = Math.max(Math.min(Math.floor((to - from) / 1000 / bucketSecs), 400), 1)
+  const out = Array.from({ length: n }, (_, i) => ({
+    at: new Date(from + i * bucketSecs * 1000).toISOString(),
+    enqueued: 0,
+    retried: 0,
+    completed: 0,
+    failed: 0,
+    proc: new LatencyMerge(),
+    total: new LatencyMerge(),
+  }))
+  const end = from + n * bucketSecs * 1000
+  // A minute is in the window when it starts inside it.
+  for (let m = Math.ceil(from / 60_000) * 60_000; m < end; m += 60_000) {
+    const i = Math.floor((m - from) / 1000 / bucketSecs)
+    const b = out[i]
+    if (b === undefined) {
+      continue
+    }
+    for (const queue of queues) {
+      const row = aggMinute(queue, m)
+      b.enqueued += row.enqueued
+      b.completed += row.completed
+      b.failed += row.failed
+      b.retried += row.retried
+      b.proc.add(row.completed, row.proc)
+      b.total.add(row.completed, row.total)
+    }
+  }
+  return out.map((b) => {
+    const proc = b.proc.get()
+    const total = b.total.get()
+    return {
+      at: b.at,
+      enqueued: b.enqueued,
+      started: 0,
+      retried: b.retried,
+      completed: b.completed,
+      failed: b.failed,
+      processing_p50_ms: proc.p50,
+      processing_p95_ms: proc.p95,
+      processing_p99_ms: proc.p99,
+      total_p50_ms: total.p50,
+      total_p95_ms: total.p95,
+      total_p99_ms: total.p99,
+      aggregate_minute_resolution: bucketSecs < 60,
+    }
+  })
 }
 
 /** Build the world, at a fixed instant so every label is reproducible. */
@@ -217,6 +363,7 @@ function seed(now: number): World {
     throttled_until: null,
     oldest_pending_age_seconds: 42,
     policy: { delete_on_success: false, never_dead: false },
+    delivered_last_hour: null,
   }))
   const cron: CronScheduleDto[] = [
     {
@@ -275,6 +422,7 @@ function buckets(from: number, to: number, bucketSecs: number): TimelineBucket[]
       total_p50_ms: 200 + Math.round(rand() * 400),
       total_p95_ms: 2000 + Math.round(rand() * 4000),
       total_p99_ms: 9000 + Math.round(rand() * 20000),
+      aggregate_minute_resolution: false,
     }
   })
 }
@@ -378,7 +526,14 @@ export function fakeQueue(now = Date.now(), options: FakeOptions = {}): QueueCli
       Promise.resolve(
         query === undefined
           ? []
-          : buckets(Date.parse(query.from), Date.parse(query.to), query.bucket_secs),
+          : relay
+            ? relayBuckets(
+                world.queues.map((q) => q.name),
+                Date.parse(query.from),
+                Date.parse(query.to),
+                query.bucket_secs,
+              )
+            : buckets(Date.parse(query.from), Date.parse(query.to), query.bucket_secs),
       ),
     // Seeded by queue name as well as by window, so two queues do not draw the same curve —
     // which is what made the per-queue panel look like it was ignoring its own tabs.
@@ -386,10 +541,19 @@ export function fakeQueue(now = Date.now(), options: FakeOptions = {}): QueueCli
       Promise.resolve(
         query === undefined
           ? []
-          : buckets(
-              Date.parse(query.from) + nameSeed(query.queue),
-              Date.parse(query.to),
-              query.bucket_secs,
+          : (relay
+              ? // The rollup's series never go finer than its minute.
+                relayBuckets(
+                  [query.queue],
+                  Date.parse(query.from),
+                  Date.parse(query.to),
+                  Math.max(query.bucket_secs, 60),
+                )
+              : buckets(
+                  Date.parse(query.from) + nameSeed(query.queue),
+                  Date.parse(query.to),
+                  query.bucket_secs,
+                )
             ).map((b) => ({
               at: b.at,
               enqueued: b.enqueued,

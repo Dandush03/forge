@@ -12,6 +12,7 @@ import { FULL_ACCESS, QueueError, createQueueClient } from '../src'
 import type { QueueTransport } from '../src'
 import {
   attemptsLabel,
+  doneNeverKept,
   payloadHidden,
   policyBadges,
   policyOf,
@@ -98,6 +99,18 @@ describe('the access helpers', () => {
     expect(policyBadges(RELAY_POLICY)).toEqual(['deletes on delivery', 'never dead'])
     expect(policyBadges({ delete_on_success: false, never_dead: false })).toEqual([])
     expect(policyOf([], 'x')).toEqual({ delete_on_success: false, never_dead: false })
+  })
+
+  it('know where a done row can never exist', () => {
+    expect(doneNeverKept([relayQueue()], 'orders')).toBe(true)
+    expect(doneNeverKept([relayQueue()], '')).toBe(true)
+    expect(doneNeverKept([relayQueue(), queueRow()], '')).toBe(false)
+    expect(doneNeverKept([relayQueue(), queueRow()], 'default')).toBe(false)
+    expect(doneNeverKept([], ''), 'no queues known: offer the tab').toBe(false)
+    // An older server sends no policy: the default one, which keeps done rows.
+    const old = { ...queueRow() } as Partial<ReturnType<typeof queueRow>>
+    delete old.policy
+    expect(doneNeverKept([old as ReturnType<typeof queueRow>], '')).toBe(false)
   })
 
   it('name the queues a status-wide action reaches', () => {
@@ -276,6 +289,63 @@ describe('hidden payloads', () => {
 })
 
 describe('queue policies', () => {
+  it('a delete-on-success card counts its deliveries of the last hour instead of done', async () => {
+    const { wrapper } = mountPanel(
+      QueueCard,
+      { queue: relayQueue({ delivered_last_hour: 1234 }) },
+      stubClient(),
+      { capabilities: RELAY },
+    )
+    await settle(wrapper)
+    const chip = wrapper.findAll('.queue-chip').find((c) => c.text().includes('delivered'))!
+    expect(chip.find('.queue-chip-n').text()).toBe('1234')
+    expect(chip.find('.queue-chip-label').text()).toBe('delivered (last hour)')
+    expect(chip.classes()).toContain('is-done')
+    // An older server sends no count: no chip rather than a made-up zero.
+    const old = mountPanel(QueueCard, { queue: relayQueue() }, stubClient(), { capabilities: RELAY })
+    await settle(old.wrapper)
+    expect(old.wrapper.text()).not.toContain('delivered')
+    // A default queue keeps its done chip and never shows the delivered one.
+    const plain = mountPanel(QueueCard, { queue: queueRow({ delivered_last_hour: 7 }) }, stubClient())
+    await settle(plain.wrapper)
+    const labels = plain.wrapper.findAll('.queue-chip-label').map((l) => l.text())
+    expect(labels).toContain('done')
+    expect(labels).not.toContain('delivered (last hour)')
+  })
+
+  it('the Jobs tab offers no Done tab where no done row can exist', async () => {
+    const tabs = (w: { findAll: (s: string) => { text: () => string }[] }) =>
+      w.findAll('.queue-subtab').map((t) => t.text())
+    // Every queue deletes on success: no Done, even for All queues.
+    const only = mountPanel(JobsTab, {}, stubClient({ queueOverview: [relayQueue()] }), {
+      capabilities: RELAY,
+      queues: [relayQueue()],
+    })
+    await settle(only.wrapper)
+    expect(tabs(only.wrapper)).not.toContain('Done')
+    expect(tabs(only.wrapper)).toContain('Pending')
+    // Mixed: All queues and the default queue offer it; the relay queue does not.
+    const mixed = mountPanel(
+      JobsTab,
+      {},
+      stubClient({ queueOverview: [relayQueue(), queueRow()] }),
+      { capabilities: FULL, queues: [relayQueue(), queueRow()] },
+    )
+    await settle(mixed.wrapper)
+    expect(tabs(mixed.wrapper)).toContain('Done')
+    await mixed.wrapper.findAll('.queue-subtab').find((t) => t.text() === 'Done')!.trigger('click')
+    await settle(mixed.wrapper)
+    await mixed.wrapper.findAll('.queue-filter').at(0)!.setValue('orders')
+    await settle(mixed.wrapper)
+    expect(tabs(mixed.wrapper)).not.toContain('Done')
+    // The Done filter it was on falls back to All.
+    const last = mixed.client.jobs.mock.calls.at(-1)![0] as { filter: { statuses: string[] } }
+    expect(last.filter.statuses).toEqual([])
+    await mixed.wrapper.findAll('.queue-filter').at(0)!.setValue('default')
+    await settle(mixed.wrapper)
+    expect(tabs(mixed.wrapper)).toContain('Done')
+  })
+
   it('badge the card and relabel what the policy changes', async () => {
     const queue = relayQueue({
       counts: { pending: 4, scheduled: 0, in_progress: 37, done: 0, failed: 2, dead: 0 },
@@ -294,7 +364,7 @@ describe('queue policies', () => {
     expect(wrapper.find('.queue-card-meta').text()).toContain('in-flight 37')
     // Never dead: no retention applies, so none is shown.
     expect(wrapper.text()).not.toContain('retain')
-    expect(wrapper.find('.queue-card-workers').text()).toBe('Workers 4')
+    expect(wrapper.find('.queue-card-workers').text()).toBe('Slots 4')
     expect(wrapper.find('.queue-card-owned').text()).toBe('set by forge-relay at start')
     expect(wrapper.text()).toContain('backoff 60s → 3600s')
   })

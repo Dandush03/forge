@@ -205,6 +205,7 @@ export function queueRow(over: Partial<QueueOverviewDto> = {}): QueueOverviewDto
     throttled_until: null,
     oldest_pending_age_seconds: 0,
     policy: { delete_on_success: false, never_dead: false },
+    delivered_last_hour: null,
     ...over,
   }
 }
@@ -260,6 +261,7 @@ export function timelineBucket(over: Partial<TimelineBucket> = {}): TimelineBuck
     total_p50_ms: 0,
     total_p95_ms: 0,
     total_p99_ms: 0,
+    aggregate_minute_resolution: false,
     ...over,
   }
 }

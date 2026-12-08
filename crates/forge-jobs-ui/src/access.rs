@@ -75,6 +75,14 @@ impl PanelAccess {
         self.queues.with(|qs| policy_of(qs, queue))
     }
 
+    /// Whether a filter on `queue` (`""` = every queue) can never match a
+    /// `done` row: the queue deletes its jobs on success, or every queue
+    /// the overview knows does. Tracked.
+    #[must_use]
+    pub fn done_never_kept(self, queue: &str) -> bool {
+        self.queues.with(|qs| done_never_kept(qs, queue))
+    }
+
     /// [`Self::policy`], untracked.
     #[must_use]
     pub fn policy_untracked(self, queue: &str) -> QueuePolicy {
@@ -110,6 +118,16 @@ fn policy_of(queues: &[QueueOverview], queue: &str) -> QueuePolicy {
         .find(|q| q.name == queue)
         .map(|q| q.policy)
         .unwrap_or_default()
+}
+
+/// [`PanelAccess::done_never_kept`] over a plain list of queues.
+#[must_use]
+pub fn done_never_kept(queues: &[QueueOverview], queue: &str) -> bool {
+    if queue.is_empty() {
+        !queues.is_empty() && queues.iter().all(|q| q.policy.delete_on_success)
+    } else {
+        policy_of(queues, queue).delete_on_success
+    }
 }
 
 /// The queues a status-wide action would touch, for its confirmation: each
@@ -217,6 +235,27 @@ mod tests {
         .unwrap_or_default();
         assert!(relay.read_only && relay.policies_known);
         assert_eq!(relay.config_owner.as_deref(), Some("forge-relay"));
+    }
+
+    #[test]
+    fn done_is_never_kept_only_where_every_selected_queue_deletes_on_success() {
+        let relay = QueuePolicy {
+            delete_on_success: true,
+            never_dead: true,
+        };
+        let mixed = vec![
+            queue("relay", 0, relay),
+            queue("plain", 0, QueuePolicy::default()),
+        ];
+        assert!(done_never_kept(&mixed, "relay"));
+        assert!(!done_never_kept(&mixed, "plain"));
+        assert!(
+            !done_never_kept(&mixed, ""),
+            "a default queue keeps done rows"
+        );
+        let only_relay = vec![queue("a", 0, relay), queue("b", 0, relay)];
+        assert!(done_never_kept(&only_relay, ""));
+        assert!(!done_never_kept(&[], ""), "unknown queues: keep the tab");
     }
 
     #[test]

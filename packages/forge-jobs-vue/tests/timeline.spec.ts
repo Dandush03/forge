@@ -12,6 +12,7 @@ import {
   DEFAULT_PRESET_IDX,
   PRESETS,
   composeZoom,
+  minuteResolution,
   resolveSpec,
   totals,
 } from '../src/panel/timeline'
@@ -33,6 +34,7 @@ function bucket(at: string, counts: Partial<TimelineBucket> = {}): TimelineBucke
     total_p50_ms: 0,
     total_p95_ms: 0,
     total_p99_ms: 0,
+    aggregate_minute_resolution: false,
     ...counts,
   }
 }
@@ -117,5 +119,21 @@ describe('totals', () => {
 
   it('is all zeroes for an empty window', () => {
     expect(totals([])).toEqual({ enqueued: 0, retried: 0, completed: 0, failed: 0 })
+  })
+})
+
+describe('minuteResolution', () => {
+  it('is set when any bucket folds in per-minute aggregates', () => {
+    expect(minuteResolution([bucket('a'), bucket('b', { aggregate_minute_resolution: true })])).toBe(
+      true,
+    )
+    expect(minuteResolution([bucket('a')])).toBe(false)
+    expect(minuteResolution([])).toBe(false)
+  })
+
+  it('reads an older server, which omits the flag, as not set', () => {
+    const old = { ...bucket('a') } as Partial<TimelineBucket>
+    delete old.aggregate_minute_resolution
+    expect(minuteResolution([old as TimelineBucket])).toBe(false)
   })
 })

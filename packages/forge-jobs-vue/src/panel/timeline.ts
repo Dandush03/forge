@@ -124,6 +124,15 @@ export interface Totals {
   readonly failed: number
 }
 
+/**
+ * Whether the response folds in the per-minute aggregates of delete-on-success
+ * queues at a resolution finer than a minute: each such minute sits whole in the
+ * bucket where it starts, and the header says so. An older server omits the flag.
+ */
+export function minuteResolution(buckets: readonly TimelineBucket[]): boolean {
+  return buckets.some((b) => b.aggregate_minute_resolution === true)
+}
+
 /** Sum the visible buckets. */
 export function totals(buckets: readonly TimelineBucket[]): Totals {
   return buckets.reduce<Totals>(

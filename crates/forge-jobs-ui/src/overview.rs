@@ -45,6 +45,7 @@ pub fn QueueCard(queue: QueueOverview, #[prop(into)] on_change: Callback<()>) ->
         .max(usize::try_from(counts.in_progress).unwrap_or(usize::MAX));
     let workers_live = processes.len();
     let policy = queue.policy;
+    let delivered_last_hour = queue.delivered_last_hour;
     let access = use_access();
     let read_only = access.read_only_untracked();
     let config_owner = access.config_owner_untracked();
@@ -253,8 +254,14 @@ pub fn QueueCard(queue: QueueOverview, #[prop(into)] on_change: Callback<()>) ->
                 { policy.badges().into_iter().map(|badge| view! {
                     <span class="queue-policy-badge">{ badge }</span>
                 }).collect_view() }
-                <span class="queue-card-meta">
-                    { format!("workers {workers_live}/{max_workers} · in-flight {inflight_now}") }
+                // A process row is one worker process (a batched worker is one
+                // row running many jobs); `max_workers` is how many jobs the
+                // queue may run at once.
+                <span
+                    class="queue-card-meta"
+                    title="Processes: live worker processes on this queue. Slots: jobs it may run at once."
+                >
+                    { format!("processes {workers_live} · slots {max_workers} · in-flight {inflight_now}") }
                 </span>
                 { move || throttled_until.and_then(|until| {
                     let secs = (until - now.get()).num_seconds();
@@ -270,8 +277,8 @@ pub fn QueueCard(queue: QueueOverview, #[prop(into)] on_change: Callback<()>) ->
                 <div class="queue-card-controls">
                     { if tunable {
                         view! {
-                            <label class="queue-card-workers">
-                                "Workers"
+                            <label class="queue-card-workers" title="Jobs this queue may run at once">
+                                "Slots"
                                 <input
                                     type="number"
                                     min="0"
@@ -283,7 +290,7 @@ pub fn QueueCard(queue: QueueOverview, #[prop(into)] on_change: Callback<()>) ->
                         }.into_any()
                     } else {
                         view! {
-                            <span class="queue-card-workers">{ format!("Workers {max_workers}") }</span>
+                            <span class="queue-card-workers" title="Jobs this queue may run at once">{ format!("Slots {max_workers}") }</span>
                         }.into_any()
                     } }
                     { (!read_only).then(|| view! {
@@ -306,9 +313,14 @@ pub fn QueueCard(queue: QueueOverview, #[prop(into)] on_change: Callback<()>) ->
                 // A delete-on-success queue never keeps a `done` row, so its
                 // zero is not news; on a never-dead queue a `failed` row is
                 // one waiting for its next attempt.
-                { (!policy.delete_on_success).then(|| view! {
-                    <CountChip label="done" n=counts.done status="done" />
-                }) }
+                // It counts its deliveries instead, from the aggregate metrics.
+                { if policy.delete_on_success {
+                    delivered_last_hour.map(|n| view! {
+                        <CountChip label="delivered (last hour)" n=n status="done" />
+                    }).into_any()
+                } else {
+                    view! { <CountChip label="done" n=counts.done status="done" /> }.into_any()
+                } }
                 <CountChip
                     label=if policy.never_dead { "awaiting retry" } else { "failed" }
                     n=counts.failed

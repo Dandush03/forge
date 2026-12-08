@@ -64,6 +64,17 @@ describe('the timeline’s tooltips', () => {
     return mounted
   }
 
+  it('notes when relay queues are shown at a minute resolution', async () => {
+    const plain = await timeline()
+    expect(plain.wrapper.find('.queue-timeline-totals').text()).not.toContain('1-minute')
+    const fine = await timeline({
+      timeline: [timelineBucket({ completed: 9, aggregate_minute_resolution: true })],
+    })
+    const note = fine.wrapper.find('.queue-timeline-totals .queue-metrics-sub')
+    expect(note.text()).toBe('· delete-on-success queues at 1-minute resolution')
+    expect(note.attributes('title')).toContain('per-minute totals')
+  })
+
   it('names the four counts on the throughput chart', async () => {
     const { wrapper } = await timeline()
     await wrapper

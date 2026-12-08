@@ -269,7 +269,7 @@ test('the Queues tab pauses a queue and changes its worker count', async ({ page
 
   await card.locator('.queue-card-workers input').fill('3')
   await card.locator('.queue-card-workers input').blur()
-  await expect(card.locator('.queue-card-meta')).toContainText('/3')
+  await expect(card.locator('.queue-card-meta')).toContainText('slots 3 ')
 })
 
 test('the Workers tab warns about a queue nobody is running', async ({ page }) => {
