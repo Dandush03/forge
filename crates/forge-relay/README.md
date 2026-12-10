@@ -197,6 +197,14 @@ at `/etc/forge-relay/relay.toml`:
 docker build -f crates/forge-relay/Dockerfile -t forge-relay .
 ```
 
+The image is the static (musl) binary on `scratch`, about 12 MB, with no
+shell, package manager or libc; TLS uses rustls's bundled roots, so it needs
+no CA bundle. It runs as uid 65532. It has no `HEALTHCHECK` (there is nothing
+in it to run one with): probe `/livez` and `/readyz` from the load balancer
+and from Prometheus. The same image imports as a Proxmox VE application
+container (an OCI archive used as an LXC template), with the relay as PID 1
+and the secrets in a read-only tmpfs named by `FORGE_RELAY_SECRETS_DIR`.
+
 The binary migrates Forge's schema on start (as every Forge consumer does), so
 the database user needs DDL rights on its own database.
 

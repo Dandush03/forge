@@ -216,7 +216,12 @@ note "deliveries with a bad signature, Host or Content-Type: $FORWARD_ERRORS"
 note "queue_event rows for the relay queue: A=$(events pg-a) B=$(events pg-b)"
 note "dead rows: A=$(dc exec -T pg-a psql -U relay -d relay -At -c "SELECT count(*) FROM sync_queue WHERE status='dead'") B=$(dc exec -T pg-b psql -U relay -d relay -At -c "SELECT count(*) FROM sync_queue WHERE status='dead'")"
 for r in relay-a1 relay-a2 relay-b1 relay-b2; do
-  m="$(dc exec -T "$r" curl -s -H "Authorization: Bearer $REHEARSAL_OPS_TOKEN" http://127.0.0.1:9090/metrics)"
+  # The relay image has no shell or curl: read its ops listener from the
+  # destination's container, which shares the private delivery network.
+  m="$(dc exec -T -e OPS_TOKEN="$REHEARSAL_OPS_TOKEN" destination python3 -c '
+import os, sys, urllib.request
+req = urllib.request.Request(sys.argv[1], headers={"Authorization": "Bearer " + os.environ["OPS_TOKEN"]})
+print(urllib.request.urlopen(req, timeout=5).read().decode())' "http://$r:9090/metrics" 2>/dev/null)"
   acc="$(echo "$m" | awk '/^forge_relay_requests_accepted_total\{route="'"$ROUTE"'"\}/ {print $2}')"
   del="$(echo "$m" | awk '/^forge_relay_deliveries_total\{route="'"$ROUTE"'"\}/ {print $2}')"
   ret="$(echo "$m" | sed -n 's/^forge_relay_delivery_retries_total{route="'"$ROUTE"'",class="\([a-z0-9_]*\)"} \([1-9][0-9]*\)$/\1=\2/p' | tr '\n' ' ')"
