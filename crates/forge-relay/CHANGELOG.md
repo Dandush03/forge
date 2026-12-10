@@ -13,7 +13,8 @@ First release: a durable public HTTP queue server on `forge-jobs` 0.4.
 - Configured **routes**, each with one public path, its own Forge queue and
   one destination fixed at startup, read from a TOML file named by
   `FORGE_RELAY_CONFIG`; secrets only through the environment variables the
-  file names (`*_env`), redacted from `Debug` and never logged.
+  file names (`*_env`), or from same-named files in `FORGE_RELAY_SECRETS_DIR`
+  (a read-only tmpfs), redacted from `Debug` and never logged.
 - **Verifiers** `hmac_sha256` (header, prefix, hex or base64), `bearer` and an
   explicit opt-in `none`; an optional `query_echo` `GET` handshake. Every
   comparison is constant time.

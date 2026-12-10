@@ -8,6 +8,13 @@
 //! key is an unknown field. Secrets are held in [`Secret`], whose `Debug`
 //! output is redacted.
 //!
+//! A named secret is read from the environment first and then, when
+//! `FORGE_RELAY_SECRETS_DIR` names a directory, from the file of the same
+//! name in it (`ORDERS_SECRET` → `<dir>/ORDERS_SECRET`, one trailing newline
+//! dropped). That is how a secret reaches a process without sitting in its
+//! environment or in a container's stored configuration: a tmpfs mounted
+//! read-only, the way Docker secrets and systemd credentials are passed.
+//!
 //! Only the global settings that differ per instance or carry a secret can
 //! be overridden from the environment, and the environment wins:
 //! `FORGE_RELAY_LISTEN`, `FORGE_RELAY_DATABASE_URL`,
@@ -41,6 +48,8 @@ use crate::verifier::{Challenge, SignatureEncoding, Verifier};
 
 /// Environment variable naming the TOML settings file.
 pub const CONFIG_FILE_ENV: &str = "FORGE_RELAY_CONFIG";
+/// Environment variable naming a directory of secret files (optional).
+pub const SECRETS_DIR_ENV: &str = "FORGE_RELAY_SECRETS_DIR";
 /// Prefix of the environment overrides.
 pub const ENV_PREFIX: &str = "FORGE_RELAY_";
 
@@ -405,7 +414,14 @@ impl Config {
             path: path.clone(),
             reason: e.to_string(),
         })?;
-        Self::from_toml(&text, |name| std::env::var(name).ok()).map_err(|e| match e {
+        let secrets = SecretsDir::from_env()?;
+        Self::from_toml(&text, |name| {
+            std::env::var(name)
+                .ok()
+                .filter(|v| !v.is_empty())
+                .or_else(|| secrets.as_ref().and_then(|d| d.read(name)))
+        })
+        .map_err(|e| match e {
             ConfigError::File { reason, .. } => ConfigError::File { path, reason },
             other => other,
         })
@@ -881,7 +897,59 @@ mod url_error {
 }
 
 fn unset(name: &str) -> String {
-    format!("environment variable {name} is unset or empty")
+    format!(
+        "environment variable {name} is unset or empty \
+         (and no file {name} in {SECRETS_DIR_ENV}, if that is set)"
+    )
+}
+
+/// The directory named by [`SECRETS_DIR_ENV`]: one file per secret, named
+/// like the variable it stands in for.
+#[derive(Debug)]
+pub struct SecretsDir(std::path::PathBuf);
+
+impl SecretsDir {
+    /// The directory, when [`SECRETS_DIR_ENV`] is set; an error when it is
+    /// set but is not a readable directory, so a mount that failed is not
+    /// mistaken for secrets that were never configured.
+    pub fn from_env() -> Result<Option<Self>, ConfigError> {
+        std::env::var(SECRETS_DIR_ENV)
+            .ok()
+            .filter(|p| !p.trim().is_empty())
+            .map(|p| Self::open(std::path::PathBuf::from(p)))
+            .transpose()
+    }
+
+    /// Open `path` as a secrets directory.
+    pub fn open(path: std::path::PathBuf) -> Result<Self, ConfigError> {
+        match std::fs::read_dir(&path) {
+            Ok(_) => Ok(Self(path)),
+            Err(e) => Err(ConfigError::File {
+                path: format!("{SECRETS_DIR_ENV}={}", path.display()),
+                reason: e.to_string(),
+            }),
+        }
+    }
+
+    /// The secret named `name`: the file's contents without one trailing
+    /// newline, or `None` when the name is not a plain variable name, the
+    /// file is absent or unreadable, or it is empty.
+    #[must_use]
+    pub fn read(&self, name: &str) -> Option<String> {
+        let plain =
+            !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        if !plain {
+            return None;
+        }
+        let mut value = std::fs::read_to_string(self.0.join(name)).ok()?;
+        if value.ends_with('\n') {
+            value.pop();
+            if value.ends_with('\r') {
+                value.pop();
+            }
+        }
+        (!value.is_empty()).then_some(value)
+    }
 }
 
 const fn secs(value: Option<u64>, default: u64) -> Duration {
@@ -1000,6 +1068,42 @@ mod tests {
 
     fn err(text: &str) -> String {
         load(text).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn a_secrets_dir_supplies_what_the_environment_lacks() {
+        let dir = std::env::temp_dir().join(format!("forge-relay-secrets-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("SIGNED_SECRET"), "from-file\n").unwrap();
+        std::fs::write(dir.join("CRLF"), "crlf\r\n").unwrap();
+        std::fs::write(dir.join("EMPTY"), "\n").unwrap();
+        let secrets = SecretsDir::open(dir.clone()).unwrap();
+        assert_eq!(secrets.read("SIGNED_SECRET").as_deref(), Some("from-file"));
+        assert_eq!(secrets.read("CRLF").as_deref(), Some("crlf"));
+        assert_eq!(secrets.read("EMPTY"), None);
+        assert_eq!(secrets.read("MISSING"), None);
+        assert_eq!(secrets.read("../SIGNED_SECRET"), None);
+        assert_eq!(secrets.read(""), None);
+
+        let without: Vec<_> = ENV
+            .iter()
+            .filter(|(k, _)| *k != "SIGNED_SECRET")
+            .copied()
+            .collect();
+        let env = env_of(&without);
+        let c = Config::from_toml(EXAMPLE, |n| env(n).or_else(|| secrets.read(n))).unwrap();
+        let Verifier::HmacSha256 { secret, .. } = &c.routes[0].verifier else {
+            panic!("hmac route expected");
+        };
+        assert_eq!(secret.expose(), "from-file");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_secrets_dir_that_is_not_a_directory_is_refused() {
+        let missing = std::env::temp_dir().join("forge-relay-no-such-secrets-dir");
+        let e = SecretsDir::open(missing).err().unwrap().to_string();
+        assert!(e.contains(SECRETS_DIR_ENV), "{e}");
     }
 
     #[test]

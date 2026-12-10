@@ -209,6 +209,19 @@ that carries it (`secret_env = "ORDERS_SECRET"`, as forge-jobs'
 unknown field and refused. Secrets are redacted from `Debug` and never logged,
 and parse errors never quote the file. Unknown keys anywhere are refused.
 
+A named secret is read from the environment first. When
+`FORGE_RELAY_SECRETS_DIR` names a directory, a variable that is unset there
+is read from the file of the same name in it instead: `secret_env =
+"ORDERS_SECRET"` reads `$FORGE_RELAY_SECRETS_DIR/ORDERS_SECRET`, with one
+trailing newline dropped. That is the way to keep secrets out of a process's
+environment and out of a container's stored configuration: render them to a
+tmpfs and mount it read-only (Docker secrets, systemd credentials and
+Proxmox application containers all pass secrets like this). The directory
+must exist when the variable is set, so a mount that failed stops the
+process instead of reading as "no secret configured". The global secrets
+work the same way: a file `FORGE_RELAY_DATABASE_URL` or `FORGE_RELAY_OPS_TOKEN`
+in the directory stands in for that override.
+
 Four global settings can be overridden from the environment, and the
 environment wins: `FORGE_RELAY_LISTEN`, `FORGE_RELAY_DATABASE_URL`,
 `FORGE_RELAY_OPS_LISTEN`, `FORGE_RELAY_OPS_TOKEN`. Nothing else is read from
