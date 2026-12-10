@@ -62,7 +62,16 @@ struct TestDb {
     admin_url: String,
     name: String,
     _container: Option<ContainerAsync<Postgres>>,
+    /// Held until the database is dropped (fields drop after `Drop::drop`).
+    _slot: tokio::sync::SemaphorePermit<'static>,
 }
+
+/// Most tests holding a database at once. Each test's relay, storage and
+/// helper pools open up to ~15 connections; twenty tests in parallel against
+/// one shared server (`TEST_DATABASE_URL`, as in CI) went past Postgres's
+/// default `max_connections` of 100, and the losers failed at random with a
+/// pool timeout or a 503.
+static DB_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(5);
 
 impl Drop for TestDb {
     fn drop(&mut self) {
@@ -93,6 +102,7 @@ impl Drop for TestDb {
 static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 async fn test_db() -> TestDb {
+    let slot = DB_SLOTS.acquire().await.expect("slots never close");
     let (admin_url, container) = match std::env::var("TEST_DATABASE_URL") {
         Ok(url) if !url.trim().is_empty() => (url, None),
         _ => {
@@ -126,6 +136,7 @@ async fn test_db() -> TestDb {
         admin_url,
         name,
         _container: container,
+        _slot: slot,
     }
 }
 
