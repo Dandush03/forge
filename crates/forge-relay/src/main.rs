@@ -1,5 +1,10 @@
 //! `forge-relay` — see the crate README for configuration and contract.
 
+/// See the `mimalloc` dependency in Cargo.toml for why.
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use forge_relay::app;
 use forge_relay::config::Config;
 

@@ -39,8 +39,18 @@ hmac        = "0.12"
 sha2        = "0.10"
 # Constant-time comparison of bearer, challenge and metrics tokens.
 subtle      = "2"
+# The binary's global allocator (feature `mimalloc`, on by default). The image
+# is a static musl build, and musl's own allocator halves delivery throughput
+# under the relay's many threads (measured: ~13k vs ~23k msg/s drain);
+# mimalloc brings it back to the glibc level. Library users never get it: it is
+# set in `main.rs` only.
+mimalloc    = { version = "0.1", default-features = false, optional = true }
 # Outbound delivery. rustls on ring; redirects are disabled in code.
 reqwest     = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+
+[features]
+default = ["mimalloc"]
+mimalloc = ["dep:mimalloc"]
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util", "macros", "rt-multi-thread"] }
