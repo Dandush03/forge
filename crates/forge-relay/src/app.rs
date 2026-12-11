@@ -289,7 +289,7 @@ async fn open_storage(config: &Config, max: u32, defer_wakes: bool) -> Result<St
     Ok(Storage::from_one(Arc::new(pg)))
 }
 
-/// The ingress group commit: one batch in flight per ingress connection.
+/// The ingress group commit: one batch in flight per free ingress connection.
 fn ingress_batcher(config: &Config, storage: &Storage, metrics: &Metrics) -> Batcher {
     Batcher::for_storage(
         storage.clone(),
@@ -297,7 +297,12 @@ fn ingress_batcher(config: &Config, storage: &Storage, metrics: &Metrics) -> Bat
             window: config.ingress_batch_window,
             max_requests: config.ingress_batch_max_requests,
             max_bytes: config.ingress_batch_max_bytes,
-            max_in_flight: usize::try_from(config.ingress_max_connections).unwrap_or(1),
+            // The pool's LISTEN holds one connection for as long as the
+            // storage lives (sqlx's `PgListener::connect_with` keeps a pooled
+            // connection), so one batch per remaining connection.
+            max_in_flight: usize::try_from(config.ingress_max_connections.saturating_sub(1))
+                .unwrap_or(1)
+                .max(1),
         },
         config.enqueue_timeout,
         metrics.ingress().clone(),

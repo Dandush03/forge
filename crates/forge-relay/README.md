@@ -144,7 +144,8 @@ else; regions never exchange rows.
   round trip, one WAL flush) and answers every request in it with `200` only
   after that commit. A request that arrives alone is written alone, at once;
   batches form only while earlier ones are in flight (at most
-  `ingress_max_connections` at a time), so batching adds no wait at low load.
+  `ingress_max_connections` − 1 at a time: the pool's `LISTEN` holds one
+  connection), so batching adds no wait at low load.
   If the database refuses the batch, every request in it gets `503` and none
   is stored. A request whose batch has not committed within
   `enqueue_timeout_secs` gets `503` (its row may still commit; the sender's
@@ -268,7 +269,7 @@ verifier = { kind = "bearer", secret_env = "BILLING_TOKEN" }
 |-----|---------|------------|---------|
 | `listen` | `0.0.0.0:8080` | a socket address; `FORGE_RELAY_LISTEN` overrides | public listener: the routes, `/livez`, `/readyz` |
 | `database_url_env` | — | the URL is required: from `FORGE_RELAY_DATABASE_URL`, else from the variable this names | this region's Postgres |
-| `ingress_max_connections` | `8` | positive | ingress pool of this process; also the most ingress batches in flight at once (see [Pools and the connection budget](#pools-and-the-connection-budget)) |
+| `ingress_max_connections` | `8` | at least 2 | ingress pool of this process; one connection is the pool's `LISTEN`, each other one carries a batch in flight (see [Pools and the connection budget](#pools-and-the-connection-budget)) |
 | `delivery_max_connections` | `8` | at least 2 | delivery pool of this process: claims, heartbeats, deletes and retries of every route |
 | `delivery_claim_batch` | `32` | 1–64 | most jobs one claim takes; a claim never takes more than the route's free slots on this instance |
 | `ingress_batch_window_ms` | `0` | at most 1000 | how long the batcher waits for more requests before writing a batch; `0` writes what is waiting at once (see [Tuning](#tuning)) |
@@ -638,16 +639,17 @@ Ingress and delivery have separate pools on the same database, so a flood of
 requests cannot starve deliveries of connections and a deep backlog cannot
 starve ingress.
 
-- **Ingress** (`ingress_max_connections`, default 8): one connection per
-  batch in flight, and at most that many batches in flight. More connections
-  mean more, smaller batches; fewer mean fewer, larger ones.
-- **Delivery** (`delivery_max_connections`, default 8): a route's worker uses
-  one connection to claim, one to delete (concurrently with the claim), one
-  for the heartbeat every few seconds, plus one per rescheduled failure and a
-  few short reads by Forge's supervisor, rebalancer and reaper. Delivery
-  slots do not each hold a connection: the HTTP request runs without one. Add
-  about two connections per route beyond the first when many routes are busy
-  at once.
+- **Ingress** (`ingress_max_connections`, default 8, at least 2): one
+  connection is held for good by the pool's `LISTEN`; each of the others
+  carries one batch in flight. More connections mean more, smaller batches;
+  fewer mean fewer, larger ones.
+- **Delivery** (`delivery_max_connections`, default 8, at least 2): one is
+  the pool's `LISTEN`; a route's worker uses one to claim, one to delete
+  (concurrently with the claim), one for the heartbeat every few seconds,
+  plus one per rescheduled failure and a few short reads by Forge's
+  supervisor, rebalancer and reaper. Delivery slots do not each hold a
+  connection: the HTTP request runs without one. Add about two connections
+  per route beyond the first when many routes are busy at once.
 - **Claims** (no setting): batched claims run on connections of their own
   (see Architecture), up to `min(4, delivery_max_connections)` per process,
   opened on the first claim and closed after a minute idle.
@@ -656,19 +658,20 @@ starve ingress.
   `[management]` enabled): the monitoring API's own pool, so a panel left
   open cannot take connections from ingress or delivery.
 
-Each process also holds one `LISTEN` connection per pool and up to 2 for
-`/readyz`. The budget of a process is therefore
+Each process also holds up to 2 connections for `/readyz`. The budget of a
+process is therefore
 
 ```text
 ingress_max_connections + delivery_max_connections
-  + min(4, delivery_max_connections) (claims) + 2 (LISTEN) + 2 (readiness)
-  [+ management.max_connections + 1 (its LISTEN), when enabled]
+  + min(4, delivery_max_connections) (claims) + 2 (readiness)
+  [+ management.max_connections, when enabled]
 ```
 
-24 at the defaults, 27 with the management API at its defaults. Keep the sum over every instance of a region, plus
-anything else on that server, under its `max_connections` (100 by default).
-Ten instances at the defaults need 240: raise `max_connections` or lower the
-pools.
+22 at the defaults, 24 with the management API at its defaults; the
+smallest valid process (2 + 2) needs 8. Keep the sum over every instance of
+a region, plus anything else on that server, under its `max_connections`
+(100 by default). Ten instances at the defaults need 220: raise
+`max_connections` or lower the pools.
 
 ### Failure boundaries
 
@@ -807,7 +810,7 @@ And on that database:
   [Tuning](#tuning));
 - the relay's database role owns `sync_queue` (it does when the relay
   created it), so the stale-statistics refresh can run `ANALYZE`;
-- budget **24 connections per relay process** at the defaults (see
+- budget **22 connections per relay process** at the defaults (see
   [Pools and the connection budget](#pools-and-the-connection-budget)).
 
 Caveats:

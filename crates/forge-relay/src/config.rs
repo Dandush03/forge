@@ -256,8 +256,8 @@ pub struct Config {
     pub listen: SocketAddr,
     /// This region's Postgres queue database.
     pub database_url: Secret,
-    /// Connections of the ingress pool: at most this many ingress commits
-    /// are in flight at once.
+    /// Connections of the ingress pool. One is held for good by the pool's
+    /// `LISTEN`, so at most this many minus one ingress commits are in flight.
     pub ingress_max_connections: u32,
     /// Connections of the delivery pool, used by Forge's workers and
     /// background loops (claims, heartbeats, finalizes, rebalancing).
@@ -525,8 +525,12 @@ impl Config {
                 hint: "the file must declare at least one [[route]]".to_owned(),
             });
         }
-        if self.ingress_max_connections == 0 {
-            return Err(invalid("ingress_max_connections", "must be positive"));
+        if self.ingress_max_connections < 2 {
+            return Err(invalid(
+                "ingress_max_connections",
+                "must be at least 2 (the pool's LISTEN connection holds one for good; \
+                 at 1 every enqueue would wait for a connection that never frees)",
+            ));
         }
         if self.delivery_max_connections < 2 {
             return Err(invalid(
@@ -1393,6 +1397,7 @@ mod tests {
         assert_eq!(c.delivery_claim_batch, 1);
         for (bad, key) in [
             ("ingress_max_connections = 0", "ingress_max_connections"),
+            ("ingress_max_connections = 1", "ingress_max_connections"),
             ("delivery_max_connections = 1", "delivery_max_connections"),
             ("delivery_claim_batch = 0", "delivery_claim_batch"),
             ("delivery_claim_batch = 65", "delivery_claim_batch"),
