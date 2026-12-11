@@ -55,13 +55,19 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
 # the user through them: Proxmox VE refuses to create a container from an image without /etc/passwd, and
 # tools that print the user show a name instead of a bare number.
 RUN printf 'relay:x:65532:65532:forge-relay:/nonexistent:/sbin/nologin\n' > /passwd \
-    && printf 'relay:x:65532:\n' > /group
+    && printf 'relay:x:65532:\n' > /group \
+    && : > /resolv.conf && : > /hosts
 
 FROM scratch
 
 COPY --from=builder /forge-relay /forge-relay
 COPY --from=builder /passwd /etc/passwd
 COPY --from=builder /group /etc/group
+# Empty resolv.conf and hosts for the runtime to fill. Docker and Kubernetes mount their own over them, but
+# Proxmox VE application containers only write the nameserver into a file the image already has: without one
+# the relay has no resolver, and any destination named by host fails to connect.
+COPY --from=builder /resolv.conf /etc/resolv.conf
+COPY --from=builder /hosts /etc/hosts
 
 ENV FORGE_RELAY_CONFIG=/etc/forge-relay/relay.toml \
     FORGE_RELAY_LISTEN=0.0.0.0:8080 \
