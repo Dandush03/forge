@@ -51,15 +51,23 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     cargo build --release --locked -p forge-relay --bin forge-relay --target "$(cat /rust-target)" \
     && cp "/src/target/$(cat /rust-target)/release/forge-relay" /forge-relay
 
+# A one-line passwd and group naming the image's user. Nothing in the relay reads them, but runtimes resolve
+# the user through them: Proxmox VE refuses to create a container from an image without /etc/passwd, and
+# tools that print the user show a name instead of a bare number.
+RUN printf 'relay:x:65532:65532:forge-relay:/nonexistent:/sbin/nologin\n' > /passwd \
+    && printf 'relay:x:65532:\n' > /group
+
 FROM scratch
 
 COPY --from=builder /forge-relay /forge-relay
+COPY --from=builder /passwd /etc/passwd
+COPY --from=builder /group /etc/group
 
 ENV FORGE_RELAY_CONFIG=/etc/forge-relay/relay.toml \
     FORGE_RELAY_LISTEN=0.0.0.0:8080 \
     RUST_LOG=info,forge_jobs=warn,sqlx=warn
 
-# A numeric non-root user: there is no /etc/passwd to name one in.
+# Non-root, by number (the passwd above names it `relay`).
 USER 65532:65532
 EXPOSE 8080
 
