@@ -1041,6 +1041,28 @@ Against the durable ingress in the rounds (6,816 / 21,459 / 2,165 /
 shared by the batches and are no longer the cost. The relay's measured
 configuration keeps it on.
 
+
+## The static image: musl's allocator, and mimalloc (2026-12-10)
+
+The container image is the relay as a static musl binary on `scratch`. musl's
+own `malloc` is known to be slow under many threads, so the three builds were
+measured side by side: the same bench client (glibc), the same Postgres 16
+container, Linux containers on the same machine (Apple silicon under colima,
+`aarch64`), alternating builds, two rounds each, 1 KiB bodies, one instance,
+route concurrency 32. The host was shared with other work (load average 7–8),
+so read the ranges, not single values.
+
+| relay binary | ingress, 64 clients (req/s) | drain (msg/s) | combined at 8000 req/s (delivered msg/s, backlog) |
+|---|---|---|---|
+| glibc, dynamic (the old Debian image) | 26,340–39,462 | 22,083–24,675 | 6,531–7,767, flat |
+| musl, static, musl's allocator | 17,613–24,298 | **12,378–13,061** | 6,345–7,429, flat |
+| musl, static, **mimalloc** (the image) | 22,980–31,142 | 15,927–26,348 | 7,416–7,777, flat |
+
+musl's allocator halves the drain rate in every run; mimalloc brings it back
+to glibc's range at the same size (the image is 12.4 MB). At the 8k planning
+figure all three keep up; the difference is the headroom. mimalloc is the
+binary's global allocator behind the default `mimalloc` feature; the library
+never sets one.
 ## Caveats
 
 - One host for everything: clients, mock, relays and the Postgres VM share
