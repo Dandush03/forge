@@ -41,6 +41,14 @@ First release: a durable public HTTP queue server on `forge-jobs` 0.4.
   (`max_connections`, default 2) with the relay policy registered. The
   monitoring panel then shows relay queues read-only, without payloads,
   with their policy.
+- Route key **`destination_headers`**: static headers added to every
+  delivery attempt, each value a named secret (environment or
+  `FORGE_RELAY_SECRETS_DIR`), e.g. a Cloudflare Access service token
+  (`destination_headers = { "cf-access-client-id" = "ACCESS_ID",
+  "cf-access-client-secret" = "ACCESS_SECRET" }`). Values are never stored,
+  logged or exported, are redacted from `Debug` and sent as sensitive; a
+  name that is hop-by-hop, set by the relay, also forwarded or listed twice
+  is refused at startup.
 - Delivery latency histograms `forge_relay_delivery_duration_seconds` (one
   forward attempt) and `forge_relay_delivery_age_seconds` (enqueue to
   `2xx`), per route, with fixed buckets.

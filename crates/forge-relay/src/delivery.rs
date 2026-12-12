@@ -3,8 +3,10 @@
 //!
 //! The job's queue names its route, and the route fixes the destination:
 //! nothing stored in the job can redirect it. Each attempt POSTs the exact
-//! stored bytes with the stored allow-listed headers, and `Host` set to the
-//! route's `forward_host` when configured. Redirects are never followed.
+//! stored bytes with the stored allow-listed headers, the route's
+//! `destination_headers` (secret values, marked sensitive so they are never
+//! shown), and `Host` set to the route's `forward_host` when configured.
+//! Redirects are never followed.
 //!
 //! | destination answer | outcome |
 //! |--------------------|---------|
@@ -24,7 +26,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use forge_jobs::{JobCtx, JobHandler, JobOutcome, JobRecord};
 use reqwest::StatusCode;
-use reqwest::header::{HOST, HeaderMap, HeaderValue, RETRY_AFTER};
+use reqwest::header::{HOST, HeaderMap, HeaderName, HeaderValue, RETRY_AFTER};
 
 use crate::JOB_KIND;
 use crate::config::{RetryPolicy, Route};
@@ -122,6 +124,9 @@ pub struct Forwarder {
     client: reqwest::Client,
     destination: reqwest::Url,
     host: Option<HeaderValue>,
+    /// The route's destination headers; every value is sensitive, so its
+    /// `Debug` output is `Sensitive`.
+    extra_headers: Vec<(HeaderName, HeaderValue)>,
     policy: RetryPolicy,
 }
 
@@ -145,6 +150,16 @@ impl Forwarder {
                 .forward_host
                 .as_deref()
                 .and_then(|h| HeaderValue::from_str(h).ok()),
+            // Values validated by `Route::validate`.
+            extra_headers: route
+                .destination_headers
+                .iter()
+                .filter_map(|(name, secret)| {
+                    let mut value = HeaderValue::from_str(secret.expose()).ok()?;
+                    value.set_sensitive(true);
+                    Some((name.clone(), value))
+                })
+                .collect(),
             policy: route.retry,
         })
     }
@@ -157,9 +172,15 @@ impl Forwarder {
 
     /// One delivery attempt. `attempt` counts from 1.
     pub async fn deliver(&self, envelope: Envelope, attempt: i32) -> Attempt {
-        let mut headers = HeaderMap::with_capacity(envelope.headers.len() + 1);
+        let mut headers =
+            HeaderMap::with_capacity(envelope.headers.len() + self.extra_headers.len() + 1);
         for (name, value) in envelope.headers {
             headers.append(name, value);
+        }
+        // After the stored headers, replacing any of the same name a job
+        // stored under an older configuration.
+        for (name, value) in &self.extra_headers {
+            headers.insert(name.clone(), value.clone());
         }
         if let Some(host) = &self.host {
             headers.insert(HOST, host.clone());
@@ -399,6 +420,37 @@ mod tests {
             assert_eq!(reason, format!("http_{s}"));
             assert_eq!(after, Duration::from_mins(15));
         }
+    }
+
+    #[test]
+    fn destination_header_values_are_sensitive_and_never_in_debug() {
+        let config = crate::config::Config::from_toml(
+            r#"
+            database_url_env = "DB"
+            [[route]]
+            name = "r"
+            path = "/in"
+            destination_url = "https://dest.internal/in"
+            forward_headers = []
+            verifier = { kind = "bearer", secret_env = "TOKEN" }
+            destination_headers = { "cf-access-client-secret" = "ACCESS_SECRET" }
+            "#,
+            |name| match name {
+                "DB" => Some("postgres://db/relay".to_owned()),
+                "TOKEN" => Some("route-token".to_owned()),
+                "ACCESS_SECRET" => Some("access-secret-value".to_owned()),
+                _ => None,
+            },
+        )
+        .unwrap();
+        let forwarder = Forwarder::new(&config.routes[0]).unwrap();
+        let (name, value) = &forwarder.extra_headers[0];
+        assert_eq!(name, "cf-access-client-secret");
+        assert!(value.is_sensitive());
+        assert_eq!(value, "access-secret-value");
+        let shown = format!("{forwarder:?}");
+        assert!(!shown.contains("access-secret-value"), "{shown}");
+        assert!(shown.contains("Sensitive"), "{shown}");
     }
 
     #[test]

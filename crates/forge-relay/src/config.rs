@@ -30,6 +30,9 @@
 //! destination_url = "https://app.internal/hooks/orders"
 //! forward_headers = ["content-type", "x-signature"]
 //! verifier = { kind = "hmac_sha256", header = "x-signature", encoding = "base64", secret_env = "ORDERS_SECRET" }
+//! # Optional: static headers the relay adds to every delivery, each value a
+//! # named secret (e.g. Cloudflare Access service-token credentials).
+//! destination_headers = { "cf-access-client-id" = "ORDERS_ACCESS_ID", "cf-access-client-secret" = "ORDERS_ACCESS_SECRET" }
 //! ```
 //!
 //! The full key reference is in the crate README. [`Config::validate`]
@@ -90,8 +93,9 @@ pub const MAX_MANAGEMENT_CONNECTIONS: u32 = 16;
 /// operations endpoint.
 pub const RESERVED_PATHS: &[&str] = &["/livez", "/readyz", "/metrics"];
 
-/// Headers a route may not forward: hop-by-hop headers, and those the relay
-/// sets itself (`Host`, the body length).
+/// Headers a route may neither forward nor add as a destination header:
+/// hop-by-hop headers, and those the relay sets itself (`Host`, the body
+/// length).
 const UNFORWARDABLE: &[&str] = &[
     "host",
     "content-length",
@@ -202,6 +206,11 @@ pub struct Route {
     pub forward_host: Option<String>,
     /// Request headers stored with the body and forwarded, in this order.
     pub forward_headers: Vec<HeaderName>,
+    /// Static headers added to every delivery, each value a named secret
+    /// (e.g. Cloudflare Access `cf-access-client-id` /
+    /// `cf-access-client-secret`). Never stored with a request, never logged;
+    /// redacted from `Debug`.
+    pub destination_headers: Vec<(HeaderName, Secret)>,
     /// Largest accepted body, in bytes.
     pub max_body_bytes: usize,
     /// Regional delivery slots: Forge `max_workers` of this route's queue.
@@ -335,6 +344,9 @@ struct FileRoute {
     destination_url: String,
     forward_host: Option<String>,
     forward_headers: Vec<String>,
+    /// Header name → name of the secret holding its value.
+    #[serde(default)]
+    destination_headers: BTreeMap<String, String>,
     max_body_bytes: Option<usize>,
     concurrency: Option<u16>,
     connect_timeout_secs: Option<u64>,
@@ -694,6 +706,7 @@ impl Route {
                 ));
             }
         }
+        self.validate_destination_headers()?;
         if self.max_body_bytes == 0 {
             return Err(invalid(key("max_body_bytes"), "must be positive"));
         }
@@ -716,6 +729,44 @@ impl Route {
             return Err(invalid(key("retry.client_error_secs"), "must be positive"));
         }
         self.validate_verifier()
+    }
+
+    /// Destination headers: settable, distinct from the forwarded ones and
+    /// from each other, each value a non-empty header value. Messages name
+    /// the header, never its value.
+    fn validate_destination_headers(&self) -> Result<(), ConfigError> {
+        let key = format!("route[{}].destination_headers", self.name);
+        let mut seen = HashSet::new();
+        for (name, value) in &self.destination_headers {
+            if UNFORWARDABLE.contains(&name.as_str()) {
+                return Err(invalid(
+                    key,
+                    format!("`{name}` is set by the relay or hop-by-hop and cannot be added"),
+                ));
+            }
+            if self.forward_headers.contains(name) {
+                return Err(invalid(
+                    key,
+                    format!(
+                        "`{name}` is also in `forward_headers`: a header is either forwarded \
+                         from the request or set by the relay, not both"
+                    ),
+                ));
+            }
+            if !seen.insert(name) {
+                return Err(invalid(key, format!("`{name}` is listed twice")));
+            }
+            if value.expose().is_empty() {
+                return Err(invalid(key, format!("the secret for `{name}` is empty")));
+            }
+            if HeaderValue::from_str(value.expose()).is_err() {
+                return Err(invalid(
+                    key,
+                    format!("the secret for `{name}` is not a valid header value"),
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn validate_verifier(&self) -> Result<(), ConfigError> {
@@ -841,6 +892,18 @@ fn resolve_route(
         .map(|h| header_name(h))
         .collect::<Result<Vec<_>, _>>()
         .map_err(|reason| invalid(key("forward_headers"), reason))?;
+    let destination_headers = r
+        .destination_headers
+        .iter()
+        .map(|(name, secret_env)| {
+            let header =
+                header_name(name).map_err(|reason| invalid(key("destination_headers"), reason))?;
+            Ok((
+                header,
+                secret(&format!("destination_headers.{name}"), secret_env)?,
+            ))
+        })
+        .collect::<Result<Vec<_>, ConfigError>>()?;
     Ok(Route {
         destination_url: r
             .destination_url
@@ -850,6 +913,7 @@ fn resolve_route(
         path: r.path,
         forward_host: r.forward_host,
         forward_headers,
+        destination_headers,
         max_body_bytes: r.max_body_bytes.unwrap_or(DEFAULT_MAX_BODY_BYTES),
         concurrency: r.concurrency.unwrap_or(2),
         connect_timeout: secs(r.connect_timeout_secs, 5),
@@ -1251,6 +1315,131 @@ mod tests {
             "forward_headers = [\"content-type\", \"Content-Type\"]",
         ));
         assert!(e.contains("listed twice"), "{e}");
+    }
+
+    fn with_destination_headers(table: &str) -> String {
+        EXAMPLE.replace(
+            "forward_headers = [\"content-type\"]",
+            &format!("forward_headers = [\"content-type\"]\n        destination_headers = {table}"),
+        )
+    }
+
+    const ACCESS: &str =
+        r#"{ "CF-Access-Client-Id" = "ACCESS_ID", "cf-access-client-secret" = "ACCESS_SECRET" }"#;
+
+    fn access_env() -> Vec<(&'static str, &'static str)> {
+        let mut env = ENV.to_vec();
+        env.push(("ACCESS_ID", "access-id-value.access"));
+        env.push(("ACCESS_SECRET", "access-secret-value-0123"));
+        env
+    }
+
+    fn access_err(text: &str, env: &[(&str, &str)]) -> String {
+        Config::from_toml(text, env_of(env))
+            .unwrap_err()
+            .to_string()
+    }
+
+    #[test]
+    fn destination_headers_resolve_from_named_secrets_and_stay_redacted() {
+        let env = access_env();
+        let c = Config::from_toml(&with_destination_headers(ACCESS), env_of(&env)).unwrap();
+        assert!(c.routes[0].destination_headers.is_empty(), "off by default");
+        let headers: Vec<_> = c.routes[1]
+            .destination_headers
+            .iter()
+            .map(|(n, v)| (n.as_str(), v.expose()))
+            .collect();
+        assert_eq!(
+            headers,
+            [
+                ("cf-access-client-id", "access-id-value.access"),
+                ("cf-access-client-secret", "access-secret-value-0123"),
+            ]
+        );
+        let shown = format!("{c:?}");
+        assert!(!shown.contains("access-id-value"), "{shown}");
+        assert!(!shown.contains("access-secret-value"), "{shown}");
+        assert!(shown.contains("cf-access-client-id"));
+    }
+
+    #[test]
+    fn destination_header_secrets_must_be_set_and_are_never_echoed() {
+        let env: Vec<_> = access_env()
+            .into_iter()
+            .filter(|(k, _)| *k != "ACCESS_SECRET")
+            .collect();
+        let e = access_err(&with_destination_headers(ACCESS), &env);
+        assert!(
+            e.contains("route[token].destination_headers.cf-access-client-secret"),
+            "{e}"
+        );
+        assert!(e.contains("ACCESS_SECRET"), "{e}");
+        assert!(!e.contains("access-id-value"), "{e}");
+        let env: Vec<_> = access_env()
+            .into_iter()
+            .map(|(k, v)| {
+                if k == "ACCESS_SECRET" {
+                    (k, "bad\nvalue")
+                } else {
+                    (k, v)
+                }
+            })
+            .collect();
+        let e = access_err(&with_destination_headers(ACCESS), &env);
+        assert!(e.contains("not a valid header value"), "{e}");
+        assert!(!e.contains("bad"), "{e}");
+    }
+
+    #[test]
+    fn destination_headers_are_checked() {
+        let env = access_env();
+        for (table, why) in [
+            (
+                r#"{ "bad header" = "ACCESS_ID" }"#,
+                "not a valid header name",
+            ),
+            (
+                r#"{ "content-type" = "ACCESS_ID" }"#,
+                "also in `forward_headers`",
+            ),
+            (
+                r#"{ "Host" = "ACCESS_ID" }"#,
+                "set by the relay or hop-by-hop",
+            ),
+            (
+                r#"{ "content-length" = "ACCESS_ID" }"#,
+                "set by the relay or hop-by-hop",
+            ),
+            (
+                r#"{ "transfer-encoding" = "ACCESS_ID" }"#,
+                "set by the relay or hop-by-hop",
+            ),
+            (
+                r#"{ "connection" = "ACCESS_ID" }"#,
+                "set by the relay or hop-by-hop",
+            ),
+            (
+                r#"{ "keep-alive" = "ACCESS_ID" }"#,
+                "set by the relay or hop-by-hop",
+            ),
+            (
+                r#"{ "upgrade" = "ACCESS_ID" }"#,
+                "set by the relay or hop-by-hop",
+            ),
+            (
+                r#"{ "CF-Access-Client-Id" = "ACCESS_ID", "cf-access-client-id" = "ACCESS_SECRET" }"#,
+                "listed twice",
+            ),
+        ] {
+            let e = access_err(&with_destination_headers(table), &env);
+            assert!(
+                e.contains("route[token].destination_headers"),
+                "{table}: {e}"
+            );
+            assert!(e.contains(why), "{table}: {e}");
+            assert!(!e.contains("access-id-value"), "{table}: {e}");
+        }
     }
 
     #[test]

@@ -51,6 +51,8 @@ const HANDSHAKE_TOKEN: &str = "test-handshake-token-not-real";
 const ROUTE_TOKEN: &str = "test-route-token-not-real";
 const OPS_TOKEN: &str = "test-ops-token-0123456789";
 const MGMT_TOKEN: &str = "test-management-token-0123456789";
+const ACCESS_ID: &str = "test-access-id-not-real.access";
+const ACCESS_SECRET: &str = "test-access-secret-not-real";
 const PUBLIC_HOST: &str = "relay-public.example.test";
 const SIGNED_DEST_PATH: &str = "/signed/in";
 const TOKEN_DEST_PATH: &str = "/token/in";
@@ -235,6 +237,7 @@ connect_timeout_secs = 1
 request_timeout_secs = 5
 retry = {{ base_secs = 1, max_secs = 1, client_error_secs = 600 }}
 verifier = {{ kind = "bearer", secret_env = "TEST_ROUTE_TOKEN" }}
+destination_headers = {{ "CF-Access-Client-Id" = "TEST_ACCESS_ID", "cf-access-client-secret" = "TEST_ACCESS_SECRET" }}
 "#
     )
 }
@@ -247,6 +250,8 @@ fn test_env(db: &TestDb) -> Vec<(&'static str, String)> {
         ("TEST_SIGNED_SECRET", SIGNED_SECRET.to_owned()),
         ("TEST_HANDSHAKE_TOKEN", HANDSHAKE_TOKEN.to_owned()),
         ("TEST_ROUTE_TOKEN", ROUTE_TOKEN.to_owned()),
+        ("TEST_ACCESS_ID", ACCESS_ID.to_owned()),
+        ("TEST_ACCESS_SECRET", ACCESS_SECRET.to_owned()),
     ]
 }
 
@@ -849,12 +854,26 @@ async fn a_bearer_route_needs_its_token_and_never_forwards_it() {
         ])
     );
 
+    // The first attempt fails, so the destination headers are seen on a
+    // retry too.
+    mock.then(Reply::Status(503, Vec::new()));
     pause(&storage, TOKEN, false).await;
     wait_for("token route delivery", Duration::from_secs(20), || async {
-        rows(&pool).await.is_empty() && mock.seen().len() == 1
+        rows(&pool).await.is_empty() && mock.seen().len() == 2
     })
     .await;
-    let seen = mock.seen().remove(0);
+    for attempt in mock.seen() {
+        assert_eq!(
+            attempt.header("cf-access-client-id"),
+            Some(ACCESS_ID),
+            "destination header on every attempt"
+        );
+        assert_eq!(
+            attempt.header("cf-access-client-secret"),
+            Some(ACCESS_SECRET)
+        );
+    }
+    let seen = mock.seen().remove(1);
     assert_eq!(seen.path, TOKEN_DEST_PATH);
     assert_eq!(seen.body, body);
     assert_eq!(
@@ -882,6 +901,10 @@ async fn a_bearer_route_needs_its_token_and_never_forwards_it() {
     assert!(
         text.contains("forge_relay_deliveries_total{route=\"token\"} 1"),
         "{text}"
+    );
+    assert!(
+        !text.contains(ACCESS_ID) && !text.contains(ACCESS_SECRET),
+        "destination header values never reach metrics"
     );
     relay.shutdown().await;
 }
@@ -1028,6 +1051,8 @@ async fn the_binary_refuses_an_invalid_routes_file_with_a_clear_message() {
         .env("TEST_SIGNED_SECRET", SIGNED_SECRET)
         .env("TEST_HANDSHAKE_TOKEN", HANDSHAKE_TOKEN)
         .env("TEST_ROUTE_TOKEN", ROUTE_TOKEN)
+        .env("TEST_ACCESS_ID", ACCESS_ID)
+        .env("TEST_ACCESS_SECRET", ACCESS_SECRET)
         .env("RUST_LOG", "info")
         .output()
         .await
@@ -1045,6 +1070,8 @@ async fn the_binary_refuses_an_invalid_routes_file_with_a_clear_message() {
         SIGNED_SECRET,
         ROUTE_TOKEN,
         OPS_TOKEN,
+        ACCESS_ID,
+        ACCESS_SECRET,
         "db-password-not-real",
     ] {
         assert!(!text.contains(secret), "{secret} leaked: {text}");

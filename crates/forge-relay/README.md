@@ -254,6 +254,9 @@ concurrency = 4
 retry = { base_secs = 5, max_secs = 300, client_error_secs = 900 }
 verifier = { kind = "hmac_sha256", header = "x-signature", prefix = "sha256=", encoding = "hex", secret_env = "ORDERS_SECRET" }
 challenge = { kind = "query_echo", method = "GET", require = { "mode" = "subscribe" }, token_param = "token", token_env = "ORDERS_HANDSHAKE_TOKEN", echo_param = "echo" }
+# The destination sits behind Cloudflare Access: every delivery carries the
+# service token's two headers, each value read from the named secret.
+destination_headers = { "cf-access-client-id" = "ORDERS_ACCESS_ID", "cf-access-client-secret" = "ORDERS_ACCESS_SECRET" }
 
 [[route]]
 name = "billing"
@@ -308,6 +311,7 @@ It requires `ops_listen`; it is never mounted on the public listener.
 | `destination_url` | required | `http` or `https` with a host | the one forwarding target; never taken from a request |
 | `forward_host` | the destination's host | a non-empty header value | `Host` sent with every forward |
 | `forward_headers` | required (may be `[]`) | valid names, no duplicates (case-insensitive); never `host`, `content-length`, `transfer-encoding`, `connection`, `keep-alive`, `proxy-connection`, `te`, `trailer`, `upgrade`, `expect`; a `bearer` route may not list `authorization` | request headers stored with the body and forwarded, in this order |
+| `destination_headers` | none | a table of header name → name of the secret holding its value; valid names, no duplicates (case-insensitive); none also in `forward_headers`; never `host`, `content-length`, `transfer-encoding`, `connection` or the other hop-by-hop headers refused in `forward_headers`; each secret set, non-empty and a valid header value | static headers added to every delivery attempt, e.g. a Cloudflare Access service token (`cf-access-client-id`, `cf-access-client-secret`). The values are secrets: resolved at startup like `secret_env`, never stored with a request, never logged or exported as metrics, redacted from `Debug` and marked sensitive on the wire |
 | `max_body_bytes` | `1048576` (1 MiB) | positive | largest accepted body, enforced before buffering |
 | `concurrency` | `2` | 1–64 | the route's delivery slots **per region** (its queue's Forge `max_workers`) |
 | `connect_timeout_secs` | `5` | positive | destination connect deadline |
@@ -397,8 +401,9 @@ are still read and delivered.
 
 The worker resolves the route from the queue the job is on, never from the
 payload. Each attempt POSTs the stored bytes to the route's `destination_url`
-with the stored headers and `Host: <forward_host>` (or the destination's own
-host). Redirects are never followed and environment proxies are ignored. The
+with the stored headers, the route's `destination_headers` (which replace a
+stored header of the same name) and `Host: <forward_host>` (or the
+destination's own host). Redirects are never followed and environment proxies are ignored. The
 destination's response body is never read.
 
 | destination answer | outcome | stored reason |
@@ -885,6 +890,9 @@ Caveats:
 - Secrets reach the process only through environment variables named in the
   file (`*_env`) or the `FORGE_RELAY_*` overrides; the file itself must not
   hold one, and the parser refuses literal secret keys.
+- `destination_headers` values are secrets of the relay, not of the request:
+  named like every other secret, never stored in a job's payload, never
+  logged or exported, and marked sensitive when sent.
 - A `none` route is an open enqueue endpoint to its destination; it needs an
   explicit `allow_unauthenticated = true` and warns at every start.
 - `max_body_bytes` bounds memory per request; a public deployment should still
