@@ -4,7 +4,8 @@
 //! route with a `query_echo` challenge, and `token`, a `bearer` route. Each test gets its own database. Provide a server with
 //! `TEST_DATABASE_URL` (as forge-jobs' CI does), or leave it unset to start
 //! a `testcontainers` Postgres per test (needs a Docker daemon; set
-//! `DOCKER_HOST` for colima).
+//! `DOCKER_HOST` for colima). The container runs [`POSTGRES_TAG`], the
+//! version CI's service runs, not the module's default.
 //!
 //! ```text
 //! TEST_DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5433/postgres \
@@ -41,8 +42,8 @@ use forge_relay::verifier::hmac_sha256;
 use sqlx::Row as _;
 use sqlx::postgres::{PgPool, PgPoolOptions};
 use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::ContainerAsync;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
+use testcontainers_modules::testcontainers::{ContainerAsync, ImageExt as _};
 
 const SIGNED: &str = "signed";
 const TOKEN: &str = "token";
@@ -100,6 +101,11 @@ impl Drop for TestDb {
     }
 }
 
+/// The container's Postgres, as in CI. The module's default is `11-alpine`,
+/// older than the relay supports: `/readyz` asks for `pg_current_xact_id()`
+/// (Postgres 13+), so on 11 every instance starts unready.
+const POSTGRES_TAG: &str = "16";
+
 /// Distinguishes databases created within the same clock tick.
 static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
@@ -108,7 +114,11 @@ async fn test_db() -> TestDb {
     let (admin_url, container) = match std::env::var("TEST_DATABASE_URL") {
         Ok(url) if !url.trim().is_empty() => (url, None),
         _ => {
-            let c = Postgres::default().start().await.expect("start postgres");
+            let c = Postgres::default()
+                .with_tag(POSTGRES_TAG)
+                .start()
+                .await
+                .expect("start postgres");
             let port = c.get_host_port_ipv4(5432).await.expect("port");
             (
                 format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres"),
