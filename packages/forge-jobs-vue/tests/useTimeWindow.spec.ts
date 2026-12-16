@@ -33,7 +33,9 @@ describe('useTimeWindow', () => {
     const period = useTimeWindow()
     period.pick(0)
     expect(period.activePreset.value).toBe(0)
-    const span = (Date.parse(period.resolve().to) - Date.parse(period.resolve().from)) / 1000
+    // One call: each reads the clock.
+    const { from, to } = period.resolve()
+    const span = (Date.parse(to) - Date.parse(from)) / 1000
     expect(span).toBe(PRESETS[0]!.secs)
   })
 
