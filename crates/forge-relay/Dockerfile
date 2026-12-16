@@ -5,14 +5,14 @@
 #     docker build -f crates/forge-relay/Dockerfile -t forge-relay .
 #
 # The image is one statically linked binary (musl) on `scratch`: no shell, no
-# package manager, no libc to patch, about 8 MB. Nothing else is needed at run
+# package manager, no libc to patch, about 15 MB. Nothing else is needed at run
 # time — TLS to the destination and to Postgres uses rustls with its bundled
 # webpki roots, so there is no CA bundle to install either. The same image runs
 # under Docker or as a Proxmox VE application container (an OCI image imported
 # as an LXC template), with the binary as PID 1.
 #
 # Built natively per architecture (amd64 → x86_64-unknown-linux-musl, arm64 →
-# aarch64-unknown-linux-musl); musl-tools supplies the C compiler ring needs.
+# aarch64-unknown-linux-musl); musl-tools supplies the C compiler aws-lc needs.
 #
 # The routes come from a TOML file mounted at /etc/forge-relay/relay.toml (or
 # wherever FORGE_RELAY_CONFIG points). Secrets come from the environment
@@ -27,7 +27,7 @@
 # balancer and by Prometheus — which is where a decision to restart or to stop
 # routing belongs anyway.
 
-FROM rust:1.98-slim-trixie AS builder
+FROM rust:1.100-slim-trixie AS builder
 
 ARG TARGETARCH
 RUN apt-get update \

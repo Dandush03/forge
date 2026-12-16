@@ -44,6 +44,9 @@ cd "$(dirname "$0")/.."
 
 # crates.io order: dependencies before dependents.
 CRATES="forge-charts forge-jobs forge-jobs-ui forge-jobs-api"
+# Published in the same run, after the crates above that they depend on, but on
+# their own version line: whatever their Cargo.toml says, never bumped here.
+OWN_VERSION_CRATES="forge-relay"
 # npm order: charts-vue before jobs-vue, which depends on it.
 PUBLISHED_PKGS="packages/forge-charts-vue packages/forge-jobs-vue"
 # preview is private, but it carries the number so the workspace stays coherent.
@@ -128,6 +131,30 @@ set_crate_version() {
   mv "$tmp" "crates/$1/Cargo.toml"
 }
 
+# Cargo reads `0.3.4` as `^0.3.4`, which accepts 0.3.x and never 0.4.0.
+compat_of() {
+  case "$1" in
+    0.*) echo "$1" | cut -d. -f1,2 ;;
+    *)   echo "$1" | cut -d. -f1 ;;
+  esac
+}
+
+# Raise the in-workspace requirements that cannot accept version $1. The others
+# are floors and stay where they are.
+raise_requirements() {
+  for c in $CRATES; do
+    for m in crates/*/Cargo.toml; do
+      req=$(sed -n "s|^$c *= {.*path = \"\.\./$c\", version = \"\([^\"]*\)\".*|\1|p" "$m" | head -1)
+      [ -n "$req" ] || continue
+      [ "$(compat_of "$req")" = "$(compat_of "$1")" ] && continue
+      tmp=$(mktemp)
+      sed "/^$c *= {.*path = /s|version = \"$req\"|version = \"$1\"|" "$m" > "$tmp"
+      mv "$tmp" "$m"
+      say "  $m: $c $req -> $1 (^$req cannot accept $1)"
+    done
+  done
+}
+
 set_pkg_version() {
   tmp=$(mktemp)
   awk -v v="$2" 'BEGIN{d=0} d==0 && /"version":/ {sub(/"version": *"[^"]*"/, "\"version\": \"" v "\""); d=1} {print}' \
@@ -140,7 +167,8 @@ set_pkg_version() {
 # checks below the publish steps are what actually decide anything).
 crate_latest() {
   curl -sS -A 'forge release script' "https://crates.io/api/v1/crates/$1" 2>/dev/null \
-    | grep -o '"max_version":"[^"]*"' | head -1 | sed 's/.*:"//; s/"$//'
+    | grep -o '"max_version":"[^"]*"' | head -1 | sed 's/.*:"//; s/"$//' \
+    || true
 }
 
 pkg_latest() { npm view "$1" version 2>/dev/null || true; }
@@ -175,7 +203,10 @@ for tool in git cargo pnpm npm gh curl awk; do
 done
 
 branch=$(git rev-parse --abbrev-ref HEAD)
-[ "$branch" = main ] || die "on branch $branch; releases are cut from main"
+if [ "$branch" != main ]; then
+  [ "$dry_run" = yes ] || die "on branch $branch; releases are cut from main"
+  warn "on branch $branch; fine for a dry run, a real release is cut from main"
+fi
 
 git diff --quiet && git diff --cached --quiet || \
   die "working tree is dirty; commit or stash first"
@@ -191,7 +222,11 @@ if [ -n "${CARGO_REGISTRY_TOKEN:-}" ] || \
   die "no crates.io token (cargo login)"
 fi
 
-npm_user=$(npm whoami 2>/dev/null) || die "npm is not authenticated (npm login)"
+if ! npm_user=$(npm whoami 2>/dev/null); then
+  [ "$dry_run" = yes ] || die "npm is not authenticated (npm login)"
+  npm_user="nobody"
+  warn "npm is not authenticated; a real release stops here until you run npm login"
+fi
 say "authenticated: gh ok, cargo token ok, npm as $npm_user"
 
 # Whether npm will demand a second factor, asked here rather than discovered at
@@ -199,7 +234,8 @@ say "authenticated: gh ok, cargo token ok, npm as $npm_user"
 # That is not a hypothetical ordering: 0.3.6 went out with all four crates
 # published and both packages not, because the OTP requirement surfaced between
 # the two halves.
-tfa=$(npm profile get --json 2>/dev/null | grep -o '"mode": *"[^"]*"' | head -1 | sed 's/.*"\([^"]*\)"$/\1/')
+# `|| true`: no match (two-factor off, or not logged in) must not end the script.
+tfa=$(npm profile get --json 2>/dev/null | grep -o '"mode": *"[^"]*"' | head -1 | sed 's/.*"\([^"]*\)"$/\1/' || true)
 if [ "$tfa" = "auth-and-writes" ] && [ -z "$otp" ]; then
   if [ -t 1 ]; then
     say "npm wants two-factor on publish: expect one approval per package (2), and"
@@ -251,11 +287,19 @@ for p in $ALL_PKGS; do
   [ "$v" = "$current" ] || mismatch=yes
 done
 
+for c in $OWN_VERSION_CRATES; do
+  v=$(crate_version "$c")
+  latest=$(crate_latest "$c")
+  note="own version, not bumped here"
+  if [ "$v" = "$latest" ]; then note="already published, own version"; else all_published=no; fi
+  printf '  %-24s %-9s %-9s %s\n' "$c" "$v" "${latest:--}" "$note"
+done
+
 say ""
 
 if [ "$mismatch" = yes ]; then
   say "  the tree does not agree on one version — the numbers above differ."
-  say "  all four crates and both packages take the number together, so that a"
+  say "  those four crates and both packages take the number together, so that a"
   say "  reader can tell which Leptos crate a Vue package is the counterpart of."
   [ -n "$target" ] || die "pass the version to release explicitly to settle it"
   say ""
@@ -335,6 +379,8 @@ if [ "$bump" = yes ]; then
     mv "$tmp" README.md
   fi
 
+  raise_requirements "$target"
+
   # Workspace members' entries in the lockfile.
   cargo update --workspace --quiet
 
@@ -342,10 +388,10 @@ if [ "$bump" = yes ]; then
   git --no-pager diff --stat
   say ""
 
-  # The in-workspace requirements are deliberately not bumped here. They are a
-  # floor, not a pin: `^0.3.4` resolves 0.3.5 fine, and 7fab0e5 moved them only
-  # because a real feature dependency demanded it. That is the bar for moving
-  # them again, and it is a judgement call, not a find-and-replace.
+  # The in-workspace requirements are a floor, not a pin: `^0.3.4` resolves 0.3.5
+  # fine, and 7fab0e5 moved them only because a real feature dependency demanded
+  # it. That stays a judgement call. `raise_requirements` above only moves the
+  # ones that cannot resolve the new version at all.
   say "in-workspace requirements (left alone on purpose — raise by hand only if"
   say "this release introduces a cross-crate dependency):"
   grep -n 'path = "\.\./' crates/*/Cargo.toml | sed 's/^/  /'
@@ -406,32 +452,47 @@ fi
 
 # ── crates.io, in dependency order ───────────────────────────────────
 step "publish to crates.io"
-total=$(set -- $CRATES; echo $#)
-say "  dependency order: $(echo $CRATES | sed 's/ / -> /g')"
+total=$(set -- $CRATES $OWN_VERSION_CRATES; echo $#)
+say "  dependency order: $(echo $CRATES $OWN_VERSION_CRATES | sed 's/ / -> /g')"
 say ""
+release_version() {
+  case " $OWN_VERSION_CRATES " in
+    *" $1 "*) crate_version "$1" ;;
+    *)        echo "$target" ;;
+  esac
+}
 n=0
-for c in $CRATES; do
+dry_crates=""
+for c in $CRATES $OWN_VERSION_CRATES; do
   n=$((n + 1))
-  if crate_published "$c" "$target"; then
-    say "[$n/$total] $c $target is already on crates.io — skipping"
+  cv=$(release_version "$c")
+  if crate_published "$c" "$cv"; then
+    say "[$n/$total] $c $cv is already on crates.io — skipping"
     continue
   fi
   if [ "$dry_run" = yes ]; then
     # --allow-dirty lives in this branch and only this branch: a dry run is
     # holding the version bump uncommitted on purpose (CI's `cargo package`
     # smoke test does the same). A real publish must refuse a dirty tree.
-    say "[$n/$total] $c $target — dry run"
-    say "+ cargo publish --dry-run --allow-dirty -p $c"
-    cargo publish --dry-run --allow-dirty -p "$c"
+    say "[$n/$total] $c $cv — dry run"
+    dry_crates="$dry_crates -p $c"
   else
-    say "[$n/$total] publishing $c $target to crates.io"
+    say "[$n/$total] publishing $c $cv to crates.io"
     say "+ cargo publish -p $c"
     # Blocks until the version is live on the index, which is what lets the next
     # crate in the list resolve it.
     cargo publish -p "$c"
-    say "[$n/$total] $c $target is live"
+    say "[$n/$total] $c $cv is live"
   fi
 done
+if [ -n "$dry_crates" ]; then
+  # In one command: cargo then builds each crate against the others' packaged
+  # form. One at a time, a crate would look on crates.io for a version of its
+  # dependency that does not exist yet.
+  say "+ cargo publish --dry-run --allow-dirty$dry_crates"
+  # shellcheck disable=SC2086 # a list of flags
+  cargo publish --dry-run --allow-dirty $dry_crates
+fi
 
 # ── npm, charts-vue first ────────────────────────────────────────────
 step "publish to npm"
@@ -492,6 +553,6 @@ if [ "$dry_run" = yes ]; then
   say "dry run — nothing was committed, pushed, published or tagged"
 else
   say "forge $target is out:"
-  for c in $CRATES; do say "  https://crates.io/crates/$c/$target"; done
+  for c in $CRATES $OWN_VERSION_CRATES; do say "  https://crates.io/crates/$c/$(release_version "$c")"; done
   for p in $PUBLISHED_PKGS; do say "  https://www.npmjs.com/package/$(pkg_name "$p")/v/$target"; done
 fi

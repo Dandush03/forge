@@ -396,7 +396,7 @@ async fn create_postgres(cfg: &PostgresConfig) -> Result<()> {
     // makes interpolation safe here — DDL can't bind a parameter for
     // the database name.
     let sql = format!("CREATE DATABASE \"{}\"", cfg.database);
-    sqlx::query(&sql)
+    sqlx::query(sqlx::AssertSqlSafe(sql))
         .execute(&pool)
         .await
         .map_err(|e| StorageError::Backend(format!("CREATE DATABASE: {e}")))?;
@@ -418,7 +418,7 @@ async fn drop_postgres(cfg: &PostgresConfig) -> Result<()> {
     // failing with "database is being accessed by other users".
     // Matches Rails' `db:drop` behavior under load.
     let sql = format!("DROP DATABASE IF EXISTS \"{}\" WITH (FORCE)", cfg.database);
-    sqlx::query(&sql)
+    sqlx::query(sqlx::AssertSqlSafe(sql))
         .execute(&pool)
         .await
         .map_err(|e| StorageError::Backend(format!("DROP DATABASE: {e}")))?;

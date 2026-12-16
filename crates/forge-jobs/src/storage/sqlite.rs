@@ -64,7 +64,7 @@ pub struct SqliteStorage {
     /// lets these run without ever blocking on the writer.
     read_pool: SqlitePool,
     notify: Arc<notify::NotifyHub>,
-    /// Process-wide monotonic ULID generator. `ulid::Ulid::new()`
+    /// Process-wide monotonic ULID generator. `ulid::Ulid::generate()`
     /// alone isn't FIFO-safe — back-to-back ULIDs minted in the same
     /// millisecond have *random* tails, so `id ASC` can disagree
     /// with insertion order at sub-ms resolution. The `Generator`
@@ -231,12 +231,14 @@ impl SqliteStorage {
 
     /// Generate the next monotonic ULID for an enqueue. Locks the
     /// generator just long enough to mint one ULID — microseconds —
-    /// then drops. The fallback to `Ulid::new()` only fires if the
+    /// then drops. The fallback to `Ulid::generate()` only fires if the
     /// generator's random-tail budget overflows (you'd need >2^80
     /// ULIDs in one millisecond, which is not a thing).
     pub(crate) async fn next_ulid(&self) -> ulid::Ulid {
         let mut generator = self.ulid_gen.lock().await;
-        generator.generate().unwrap_or_else(|_| ulid::Ulid::new())
+        generator
+            .generate()
+            .unwrap_or_else(|_| ulid::Ulid::generate())
     }
 
     /// Single-writer pool. Backend-specific — *not* on the storage

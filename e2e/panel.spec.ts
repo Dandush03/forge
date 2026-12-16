@@ -9,8 +9,8 @@
  * drawer that opens over the page rather than behind it, and a modal that a click
  * can reach.
  */
-import { expect, test } from '@playwright/test'
-import type { Locator, Page } from '@playwright/test'
+import { expect, test } from './fixtures'
+import type { Locator, Page } from './fixtures'
 
 /** The panel's own root, so nothing here can match the chart gallery above it. */
 function panel(page: Page): Locator {
@@ -266,10 +266,30 @@ test('the Queues tab pauses a queue and changes its worker count', async ({ page
   await card.locator('.queue-card-pause').click()
   await expect(card.locator('.queue-card-pause')).toHaveText('Resume')
   await expect(card.locator('.queue-card-dot')).toHaveClass(/is-paused/)
+  // The button still has focus here, which must not hold back the next answer.
+  await card.locator('.queue-card-pause').click()
+  await expect(card.locator('.queue-card-pause')).toHaveText('Pause')
+  await expect(card.locator('.queue-card-dot')).toHaveClass(/is-live/)
 
   await card.locator('.queue-card-workers input').fill('3')
   await card.locator('.queue-card-workers input').blur()
   await expect(card.locator('.queue-card-meta')).toContainText('slots 3 ')
+})
+
+test('the Queues tab keeps one retention edit while the next field is edited', async ({ page }) => {
+  await openTab(page, 'Queues')
+  const days = panel(page).locator('.queue-card').first().locator('.queue-card-retain input')
+  await days.nth(0).fill('9')
+  // Tabbing on keeps a field focused, so no poll is applied between the two saves.
+  await days.nth(0).press('Tab')
+  await expect(days.nth(1)).toBeFocused()
+  await days.nth(1).fill('12')
+  await days.nth(1).blur()
+  // Leaving the tab and coming back redraws the card from the server's answer.
+  await openTab(page, 'Overview')
+  await openTab(page, 'Queues')
+  await expect(days.nth(0)).toHaveValue('9')
+  await expect(days.nth(1)).toHaveValue('12')
 })
 
 test('the Workers tab warns about a queue nobody is running', async ({ page }) => {

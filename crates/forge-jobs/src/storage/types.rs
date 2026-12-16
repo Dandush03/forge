@@ -21,7 +21,6 @@ use serde::{Deserialize, Serialize};
 /// portability — `SQLite` uses ULIDs, Redis would use the same, Postgres
 /// could use UUIDs. The runtime never inspects the inner string.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
 pub struct JobId(pub String);
 
 impl JobId {
@@ -848,4 +847,20 @@ pub struct CronScheduleRecord {
     pub last_error: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::JobId;
+
+    /// `JobId` goes over the wire as a bare string, which the TypeScript
+    /// contract and every stored client rely on.
+    #[test]
+    fn job_id_is_a_bare_json_string() -> serde_json::Result<()> {
+        let id = JobId("01ABC".to_owned());
+        let json = serde_json::to_string(&id)?;
+        assert_eq!(json, r#""01ABC""#);
+        assert_eq!(serde_json::from_str::<JobId>(&json)?, id);
+        Ok(())
+    }
 }

@@ -254,6 +254,6 @@ mod tests {
         assert_eq!(r.never_dead_queues(), vec!["relay".to_owned()]);
         r.set("relay", QueuePolicy::default());
         assert!(r.get("relay").is_default());
-        assert!(r.never_dead_queues().is_empty());
+        assert_eq!(r.never_dead_queues(), [] as [String; 0]);
     }
 }

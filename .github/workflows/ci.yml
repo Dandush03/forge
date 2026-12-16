@@ -73,7 +73,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.98.0
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: rustfmt
       - run: cargo fmt --all -- --check
@@ -88,7 +88,7 @@ jobs:
       RUSTDOCFLAGS: -D warnings
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.98.0
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: clippy
           targets: wasm32-unknown-unknown
@@ -108,13 +108,18 @@ jobs:
 
   # ── forge-jobs (incl. Postgres adapter against a service container) ──
   forge-jobs:
-    name: forge-jobs
+    name: forge-jobs (Postgres ${{ matrix.postgres }})
     needs: changes
     if: needs.changes.outputs.forge-jobs == 'true'
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # The oldest server we test against, and the newest.
+        postgres: ['16', '19']
     services:
       postgres:
-        image: postgres:16
+        image: postgres:${{ matrix.postgres }}
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres
@@ -135,7 +140,7 @@ jobs:
       TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.98.0
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
@@ -143,6 +148,8 @@ jobs:
         run: cargo clippy -p forge-jobs --all-targets -- -D warnings
       - name: clippy (--features postgres)
         run: cargo clippy -p forge-jobs --features postgres --all-targets -- -D warnings
+      - name: check (postgres only, ring instead of aws-lc-rs)
+        run: cargo check -p forge-jobs --no-default-features --features postgres,tls-rustls-ring
       - name: test (default / sqlite)
         run: cargo test -p forge-jobs
       - name: test (--features postgres, against service)
@@ -162,7 +169,7 @@ jobs:
       RUSTDOCFLAGS: -D warnings
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.98.0
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
@@ -185,7 +192,7 @@ jobs:
       RUSTDOCFLAGS: -D warnings
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.98.0
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: clippy
           targets: wasm32-unknown-unknown
@@ -206,13 +213,18 @@ jobs:
   # without the `sqlite` feature. Its integration tests run against the
   # service container, one database per test.
   forge-relay:
-    name: forge-relay
+    name: forge-relay (Postgres ${{ matrix.postgres }})
     needs: changes
     if: needs.changes.outputs.forge-relay == 'true'
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # The oldest server we test against, and the newest.
+        postgres: ['16', '19']
     services:
       postgres:
-        image: postgres:16
+        image: postgres:${{ matrix.postgres }}
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres
@@ -229,7 +241,7 @@ jobs:
       TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.98.0
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2

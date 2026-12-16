@@ -98,7 +98,7 @@ pub struct PostgresStorage {
     /// Process-wide monotonic ULID generator — see the `SQLite`
     /// tree's matching field for the rationale. Strict FIFO at
     /// sub-ms resolution requires the ULID's random tail to be
-    /// monotonic when the timestamp ties; `ulid::Ulid::new()` doesn't
+    /// monotonic when the timestamp ties; `ulid::Ulid::generate()` doesn't
     /// do that but `Generator` does.
     ulid_gen: Arc<tokio::sync::Mutex<ulid::Generator>>,
     /// Per-call latency buffer for the `db_op_ms` rollup. See
@@ -531,7 +531,9 @@ impl PostgresStorage {
     /// rationale.
     pub(crate) async fn next_ulid(&self) -> ulid::Ulid {
         let mut generator = self.ulid_gen.lock().await;
-        generator.generate().unwrap_or_else(|_| ulid::Ulid::new())
+        generator
+            .generate()
+            .unwrap_or_else(|_| ulid::Ulid::generate())
     }
 
     /// Backend-specific accessor for tests + ops scripts.
@@ -584,7 +586,7 @@ impl JobQueue for PostgresStorage {
                 .map(|_| {
                     generator
                         .generate()
-                        .unwrap_or_else(|_| ulid::Ulid::new())
+                        .unwrap_or_else(|_| ulid::Ulid::generate())
                         .to_string()
                 })
                 .collect()
@@ -1114,9 +1116,9 @@ impl JobQueue for PostgresStorage {
                        AND started_at IS NOT NULL
                        AND completed_at >= $1 AND completed_at <= $2";
         let rows = if let Some(q) = queue {
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "{base} AND queue_name = $3 ORDER BY completed_at DESC LIMIT $4"
-            ))
+            )))
             .bind(from)
             .bind(to)
             .bind(q)
@@ -1124,12 +1126,14 @@ impl JobQueue for PostgresStorage {
             .fetch_all(&self.pool)
             .await
         } else {
-            sqlx::query(&format!("{base} ORDER BY completed_at DESC LIMIT $3"))
-                .bind(from)
-                .bind(to)
-                .bind(limit)
-                .fetch_all(&self.pool)
-                .await
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "{base} ORDER BY completed_at DESC LIMIT $3"
+            )))
+            .bind(from)
+            .bind(to)
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await
         }
         .map_err(map_sqlx_err)?;
         rows.iter().map(row_to_latency).collect()
@@ -1270,7 +1274,7 @@ impl JobQueue for PostgresStorage {
               ORDER BY bucket_start ASC"
         );
 
-        let mut q = sqlx::query(&sql).bind(from).bind(to);
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(from).bind(to);
         for m in metrics {
             q = q.bind(*m);
         }
@@ -1527,7 +1531,7 @@ impl JobQueue for PostgresStorage {
         if !exempt.is_empty() {
             sql.push_str(" AND queue_name <> ALL($2)");
         }
-        let mut q = sqlx::query(&sql).bind(Utc::now());
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(Utc::now());
         if !exempt.is_empty() {
             q = q.bind(exempt);
         }
@@ -1816,7 +1820,7 @@ impl PostgresStorage {
                 .map(|_| {
                     generator
                         .generate()
-                        .unwrap_or_else(|_| ulid::Ulid::new())
+                        .unwrap_or_else(|_| ulid::Ulid::generate())
                         .to_string()
                 })
                 .collect()
@@ -1970,7 +1974,9 @@ impl PostgresStorage {
                WHERE id = $2{guard}
                RETURNING kind, queue_name"
         );
-        let mut q = sqlx::query(&sql).bind(now).bind(job_id.as_str());
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(now)
+            .bind(job_id.as_str());
         if let Some(pid) = owner {
             q = q.bind(pid);
         }
@@ -2014,7 +2020,7 @@ impl PostgresStorage {
             "DELETE FROM sync_queue WHERE id = $1{guard} \
              RETURNING queue_name, enqueued_at, started_at"
         );
-        let mut q = sqlx::query(&sql).bind(job_id.as_str());
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(job_id.as_str());
         if let Some(pid) = owner {
             q = q.bind(pid);
         }
@@ -2068,7 +2074,9 @@ impl PostgresStorage {
                WHERE id = $2{guard}
                RETURNING kind, queue_name"
         );
-        let mut q = sqlx::query(&sql).bind(next).bind(job_id.as_str());
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(next)
+            .bind(job_id.as_str());
         if let Some(pid) = owner {
             q = q.bind(pid);
         }
@@ -2903,7 +2911,7 @@ async fn append_error_and_update(
                WHERE id = $4{guard}
                RETURNING kind, queue_name"
         );
-        let mut q = sqlx::query(&sql)
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(now)
             .bind(message)
             .bind(&history_jsonb)
@@ -2937,7 +2945,7 @@ async fn append_error_and_update(
                WHERE id = $4{guard}
                RETURNING kind, queue_name"
         );
-        let mut q = sqlx::query(&sql)
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(next_scheduled_at.unwrap_or(now))
             .bind(message)
             .bind(&history_jsonb)

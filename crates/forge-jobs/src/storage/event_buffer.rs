@@ -174,8 +174,7 @@ impl EventBuffer {
         let events = self
             .events
             .lock()
-            .map(|mut g| std::mem::take(&mut *g))
-            .unwrap_or_default();
+            .map_or_default(|mut g| std::mem::take(&mut *g));
         let dropped = self.dropped.swap(0, Ordering::Relaxed);
         (events, dropped)
     }

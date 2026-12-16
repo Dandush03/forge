@@ -44,7 +44,7 @@ that consume the relay.
 cargo install forge-relay --locked
 ```
 
-It needs Rust 1.92 or newer and a C compiler (for `ring`); it has no SQLite
+It needs Rust 1.100 or newer and a C compiler (for `aws-lc-rs`); it has no SQLite
 and no other native dependency. Write a routes file, for example
 `relay.toml`:
 
@@ -198,7 +198,7 @@ at `/etc/forge-relay/relay.toml`:
 docker build -f crates/forge-relay/Dockerfile -t forge-relay .
 ```
 
-The image is the static (musl) binary on `scratch`, about 12 MB, with no
+The image is the static (musl) binary on `scratch`, about 15 MB, with no
 shell, package manager or libc; TLS uses rustls's bundled roots, so it needs
 no CA bundle. It runs as uid 65532. It has no `HEALTHCHECK` (there is nothing
 in it to run one with): probe `/livez` and `/readyz` from the load balancer

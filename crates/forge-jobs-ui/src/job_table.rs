@@ -450,7 +450,7 @@ pub fn JobTable(
                 </thead>
                 <tbody>
                     { move || page.with(|p| {
-                        let rows = p.as_ref().map(|p| p.rows.clone()).unwrap_or_default();
+                        let rows = p.as_ref().map_or_default(|p| p.rows.clone());
                         rows.into_iter().map(|row| {
                             let id_for_check = row.id.clone();
                             let id_for_check2 = row.id.clone();
@@ -521,11 +521,11 @@ fn paging_view(
         <div class="queue-jobs-paging">
             <button class="queue-page-btn" on:click=on_prev disabled=move || offset.get() == 0>"← Prev"</button>
             <span class="queue-page-label">
-                { move || page.with(|p| p.as_ref().map(|p| {
+                { move || page.with(|p| p.as_ref().map_or_default(|p| {
                     let from = p.offset + 1;
                     let to = (p.offset + p.rows.len() as u32).min(p.total as u32);
                     format!("{from}–{to} of {}", p.total)
-                }).unwrap_or_default()) }
+                })) }
             </span>
             <button class="queue-page-btn" on:click=on_next disabled=move || page.with(|p| {
                 p.as_ref().is_none_or(|p|

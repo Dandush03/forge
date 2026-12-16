@@ -29,12 +29,14 @@ All notable changes to `forge-jobs-api` are documented here. The format follows
 - `QueueOverviewDto.delivered_last_hour`: a delete-on-success queue's
   deliveries in the last hour, from `agg_completed`; `null` for other
   queues.
-- Features `sqlite` and `tls-rustls-ring` (both default) forwarding to
-  `forge-jobs`, so a Postgres-only consumer can leave SQLite out with
+- Features `sqlite` and `tls-rustls-aws-lc-rs` (both default) and
+  `tls-rustls-ring`, forwarding to `forge-jobs`, so a Postgres-only consumer can leave SQLite out with
   `default-features = false`. The `jobs-server` binary requires `sqlite`.
 
 ### Changed
 
+- TLS to Postgres uses aws-lc-rs by default, no longer ring.
+- Requires Rust 1.100; `forge-jobs` is on `sqlx` 0.9.
 - `GET /queue/workers`: a batched worker's slot reports `in_flight` as the
   number of jobs its process holds in progress, not 0 or 1.
 - `build_router(storage)` is `build_router_with(storage, RouterOptions::default())`;

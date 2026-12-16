@@ -3,7 +3,7 @@ name = "forge-relay"
 version = "0.1.0"
 authors.workspace = true
 edition = "2024"
-rust-version = "1.92"
+rust-version = "1.100"
 description = "A durable public HTTP queue server on forge-jobs: each configured route verifies its requests, acknowledges only after a durable Postgres enqueue, and forwards the exact bytes and allow-listed headers to one fixed destination until it is accepted."
 license = "MIT OR Apache-2.0"
 repository.workspace = true
@@ -16,8 +16,8 @@ publish = true
 exclude = ["deploy/", "Dockerfile"]
 
 [dependencies]
-# Postgres-only, ring for TLS: no SQLite, so no C toolchain beyond what ring needs.
-forge-jobs  = { path = "../forge-jobs", version = "0.4.0", default-features = false, features = ["postgres", "tls-rustls-ring"] }
+# Postgres-only, aws-lc-rs for TLS: no SQLite, so no C toolchain beyond what aws-lc needs.
+forge-jobs  = { path = "../forge-jobs", version = "0.4.0", default-features = false, features = ["postgres", "tls-rustls-aws-lc-rs"] }
 # The read-only management API for Forge's monitoring panel (`[management]`).
 # Default features off: no SQLite backend, the relay's own TLS choice.
 forge-jobs-api = { path = "../forge-jobs-api", version = "0.4.0", default-features = false }
@@ -31,12 +31,12 @@ tracing-subscriber = { workspace = true }
 async-trait = { workspace = true }
 axum        = { version = "0.8", default-features = false, features = ["http1", "tokio", "query"] }
 # Readiness probe: one short write transaction on the regional database.
-sqlx        = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres", "tls-rustls-ring"] }
+sqlx        = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "tls-rustls-aws-lc-rs"] }
 # The same TOML reader forge-jobs uses for `queue_database.toml`.
 toml        = "1"
 # HMAC-SHA256 route verifiers, compared in constant time.
-hmac        = "0.12"
-sha2        = "0.10"
+hmac        = "0.13"
+sha2        = "0.11"
 # Constant-time comparison of bearer, challenge and metrics tokens.
 subtle      = "2"
 # The binary's global allocator (feature `mimalloc`, on by default). The image
@@ -45,8 +45,12 @@ subtle      = "2"
 # mimalloc brings it back to the glibc level. Library users never get it: it is
 # set in `main.rs` only.
 mimalloc    = { version = "0.1", default-features = false, optional = true }
-# Outbound delivery. rustls on ring; redirects are disabled in code.
-reqwest     = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+# Outbound delivery; redirects are disabled in code. reqwest would verify against
+# the operating system's trust store, which the `scratch` image does not have, so
+# `delivery.rs` hands it a rustls configuration with the bundled webpki roots.
+reqwest     = { version = "0.13", default-features = false, features = ["rustls"] }
+rustls      = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
+webpki-roots = "1"
 
 [features]
 default = ["mimalloc"]
@@ -54,8 +58,8 @@ mimalloc = ["dep:mimalloc"]
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util", "macros", "rt-multi-thread"] }
-testcontainers = "0.23"
-testcontainers-modules = { version = "0.11", features = ["postgres"] }
+testcontainers = { version = "0.29", default-features = false, features = ["aws-lc-rs"] }
+testcontainers-modules = { version = "0.16", default-features = false, features = ["aws-lc-rs", "postgres"] }
 
 [lints]
 workspace = true

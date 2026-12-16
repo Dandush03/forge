@@ -457,8 +457,10 @@ struct ResourceSample {
 /// `System`/`Disks` across ticks because CPU + disk I/O are reported
 /// *since the last refresh* — they need a prior refresh as a baseline.
 struct MetricsSampler {
-    sys: System,
-    disks: Disks,
+    /// `None` where the platform gives no process or disk information; the
+    /// matching gauges are then skipped (`sys`) or read 0 (`disks`).
+    sys: Option<System>,
+    disks: Option<Disks>,
     pid: Option<Pid>,
     /// Logical core count — CPU usage is divided by this so the gauge is
     /// "% of the whole box" rather than summing past 100% per core.
@@ -473,8 +475,8 @@ impl MetricsSampler {
     fn new() -> Self {
         let cores = std::thread::available_parallelism().map_or(1.0, |n| n.get() as f64);
         let mut s = Self {
-            sys: System::new(),
-            disks: Disks::new_with_refreshed_list(),
+            sys: System::new().ok(),
+            disks: Disks::new_with_refreshed_list().ok(),
             pid: get_current_pid().ok(),
             cores,
         };
@@ -489,7 +491,8 @@ impl MetricsSampler {
     /// (~the tick spacing).
     fn sample(&mut self) -> Option<ResourceSample> {
         let pid = self.pid?;
-        self.sys.refresh_processes_specifics(
+        let sys = self.sys.as_mut()?;
+        sys.refresh_processes_specifics(
             ProcessesToUpdate::Some(&[pid]),
             true,
             ProcessRefreshKind::nothing()
@@ -497,15 +500,17 @@ impl MetricsSampler {
                 .with_memory()
                 .with_disk_usage(),
         );
-        let p = self.sys.process(pid)?;
+        let p = sys.process(pid)?;
         let io = p.disk_usage();
-        self.disks.refresh(true);
+        if let Some(disks) = &mut self.disks {
+            disks.refresh(true);
+        }
         Some(ResourceSample {
             cpu_pct: f64::from(p.cpu_usage()) / self.cores.max(1.0),
             rss_bytes: p.memory(),
             disk_read_bytes: io.read_bytes,
             disk_write_bytes: io.written_bytes,
-            disk_used_pct: data_volume_used_pct(&self.disks),
+            disk_used_pct: self.disks.as_ref().map_or(0.0, data_volume_used_pct),
         })
     }
 }
@@ -521,13 +526,11 @@ impl MetricsSampler {
 fn data_volume_used_pct(disks: &Disks) -> f64 {
     let cwd = std::env::current_dir().unwrap_or_default();
     let best = disks
-        .list()
         .iter()
         .filter(|d| cwd.starts_with(d.mount_point()))
         .max_by_key(|d| d.mount_point().as_os_str().len())
         .or_else(|| {
             disks
-                .list()
                 .iter()
                 .max_by_key(|d| d.mount_point().as_os_str().len())
         });

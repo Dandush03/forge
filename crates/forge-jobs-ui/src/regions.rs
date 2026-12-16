@@ -76,9 +76,8 @@ pub fn RegionSwitcher(
     #[prop(optional)]
     selected: Option<RwSignal<String>>,
 ) -> impl IntoView {
-    let selected = selected.unwrap_or_else(|| {
-        RwSignal::new(regions.first().map(|r| r.id.clone()).unwrap_or_default())
-    });
+    let selected =
+        selected.unwrap_or_else(|| RwSignal::new(regions.first().map_or_default(|r| r.id.clone())));
     let regions = StoredValue::new(regions);
     let active_id = Memo::new(move |_| {
         selected.with(|id| regions.with_value(|rs| current(rs, id).map(|r| r.id.clone())))

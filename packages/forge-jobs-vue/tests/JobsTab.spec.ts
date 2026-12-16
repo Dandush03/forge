@@ -7,6 +7,7 @@
  */
 import { describe, expect, it } from 'vitest'
 
+import JobRows from '../src/panel/JobRows.vue'
 import JobsTab from '../src/panel/JobsTab.vue'
 import { jobRow, mountPanel, queueRow, settle, stubClient } from './harness'
 
@@ -61,6 +62,15 @@ describe('the jobs table', () => {
     expect(client.kinds).toHaveBeenLastCalledWith(undefined)
   })
 
+  it('sends the kind that was picked', async () => {
+    const { wrapper, client } = await tab({ kinds: ['send'] })
+    await wrapper.findAll('.queue-filter').at(1)!.setValue('send')
+    await settle(wrapper)
+    expect(client.jobs).toHaveBeenLastCalledWith(
+      expect.objectContaining({ filter: expect.objectContaining({ kinds: ['send'] }) }),
+    )
+  })
+
   it('sends the sub-tab as a status filter', async () => {
     const { wrapper, client } = await tab()
     await wrapper.findAll('.queue-subtab').at(1)!.trigger('click')
@@ -95,6 +105,18 @@ describe('paging', () => {
     expect(client.jobs).toHaveBeenLastCalledWith(expect.objectContaining({ offset: 50 }))
   })
 
+  it('ignores a Next click that beat the button being disabled', async () => {
+    const { wrapper, client } = await tab({
+      jobs: { rows: [jobRow()], total: 1, limit: 50, offset: 0 },
+    })
+    const asked = client.jobs.mock.calls.length
+    const next = wrapper.findAll('.queue-page-btn').at(1)!
+    next.element.removeAttribute('disabled')
+    await next.trigger('click')
+    await settle(wrapper)
+    expect(client.jobs.mock.calls).toHaveLength(asked)
+  })
+
   it('and back again', async () => {
     const { wrapper, client } = await tab(many)
     await wrapper.findAll('.queue-page-btn').at(1)!.trigger('click')
@@ -120,6 +142,15 @@ describe('selection', () => {
     await wrapper.findAll('.queue-jobs-checkcol input').at(1)!.trigger('change')
     expect(wrapper.find('.queue-jobs-selected').text()).toBe('Selected 1')
     expect(wrapper.emitted('inspect')).toBeUndefined()
+  })
+
+  it('does not open a job when its checkbox cell is clicked', async () => {
+    const { wrapper } = await tab(two)
+    const rows = wrapper.findComponent(JobRows)
+    await wrapper.findAll('.queue-jobs-checkcol').at(1)!.trigger('click')
+    expect(rows.emitted('inspect')).toBeUndefined()
+    await wrapper.findAll('.queue-jobs-row').at(0)!.trigger('click')
+    expect(rows.emitted('inspect')).toHaveLength(1)
   })
 
   it('ticks the whole page, and unticks it', async () => {

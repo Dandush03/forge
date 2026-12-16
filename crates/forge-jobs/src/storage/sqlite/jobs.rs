@@ -72,7 +72,7 @@ impl JobQueue for SqliteStorage {
                 .map(|_| {
                     generator
                         .generate()
-                        .unwrap_or_else(|_| ulid::Ulid::new())
+                        .unwrap_or_else(|_| ulid::Ulid::generate())
                         .to_string()
                 })
                 .collect()
@@ -477,9 +477,9 @@ impl JobQueue for SqliteStorage {
                        AND started_at IS NOT NULL
                        AND completed_at >= ?1 AND completed_at <= ?2";
         let rows = if let Some(q) = queue {
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "{base} AND queue_name = ?3 ORDER BY completed_at DESC LIMIT ?4"
-            ))
+            )))
             .bind(&from_iso)
             .bind(&to_iso)
             .bind(q)
@@ -487,12 +487,14 @@ impl JobQueue for SqliteStorage {
             .fetch_all(&self.read_pool)
             .await
         } else {
-            sqlx::query(&format!("{base} ORDER BY completed_at DESC LIMIT ?3"))
-                .bind(&from_iso)
-                .bind(&to_iso)
-                .bind(limit)
-                .fetch_all(&self.read_pool)
-                .await
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "{base} ORDER BY completed_at DESC LIMIT ?3"
+            )))
+            .bind(&from_iso)
+            .bind(&to_iso)
+            .bind(limit)
+            .fetch_all(&self.read_pool)
+            .await
         }
         .map_err(map_sqlx_err)?;
         rows.iter().map(row_to_latency).collect()
@@ -619,7 +621,9 @@ impl JobQueue for SqliteStorage {
               ORDER BY bucket_start ASC"
         );
 
-        let mut q = sqlx::query(&sql).bind(iso(from)).bind(iso(to));
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(iso(from))
+            .bind(iso(to));
         for m in metrics {
             q = q.bind(*m);
         }
@@ -882,7 +886,7 @@ impl JobQueue for SqliteStorage {
             sql.push_str(&placeholders.join(", "));
             sql.push(')');
         }
-        let mut q = sqlx::query(&sql).bind(&now);
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(&now);
         for queue in &exempt {
             q = q.bind(queue);
         }
@@ -1157,7 +1161,9 @@ impl SqliteStorage {
                WHERE id = ?2{guard}
                RETURNING kind, queue_name"
         );
-        let mut q = sqlx::query(&sql).bind(now).bind(job_id.as_str());
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(now)
+            .bind(job_id.as_str());
         if let Some(pid) = owner {
             q = q.bind(pid);
         }
@@ -1198,7 +1204,7 @@ impl SqliteStorage {
             "DELETE FROM sync_queue WHERE id = ?1{guard} \
              RETURNING queue_name, enqueued_at, started_at"
         );
-        let mut q = sqlx::query(&sql).bind(job_id.as_str());
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(job_id.as_str());
         if let Some(pid) = owner {
             q = q.bind(pid);
         }
@@ -1267,7 +1273,9 @@ impl SqliteStorage {
                WHERE id = ?2{guard}
                RETURNING kind, queue_name"
         );
-        let mut q = sqlx::query(&sql).bind(&next).bind(job_id.as_str());
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(&next)
+            .bind(job_id.as_str());
         if let Some(pid) = owner {
             q = q.bind(pid);
         }
@@ -1430,7 +1438,7 @@ async fn active_dedupe_id(tx: &mut Transaction<'_, Sqlite>, key: &str) -> Result
     let query = format!(
         "SELECT id FROM sync_queue WHERE dedupe_key = ? AND status IN ({active_placeholders}) LIMIT 1"
     );
-    let mut q = sqlx::query(&query).bind(key);
+    let mut q = sqlx::query(sqlx::AssertSqlSafe(query)).bind(key);
     for s in ACTIVE_STATUSES {
         q = q.bind(*s);
     }
@@ -1688,7 +1696,7 @@ async fn append_error_and_update(
                WHERE id = ?4{guard}
                RETURNING kind, queue_name"
         );
-        let mut q = sqlx::query(&sql)
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(now_iso)
             .bind(message)
             .bind(&history_s)
@@ -1724,7 +1732,7 @@ async fn append_error_and_update(
                WHERE id = ?4{guard}
                RETURNING kind, queue_name"
         );
-        let mut q = sqlx::query(&sql)
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(next_scheduled_at.unwrap_or(now_iso))
             .bind(message)
             .bind(&history_s)

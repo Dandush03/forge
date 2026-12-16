@@ -21,13 +21,14 @@ forge-jobs     = { version = "0.4", features = ["postgres"] }
 forge-jobs-api = { version = "0.4", features = ["postgres"] }
 
 # Postgres only, without SQLite compiled in:
-forge-jobs-api = { version = "0.4", default-features = false, features = ["postgres", "tls-rustls-ring"] }
+forge-jobs-api = { version = "0.4", default-features = false, features = ["postgres", "tls-rustls-aws-lc-rs"] }
 ```
 
 | Feature | Default | What it does |
 |---|---|---|
 | `sqlite` | yes | `forge-jobs/sqlite`; also required by the `jobs-server` binary |
-| `tls-rustls-ring` | yes | `forge-jobs/tls-rustls-ring` |
+| `tls-rustls-aws-lc-rs` | yes | `forge-jobs/tls-rustls-aws-lc-rs` |
+| `tls-rustls-ring` | no | `forge-jobs/tls-rustls-ring`; pick one of the two |
 | `postgres` | no | `forge-jobs/postgres` |
 
 ## Use

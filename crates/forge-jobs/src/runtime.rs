@@ -285,7 +285,7 @@ impl QueueRuntime {
             storage,
             handlers: Arc::new(handlers),
             router,
-            host_id: Ulid::new().to_string(),
+            host_id: Ulid::generate().to_string(),
             running_jobs: Arc::new(Mutex::new(HashMap::new())),
             rate_limit,
             queues: Vec::new(),

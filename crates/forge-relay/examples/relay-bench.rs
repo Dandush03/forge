@@ -354,13 +354,15 @@ impl Scenario {
             .max_connections(1)
             .connect(&s.admin_url)
             .await?;
-        sqlx::query(&format!("CREATE DATABASE \"{db_name}\""))
-            .execute(&admin)
-            .await?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "CREATE DATABASE \"{db_name}\""
+        )))
+        .execute(&admin)
+        .await?;
         if s.sync_commit_off {
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "ALTER DATABASE \"{db_name}\" SET synchronous_commit = off"
-            ))
+            )))
             .execute(&admin)
             .await?;
         }
@@ -443,10 +445,10 @@ impl Scenario {
             .max_connections(1)
             .connect(&self.admin_url)
             .await?;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DROP DATABASE IF EXISTS \"{}\" WITH (FORCE)",
             self.db_name
-        ))
+        )))
         .execute(&admin)
         .await?;
         admin.close().await;
@@ -825,7 +827,7 @@ async fn describe_server(s: &Settings) -> AnyResult<()> {
         "shared_buffers",
         "max_connections",
     ] {
-        let value: String = sqlx::query_scalar(&format!("SHOW {setting}"))
+        let value: String = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SHOW {setting}")))
             .fetch_one(&pool)
             .await?;
         println!("  {setting} = {value}");

@@ -116,8 +116,7 @@ fn policy_of(queues: &[QueueOverview], queue: &str) -> QueuePolicy {
     queues
         .iter()
         .find(|q| q.name == queue)
-        .map(|q| q.policy)
-        .unwrap_or_default()
+        .map_or_default(|q| q.policy)
 }
 
 /// [`PanelAccess::done_never_kept`] over a plain list of queues.
@@ -199,7 +198,7 @@ mod tests {
             never_dead: true,
         };
         assert_eq!(relay.badges(), vec!["deletes on delivery", "never dead"]);
-        assert!(QueuePolicy::default().badges().is_empty());
+        assert_eq!(QueuePolicy::default().badges(), [] as [&str; 0]);
         assert_eq!(relay.attempts_label(37, 5), "37");
         assert_eq!(QueuePolicy::default().attempts_label(3, 5), "3/5");
     }

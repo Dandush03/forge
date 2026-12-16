@@ -325,21 +325,23 @@ Reading it honestly:
 
 | Feature | Default | What it does |
 |---|---|---|
-| `sqlite` | ✅ | The embedded backend. Off, `libsqlite3-sys` leaves the dependency tree — that crate builds C, so a Postgres-only service stops needing a C toolchain and `pkg-config` on every image that builds it. |
+| `sqlite` | ✅ | The embedded backend. Off, `libsqlite3-sys` leaves the dependency tree — that crate builds C, so a Postgres-only service stops building it (`aws-lc-rs` still needs a C compiler). |
 | `postgres` | — | The pluggable backend, for a cluster-shared queue. |
-| `tls-rustls-ring` | ✅ | sqlx over rustls with the ring backend. |
-| `tls-rustls-aws-lc-rs` | — | sqlx over rustls with aws-lc-rs instead. |
+| `tls-rustls-aws-lc-rs` | ✅ | sqlx over rustls with the aws-lc-rs backend. |
+| `tls-rustls-ring` | — | sqlx over rustls with ring instead. |
 
 **Pick exactly one TLS feature.** sqlx's TLS features are additive across the
 dependency graph, so enabling both links two crypto backends into one binary. A
-service already on aws-lc-rs turns the defaults off:
+service already on ring turns the defaults off:
 
 ```toml
-forge-jobs = { version = "0.4.0", default-features = false, features = ["postgres", "tls-rustls-aws-lc-rs"] }
+forge-jobs = { version = "0.4.0", default-features = false, features = ["postgres", "tls-rustls-ring"] }
 ```
 
-Defaults are unchanged from 0.3.2: `sqlite` + `tls-rustls-ring` is exactly what
-every consumer had when both were baked in.
+The default was `tls-rustls-ring` until 0.4.
+
+Coming from 0.3.x? See [Upgrading to 0.4](docs/upgrading-to-0.4.md): no database
+migration, but a newer Rust and `sqlx`.
 
 ## Running on Postgres at scale
 
@@ -558,6 +560,7 @@ cargo clippy -p forge-jobs --features postgres --all-targets -- -D warnings
 cargo test --workspace
 # Both backends build on their own — the combination a consumer of one of them gets:
 cargo check -p forge-jobs --no-default-features --features postgres,tls-rustls-aws-lc-rs
+cargo check -p forge-jobs --no-default-features --features postgres,tls-rustls-ring
 ```
 
 The frontend crates (`forge-jobs-ui`, `forge-charts`) are WASM-only;

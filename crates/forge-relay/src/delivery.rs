@@ -118,6 +118,28 @@ pub fn parse_retry_after(value: &str, now: DateTime<Utc>) -> Option<Duration> {
     )
 }
 
+/// TLS for deliveries: aws-lc-rs, and the webpki roots compiled into the binary.
+///
+/// Left to itself reqwest verifies against the operating system's trust store,
+/// which the `scratch` image does not have, so every HTTPS delivery would fail.
+#[expect(
+    clippy::expect_used,
+    reason = "aws-lc-rs always supports rustls's default protocol versions"
+)]
+fn tls_config() -> rustls::ClientConfig {
+    let roots = rustls::RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    };
+    let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("aws-lc-rs supports the default TLS versions")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    config
+}
+
 /// Sends one route's envelopes to its fixed destination.
 #[derive(Debug)]
 pub struct Forwarder {
@@ -141,6 +163,7 @@ impl Forwarder {
             .connect_timeout(route.connect_timeout)
             .timeout(route.request_timeout)
             .user_agent(concat!("forge-relay/", env!("CARGO_PKG_VERSION")))
+            .tls_backend_preconfigured(tls_config())
             .build()?;
         Ok(Self {
             client,

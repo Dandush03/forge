@@ -28,6 +28,9 @@ Pre-publish (using the workspace directly):
 forge-jobs = { git = "https://github.com/dandush03/forge" }
 ```
 
+Upgrading from 0.3.x: see the
+[0.4 upgrade guide](https://github.com/dandush03/forge/blob/main/docs/upgrading-to-0.4.md).
+
 ## Status
 
 `0.4` — internal API mostly stable. A few naming passes may happen

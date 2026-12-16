@@ -112,15 +112,37 @@ impl Drop for TestDbGuard {
             };
             rt.block_on(async move {
                 if let Ok(pool) = PgPoolOptions::new().connect(&admin_url).await {
-                    let _ = sqlx::query(&format!("DROP DATABASE IF EXISTS \"{db}\" WITH (FORCE)"))
-                        .execute(&pool)
-                        .await;
+                    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
+                        "DROP DATABASE IF EXISTS \"{db}\" WITH (FORCE)"
+                    )))
+                    .execute(&pool)
+                    .await;
                     pool.close().await;
                 }
             });
         })
         .join();
     }
+}
+
+/// Wait until the storage's background listener has issued its `LISTEN`: Postgres
+/// drops a notification nobody listens for, and on a busy machine the listener can
+/// take longer to connect than any fixed delay.
+async fn listening(storage: &PostgresStorage) {
+    for _ in 0..200 {
+        let up: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+             WHERE datname = current_database() AND state = 'idle' AND query LIKE 'LISTEN %')",
+        )
+        .fetch_one(storage.pool())
+        .await
+        .unwrap();
+        if up {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("the listener never issued its LISTEN");
 }
 
 async fn bootstrap() -> Bootstrapped {
@@ -162,14 +184,14 @@ async fn bootstrap_external(admin_url: &str) -> Bootstrapped {
     // starting with a letter, well under PG's 63-char identifier cap.
     let db = format!(
         "forge_test_{}",
-        Ulid::new().to_string().to_ascii_lowercase()
+        Ulid::generate().to_string().to_ascii_lowercase()
     );
     let admin = PgPoolOptions::new()
         .max_connections(1)
         .connect(admin_url)
         .await
         .expect("connect TEST_DATABASE_URL");
-    sqlx::query(&format!("CREATE DATABASE \"{db}\""))
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE \"{db}\"")))
         .execute(&admin)
         .await
         .expect("create per-test database");
@@ -497,14 +519,10 @@ async fn listen_notify_wakes_wait_for_work() {
     // wait_for_work blocks until a NOTIFY arrives. Enqueue from
     // another task; the listener should wake before the timeout.
     let b = bootstrap().await;
+    listening(&b.storage).await;
     let s = b.storage.clone();
     let waiter =
         tokio::spawn(async move { s.wait_for_work("gh", Duration::from_secs(5)).await.unwrap() });
-
-    // Small delay so the listener LISTENs before we NOTIFY (otherwise
-    // the notify is silently dropped — Postgres doesn't queue
-    // notifications for not-yet-listening sessions).
-    tokio::time::sleep(Duration::from_millis(200)).await;
     b.storage
         .enqueue(EnqueueRequest::new("k", json!({})).on_queue("gh"))
         .await
@@ -1015,6 +1033,7 @@ async fn enqueue_bulk_is_all_or_nothing_and_keeps_order() {
 #[tokio::test]
 async fn deferred_wakes_still_wake_the_queue_after_the_commit() {
     let b = bootstrap().await;
+    listening(&b.storage).await;
     b.storage.defer_wakes();
     b.storage.defer_wakes(); // idempotent
     for round in 0..3 {
@@ -1051,6 +1070,7 @@ async fn deferred_wakes_still_wake_the_queue_after_the_commit() {
 #[tokio::test]
 async fn enqueue_bulk_wakes_the_queue_once_committed() {
     let b = bootstrap().await;
+    listening(&b.storage).await;
     let waiter = {
         let s = b.storage.clone();
         tokio::spawn(async move { s.wait_for_work("bulk", Duration::from_secs(10)).await })
@@ -1251,12 +1271,9 @@ async fn heartbeat_jobs_reports_each_row_in_order() {
         [HeartbeatStatus::Lost],
         "another process owns nothing"
     );
-    assert!(
-        b.storage
-            .heartbeat_jobs(&[], "w-0")
-            .await
-            .unwrap()
-            .is_empty()
+    assert_eq!(
+        b.storage.heartbeat_jobs(&[], "w-0").await.unwrap(),
+        [] as [forge_jobs::HeartbeatStatus; 0]
     );
 }
 
@@ -1469,7 +1486,10 @@ async fn stale_backlog(url: &str, queue: &str) {
         "ANALYZE sync_queue".to_owned(),
         insert(5_001, 10_000),
     ] {
-        sqlx::query(&sql).execute(&mut setup).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .execute(&mut setup)
+            .await
+            .unwrap();
     }
     setup.close().await.unwrap();
 }
@@ -1706,13 +1726,10 @@ mod aggregate {
         metrics_roll_once,
     };
 
-    /// Wait (at most ~6 s) until a minute boundary is not about to fall in
+    /// Wait (at most ~30 s) until a minute boundary is not about to fall in
     /// the middle of the next few operations.
     async fn away_from_minute_edge() {
-        for _ in 0..12 {
-            if Utc::now().timestamp().rem_euclid(60) < 50 {
-                return;
-            }
+        while Utc::now().timestamp().rem_euclid(60) >= 30 {
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
     }

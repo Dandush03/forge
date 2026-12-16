@@ -156,7 +156,6 @@ fn init_tracing() {
             "info,\
              forge_jobs=debug,\
              forge_jobs_api=debug,\
-             tower_http=debug,\
              hyper=warn,\
              sqlx=warn",
         )

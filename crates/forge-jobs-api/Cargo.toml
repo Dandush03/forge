@@ -3,7 +3,7 @@ name = "forge-jobs-api"
 version = "0.4.0"
 authors = ["Daniel Laloush <dandush03@users.noreply.github.com>"]
 edition = "2024"
-rust-version = "1.92"
+rust-version = "1.100"
 description = "Axum HTTP transport for forge-jobs. Pure async handlers over the storage trait surface (shared with in-process IPC bindings) + JSON DTOs + a reference jobs-server binary."
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/dandush03/forge"
@@ -48,12 +48,11 @@ tokio       = { workspace = true }
 tracing     = { workspace = true }
 axum        = { version = "0.8", default-features = false, features = ["http1", "tokio", "json", "query", "matched-path"] }
 tower       = "0.5"
-tower-http  = { version = "0.6", features = ["trace"] }
 tracing-subscriber = { workspace = true }
 
 # Default features off so a Postgres-only consumer (forge-relay) does not pull
 # the SQLite backend and its C build through this crate; the `sqlite` and
-# `tls-rustls-ring` features below restore forge-jobs' defaults for everyone else.
+# TLS features below restore forge-jobs' defaults for everyone else.
 forge-jobs = { path = "../forge-jobs", version = "0.4.0", default-features = false }
 # TypeScript bindings for the wire DTOs — see the `ts` feature. Optional and off
 # by default; `cargo test --features ts` writes them and a consumer pays nothing.
@@ -66,11 +65,13 @@ tower = { version = "0.5", features = ["util"] }
 forge-jobs = { path = "../forge-jobs", features = ["sqlite"] }
 
 [features]
-# forge-jobs' own defaults, so `forge-jobs-api = "0.4"` builds what it always did.
-default = ["sqlite", "tls-rustls-ring"]
+# forge-jobs' own defaults.
+default = ["sqlite", "tls-rustls-aws-lc-rs"]
 # The embedded backend; the `jobs-server` binary needs it.
 sqlite = ["forge-jobs/sqlite"]
+# Pick ONE, as in forge-jobs.
 tls-rustls-ring = ["forge-jobs/tls-rustls-ring"]
+tls-rustls-aws-lc-rs = ["forge-jobs/tls-rustls-aws-lc-rs"]
 # Emit TypeScript for every DTO that crosses the wire. Test-time only, and it
 # needs the same feature on forge-jobs so the types it embeds come with it.
 ts = ["dep:ts-rs", "forge-jobs/ts"]

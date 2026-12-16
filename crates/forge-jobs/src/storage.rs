@@ -333,7 +333,6 @@ pub trait JobQueue: Send + Sync + std::fmt::Debug {
 
     /// Fetch a single job by id. Read-only; `None` means the row was
     /// never inserted, or was deleted by `delete` / `cleanup_aged`.
-    #[must_use]
     async fn get_job(&self, job_id: &JobId) -> Result<Option<JobRecord>>;
 
     /// Most recent rows with `status = status` on `queue` (or any
@@ -698,7 +697,6 @@ pub trait QueueConfig: Send + Sync + std::fmt::Debug {
     /// tuned it).
     async fn ensure_queue(&self, name: &str, default_max_workers: i32) -> Result<()>;
 
-    #[must_use]
     async fn get_queue(&self, name: &str) -> Result<Option<QueueConfigRow>>;
 
     async fn list_queues(&self) -> Result<Vec<QueueConfigRow>>;
@@ -781,7 +779,6 @@ pub trait CronStorage: Send + Sync + std::fmt::Debug {
     /// in the Cron tab).
     async fn delete_schedule(&self, name: &str) -> Result<()>;
 
-    #[must_use]
     async fn get_schedule(&self, name: &str) -> Result<Option<CronScheduleRecord>>;
 
     /// Try to hold the cluster-wide cron lease for `ttl`. Returns

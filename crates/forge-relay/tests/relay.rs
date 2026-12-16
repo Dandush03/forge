@@ -89,10 +89,11 @@ impl Drop for TestDb {
             };
             rt.block_on(async move {
                 if let Ok(pool) = PgPoolOptions::new().connect(&admin).await {
-                    let _ =
-                        sqlx::query(&format!("DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE)"))
-                            .execute(&pool)
-                            .await;
+                    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
+                        "DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE)"
+                    )))
+                    .execute(&pool)
+                    .await;
                     pool.close().await;
                 }
             });
@@ -104,7 +105,7 @@ impl Drop for TestDb {
 /// The container's Postgres, as in CI. The module's default is `11-alpine`,
 /// older than the relay supports: `/readyz` asks for `pg_current_xact_id()`
 /// (Postgres 13+), so on 11 every instance starts unready.
-const POSTGRES_TAG: &str = "16";
+const POSTGRES_TAG: &str = "19";
 
 /// Distinguishes databases created within the same clock tick.
 static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -137,7 +138,7 @@ async fn test_db() -> TestDb {
         .connect(&admin_url)
         .await
         .expect("connect admin");
-    sqlx::query(&format!("CREATE DATABASE \"{name}\""))
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE \"{name}\"")))
         .execute(&admin)
         .await
         .expect("create database");
@@ -192,10 +193,10 @@ impl TestDb {
             .connect(&self.admin_url)
             .await
             .unwrap();
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "ALTER DATABASE \"{}\" ALLOW_CONNECTIONS false",
             self.name
-        ))
+        )))
         .execute(&admin)
         .await
         .unwrap();
@@ -1309,9 +1310,9 @@ async fn delivery_is_byte_identical_forwards_host_and_headers_and_leaves_nothing
             b64_sig.as_str(),
             job_id.as_str(),
         ] {
-            let n: i64 = sqlx::query_scalar(&format!(
+            let n: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
                 "SELECT count(*) FROM \"{table}\" t WHERE t::text LIKE '%' || $1 || '%'"
-            ))
+            )))
             .bind(needle)
             .fetch_one(&pool)
             .await

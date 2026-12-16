@@ -206,9 +206,8 @@ impl QueueIpc for HttpQueueIpc {
         &self,
         queue_name: Option<&str>,
     ) -> Result<Vec<QueueProcess>, IpcError> {
-        let q: Vec<(&str, String)> = queue_name
-            .map(|n| vec![("queue_name", n.to_owned())])
-            .unwrap_or_default();
+        let q: Vec<(&str, String)> =
+            queue_name.map_or_default(|n| vec![("queue_name", n.to_owned())]);
         self.get("/queue/processes", &q).await
     }
 
@@ -280,9 +279,8 @@ impl QueueIpc for HttpQueueIpc {
     }
 
     async fn jobs_kinds(&self, queue_name: Option<&str>) -> Result<Vec<String>, IpcError> {
-        let q: Vec<(&str, String)> = queue_name
-            .map(|n| vec![("queue_name", n.to_owned())])
-            .unwrap_or_default();
+        let q: Vec<(&str, String)> =
+            queue_name.map_or_default(|n| vec![("queue_name", n.to_owned())]);
         self.get("/jobs/kinds", &q).await
     }
 
@@ -352,9 +350,8 @@ impl QueueIpc for HttpQueueIpc {
     }
 
     async fn jobs_scheduled(&self, queue_name: Option<&str>) -> Result<Vec<JobRow>, IpcError> {
-        let q: Vec<(&str, String)> = queue_name
-            .map(|n| vec![("queue_name", n.to_owned())])
-            .unwrap_or_default();
+        let q: Vec<(&str, String)> =
+            queue_name.map_or_default(|n| vec![("queue_name", n.to_owned())]);
         self.get("/jobs/scheduled", &q).await
     }
 

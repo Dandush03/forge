@@ -7,8 +7,8 @@
  * suite cannot: the switch really remounts a panel that the page lays out, and the
  * relay view offers no button that the server would refuse.
  */
-import { expect, test } from '@playwright/test'
-import type { Locator, Page } from '@playwright/test'
+import { expect, test } from './fixtures'
+import type { Locator, Page } from './fixtures'
 
 function regions(page: Page): Locator {
   return page.getByTestId('regions')
