@@ -109,6 +109,13 @@ pub fn QueueCard(queue: QueueOverview, #[prop(into)] on_change: Callback<()>) ->
         });
     };
 
+    // Retention and backoff are saved as a whole, so each save carries the
+    // fields next to the one edited. The panel does not rebuild this card while
+    // a field has the focus: sent from the values the card was built with,
+    // tabbing from one field to the next would put the first one's old value back.
+    let retention = StoredValue::new((retain_done, retain_dead));
+    let backoff = StoredValue::new((backoff_enabled, backoff_base, backoff_max));
+
     let on_retain_done_change = move |ev: leptos::ev::Event| {
         let raw = event_target_value(&ev);
         let Ok(n) = raw.parse::<i32>() else {
@@ -117,12 +124,17 @@ pub fn QueueCard(queue: QueueOverview, #[prop(into)] on_change: Callback<()>) ->
         let clamped = n.clamp(0, 365);
         let name = name_for_retention_done.clone();
         let cb = on_change;
+        let before = retention.get_value();
+        retention.update_value(|saved| saved.0 = clamped);
+        let (done, dead) = retention.get_value();
         let ipc = expect_context::<IpcCtx>();
         spawn_local(async move {
-            if let Err(e) = ipc.queue_set_retention(&name, clamped, retain_dead).await {
+            if let Err(e) = ipc.queue_set_retention(&name, done, dead).await {
                 leptos::web_sys::console::warn_1(
                     &format!("queue_set_retention(done) failed: {e}").into(),
                 );
+                // The card may be gone by now, hence `try_`.
+                retention.try_update_value(|saved| saved.0 = before.0);
                 return;
             }
             cb.run(());
@@ -137,12 +149,17 @@ pub fn QueueCard(queue: QueueOverview, #[prop(into)] on_change: Callback<()>) ->
         let clamped = n.clamp(0, 3650);
         let name = name_for_retention_dead.clone();
         let cb = on_change;
+        let before = retention.get_value();
+        retention.update_value(|saved| saved.1 = clamped);
+        let (done, dead) = retention.get_value();
         let ipc = expect_context::<IpcCtx>();
         spawn_local(async move {
-            if let Err(e) = ipc.queue_set_retention(&name, retain_done, clamped).await {
+            if let Err(e) = ipc.queue_set_retention(&name, done, dead).await {
                 leptos::web_sys::console::warn_1(
                     &format!("queue_set_retention(dead) failed: {e}").into(),
                 );
+                // The card may be gone by now, hence `try_`.
+                retention.try_update_value(|saved| saved.1 = before.1);
                 return;
             }
             cb.run(());
@@ -153,15 +170,17 @@ pub fn QueueCard(queue: QueueOverview, #[prop(into)] on_change: Callback<()>) ->
         let target = event_target_checked(&ev);
         let name = name_for_backoff_enabled.clone();
         let cb = on_change;
+        let before = backoff.get_value();
+        backoff.update_value(|saved| saved.0 = target);
+        let (enabled, base, max) = backoff.get_value();
         let ipc = expect_context::<IpcCtx>();
         spawn_local(async move {
-            if let Err(e) = ipc
-                .queue_set_backoff(&name, target, backoff_base, backoff_max)
-                .await
-            {
+            if let Err(e) = ipc.queue_set_backoff(&name, enabled, base, max).await {
                 leptos::web_sys::console::warn_1(
                     &format!("queue_set_backoff(enabled) failed: {e}").into(),
                 );
+                // The card may be gone by now, hence `try_`.
+                backoff.try_update_value(|saved| saved.0 = before.0);
                 return;
             }
             cb.run(());
@@ -176,15 +195,17 @@ pub fn QueueCard(queue: QueueOverview, #[prop(into)] on_change: Callback<()>) ->
         let clamped = n.clamp(1, 86_400);
         let name = name_for_backoff_base.clone();
         let cb = on_change;
+        let before = backoff.get_value();
+        backoff.update_value(|saved| saved.1 = clamped);
+        let (enabled, base, max) = backoff.get_value();
         let ipc = expect_context::<IpcCtx>();
         spawn_local(async move {
-            if let Err(e) = ipc
-                .queue_set_backoff(&name, backoff_enabled, clamped, backoff_max)
-                .await
-            {
+            if let Err(e) = ipc.queue_set_backoff(&name, enabled, base, max).await {
                 leptos::web_sys::console::warn_1(
                     &format!("queue_set_backoff(base) failed: {e}").into(),
                 );
+                // The card may be gone by now, hence `try_`.
+                backoff.try_update_value(|saved| saved.1 = before.1);
                 return;
             }
             cb.run(());
@@ -199,15 +220,17 @@ pub fn QueueCard(queue: QueueOverview, #[prop(into)] on_change: Callback<()>) ->
         let clamped = n.clamp(1, 86_400);
         let name = name_for_backoff_max.clone();
         let cb = on_change;
+        let before = backoff.get_value();
+        backoff.update_value(|saved| saved.2 = clamped);
+        let (enabled, base, max) = backoff.get_value();
         let ipc = expect_context::<IpcCtx>();
         spawn_local(async move {
-            if let Err(e) = ipc
-                .queue_set_backoff(&name, backoff_enabled, backoff_base, clamped)
-                .await
-            {
+            if let Err(e) = ipc.queue_set_backoff(&name, enabled, base, max).await {
                 leptos::web_sys::console::warn_1(
                     &format!("queue_set_backoff(max) failed: {e}").into(),
                 );
+                // The card may be gone by now, hence `try_`.
+                backoff.try_update_value(|saved| saved.2 = before.2);
                 return;
             }
             cb.run(());

@@ -94,13 +94,22 @@ const ownSelection = ref<string | null>(null)
 const selected = computed(() => props.selected ?? ownSelection.value)
 
 /**
- * True while a card input is focused.
+ * True while a card field the operator types into is focused.
  *
  * Applying fresh rows rebuilds the cards and resets every input, so a two-second
  * tick would wipe a value the operator is halfway through typing. The counts freeze
  * for the edit and catch up on blur.
  */
 const editing = ref(false)
+
+/**
+ * Buttons and checkboxes hold no half-typed value, and a click leaves them focused.
+ * Freezing on one would leave Pause reading "Pause" after it worked, so the next
+ * click would pause the queue again instead of resuming it.
+ */
+function focused(event: FocusEvent): void {
+  editing.value = (event.target as Element).matches('input:not([type=checkbox]), select, textarea')
+}
 
 const { data, error, refresh } = usePoll(() => client.queueOverview(), { paused: editing })
 const queues = computed(() => data.value ?? [])
@@ -233,7 +242,7 @@ async function enqueueDemo(): Promise<void> {
       <div
         v-else-if="tab === 'Queues'"
         class="queue-cards"
-        @focusin="editing = true"
+        @focusin="focused"
         @focusout="editing = false"
       >
         <div v-if="queues.length === 0" class="queue-empty">

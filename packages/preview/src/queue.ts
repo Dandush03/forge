@@ -491,7 +491,8 @@ export function fakeQueue(now = Date.now(), options: FakeOptions = {}): QueueCli
     storageInfo: () => Promise.resolve({ backend: 'sqlite', detail: 'gallery' } as never),
     capabilities: () => Promise.resolve(capabilitiesFor(relay)),
 
-    queueOverview: () => Promise.resolve(world.queues),
+    // Fresh rows, as a server answers: a change must show through a re-fetch.
+    queueOverview: () => Promise.resolve(world.queues.map((queue) => ({ ...queue }))),
     processes: () => Promise.resolve(world.queues.flatMap((q) => q.processes)),
     workers: () =>
       Promise.resolve({

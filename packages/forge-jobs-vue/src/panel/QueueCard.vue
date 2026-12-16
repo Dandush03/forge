@@ -7,7 +7,7 @@
  * the host and the card redraws from the next poll, so what is on screen is the
  * server's answer rather than an optimistic guess that might not have landed.
  */
-import { computed, onBeforeUnmount, ref } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 
 import type { QueueOverviewDto } from '../api/generated'
 import { DEFAULT_POLICY, policyBadges, useAccess } from './access'
@@ -94,14 +94,43 @@ function failed(cause: unknown): string {
   return cause instanceof Error ? cause.message : String(cause)
 }
 
-/** Send one change, then let the panel re-fetch. */
-async function send(what: string, call: Promise<unknown>): Promise<void> {
+/** Send one change, then let the panel re-fetch. Resolves to whether it was saved. */
+async function send(what: string, call: Promise<unknown>): Promise<boolean> {
   try {
     await call
     actionError.value = null
     emit('change')
+    return true
   } catch (cause) {
     actionError.value = `${what} failed: ${failed(cause)}`
+    return false
+  }
+}
+
+/**
+ * Edits the server has been sent and `props.queue` does not show yet.
+ *
+ * Retention and backoff are saved as a whole, so each save carries the fields next
+ * to the one edited. The panel stops applying polls while a field has the focus:
+ * without this, tabbing from one field to the next would send the first one's old
+ * value back.
+ */
+let unseen: Partial<QueueOverviewDto> = {}
+watch(
+  () => props.queue,
+  () => (unseen = {}),
+)
+
+async function saveEdit(
+  what: string,
+  edit: Partial<QueueOverviewDto>,
+  call: (queue: QueueOverviewDto) => Promise<unknown>,
+): Promise<void> {
+  const before = unseen
+  unseen = { ...before, ...edit }
+  const mine = unseen
+  if (!(await send(what, call({ ...props.queue, ...mine }))) && unseen === mine) {
+    unseen = before
   }
 }
 
@@ -122,32 +151,40 @@ function setRetention(field: 'done' | 'dead', event: Event): void {
   if (n === null) {
     return
   }
-  void send(
+  void saveEdit(
     'Retention',
-    client.setRetention(props.queue.name, {
-      done_days: field === 'done' ? n : props.queue.retain_done_days,
-      dead_days: field === 'dead' ? n : props.queue.retain_dead_days,
+    field === 'done' ? { retain_done_days: n } : { retain_dead_days: n },
+    (queue) =>
+      client.setRetention(queue.name, {
+        done_days: queue.retain_done_days,
+        dead_days: queue.retain_dead_days,
+      }),
+  )
+}
+
+function saveBackoff(edit: Partial<QueueOverviewDto>): void {
+  void saveEdit('Backoff', edit, (queue) =>
+    client.setBackoff(queue.name, {
+      enabled: queue.backoff_enabled,
+      base_seconds: queue.backoff_base_seconds,
+      max_seconds: queue.backoff_max_seconds,
     }),
   )
 }
 
-function setBackoff(field: 'enabled' | 'base' | 'max', event: Event): void {
-  const target = event.target as HTMLInputElement
-  const n =
-    field === 'enabled'
-      ? null
-      : clampedInput(target.value, LIMITS.backoffSecs.min, LIMITS.backoffSecs.max)
-  if (field !== 'enabled' && n === null) {
-    return
+function setBackoffEnabled(event: Event): void {
+  saveBackoff({ backoff_enabled: (event.target as HTMLInputElement).checked })
+}
+
+function setBackoffSeconds(
+  field: 'backoff_base_seconds' | 'backoff_max_seconds',
+  event: Event,
+): void {
+  const { min, max } = LIMITS.backoffSecs
+  const n = clampedInput((event.target as HTMLInputElement).value, min, max)
+  if (n !== null) {
+    saveBackoff({ [field]: n })
   }
-  void send(
-    'Backoff',
-    client.setBackoff(props.queue.name, {
-      enabled: field === 'enabled' ? target.checked : props.queue.backoff_enabled,
-      base_seconds: field === 'base' ? n! : props.queue.backoff_base_seconds,
-      max_seconds: field === 'max' ? n! : props.queue.backoff_max_seconds,
-    }),
-  )
 }
 
 /** Apply every queue's retention policy right now, rather than at the next tick. */
@@ -280,7 +317,7 @@ function cleanupNow(): void {
           <input
             type="checkbox"
             :checked="queue.backoff_enabled"
-            @change="setBackoff('enabled', $event)"
+            @change="setBackoffEnabled"
           />
           backoff
         </label>
@@ -295,7 +332,7 @@ function cleanupNow(): void {
             :max="LIMITS.backoffSecs.max"
             :value="queue.backoff_base_seconds"
             :disabled="!queue.backoff_enabled"
-            @change="setBackoff('base', $event)"
+            @change="setBackoffSeconds('backoff_base_seconds', $event)"
           />
         </label>
         <label class="queue-card-retain" title="Ceiling on the exponential curve.">
@@ -306,7 +343,7 @@ function cleanupNow(): void {
             :max="LIMITS.backoffSecs.max"
             :value="queue.backoff_max_seconds"
             :disabled="!queue.backoff_enabled"
-            @change="setBackoff('max', $event)"
+            @change="setBackoffSeconds('backoff_max_seconds', $event)"
           />
         </label>
       </template>

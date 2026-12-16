@@ -127,10 +127,10 @@ pub fn QueueRoot(
 ) -> impl IntoView {
     let queues = RwSignal::new(Vec::<QueueOverview>::new());
     let load_err = RwSignal::new(Option::<String>::None);
-    // True while a card input/select is focused. The poll skips
-    // applying fresh rows during edits so a 2s tick doesn't rebuild the
-    // cards and wipe a value the operator is half-way through typing.
-    let editing = RwSignal::new(false);
+    // Set while something in a card is focused. The poll skips applying
+    // fresh rows during edits so a 2s tick doesn't rebuild the cards and
+    // wipe a value the operator is half-way through typing.
+    let editing = RwSignal::new(Option::<CardFocus>::None);
     let tab = RwSignal::new(Tab::Overview);
     let poll_ms = RwSignal::new(DEFAULT_POLL_INTERVAL_MS);
     let refresh_tick = RwSignal::new(0_u32);
@@ -178,7 +178,7 @@ pub fn QueueRoot(
                         // applying fresh rows rebuilds the cards and
                         // resets every `prop:value`. Counts freeze for
                         // the brief edit window, then catch up on blur.
-                        if !editing.get_untracked() {
+                        if editing.get_untracked().is_none() {
                             queues.set(rows);
                         }
                         load_err.set(None);
@@ -269,6 +269,11 @@ pub fn QueueRoot(
     // up here after the FailedPanel's own 5 s timer fires.
     let on_change = Callback::new(move |()| {
         refresh_tick.update(|n| *n = n.wrapping_add(1));
+        // A clicked button stays focused. Left frozen, Pause would still read
+        // "Pause" after it worked, and the next click would pause again.
+        if editing.get_untracked() == Some(CardFocus::Control) {
+            editing.set(None);
+        }
         refresh();
     });
 
@@ -454,10 +459,28 @@ fn live_procs_view(queues: &[QueueOverview]) -> impl IntoView + use<> {
     .into_any()
 }
 
+/// What holds the focus inside the queue cards.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CardFocus {
+    /// A field that may hold a half-typed value.
+    Field,
+    /// A button or a checkbox: nothing to lose once its change is saved.
+    Control,
+}
+
+impl CardFocus {
+    fn of(ev: &leptos::ev::FocusEvent) -> Self {
+        let is_field = event_target::<leptos::web_sys::Element>(ev)
+            .matches("input:not([type=checkbox]), select, textarea")
+            .unwrap_or(true);
+        if is_field { Self::Field } else { Self::Control }
+    }
+}
+
 fn queues_tab(
     queues: RwSignal<Vec<QueueOverview>>,
     access: PanelAccess,
-    editing: RwSignal<bool>,
+    editing: RwSignal<Option<CardFocus>>,
     on_change: Callback<()>,
 ) -> impl IntoView {
     // Rebuild cards from scratch on every refresh — Leptos's <For
@@ -473,8 +496,8 @@ fn queues_tab(
     view! {
         <div
             class="queue-cards"
-            on:focusin=move |_| editing.set(true)
-            on:focusout=move |_| editing.set(false)
+            on:focusin=move |ev| editing.set(Some(CardFocus::of(&ev)))
+            on:focusout=move |_| editing.set(None)
         >
             { move || {
                 let rows = queues.get();
