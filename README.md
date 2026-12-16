@@ -340,6 +340,16 @@ forge-jobs = { version = "0.4.0", default-features = false, features = ["postgre
 
 The default was `tls-rustls-ring` until 0.4.
 
+**Post-quantum TLS.** With `aws-lc-rs` and a current `rustls` (0.23.49 is
+tested), connections offer the hybrid X25519MLKEM768 key exchange first and fall
+back to a classical one. `ring` does not support it, and wins if both features
+are on. Postgres does not accept it until you allow it, which needs Postgres 18
+or newer built with OpenSSL 3.5 or newer:
+
+```
+ssl_groups = 'X25519MLKEM768:X25519:prime256v1'
+```
+
 Coming from 0.3.x? See [Upgrading to 0.4](docs/upgrading-to-0.4.md): no database
 migration, but a newer Rust and `sqlx`.
 

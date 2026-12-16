@@ -4,7 +4,7 @@ All notable changes to `forge-jobs-api` are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crate uses
 [Semantic Versioning](https://semver.org/). Entries start at 0.4.0.
 
-## [0.4.0] - unreleased
+## [0.4.0] - 2026-12-16
 
 ### Added
 

@@ -49,7 +49,8 @@ mimalloc    = { version = "0.1", default-features = false, optional = true }
 # the operating system's trust store, which the `scratch` image does not have, so
 # `delivery.rs` hands it a rustls configuration with the bundled webpki roots.
 reqwest     = { version = "0.13", default-features = false, features = ["rustls"] }
-rustls      = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
+# 0.23.49: offers the post-quantum key exchange first without a feature for it.
+rustls      = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 webpki-roots = "1"
 
 [features]

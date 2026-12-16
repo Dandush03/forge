@@ -41,7 +41,8 @@ and 2 only.
    ```
 
    **The default TLS backend is now `aws-lc-rs`, not `ring`**, in `forge-jobs`
-   and `forge-jobs-api`. With default features there is nothing to change, but
+   and `forge-jobs-api`. It adds post-quantum key exchange, which
+   [Postgres must also allow](../README.md#features). With default features there is nothing to change, but
    the build needs a C compiler (the default `sqlite` feature already did). If
    your application uses `ring`, keep one backend by turning the defaults off in
    every forge crate you depend on:
