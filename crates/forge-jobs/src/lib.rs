@@ -24,6 +24,10 @@
 //! - Cluster-wide rate-limit budget — handlers `acquire("slack")` /
 //!   `acquire("gh")` against a server-side token bucket; one upstream
 //!   429 drains the bucket so sibling pods don't each fire their own
+//! - Opt-in per-queue lifecycle policies ([`QueuePolicy`], set with
+//!   [`QueueRuntime::with_queue_policy`]): delete jobs atomically on
+//!   success, never move them to `dead`, never expire undelivered work.
+//!   Queues without one behave exactly as before
 //!
 //! ## Minimal consumer
 //!
@@ -131,24 +135,25 @@ pub use store::{JobStateRecord, JobStore};
 // the host constructs in `setup()`; nothing in `runtime::*` or in
 // downstream handler crates moves.
 pub use runtime::{
-    AcquireOutcome, CLEANUP_TICK, CMD_EXEC_KIND, CRON_TICK, CleanupReport, CmdExecHandler,
-    CmdExecPayload, CronTickReport, DEFAULT_QUEUE_WORKERS, DEFAULT_RATE_LIMIT_SCOPES,
-    DEFAULT_SHUTDOWN_TIMEOUT, DefaultRouter, HandlerRegistry, JobCtx, JobHandler, JobOutcome,
-    KindPrefixRouter, METRICS_BUCKET_SECS, METRICS_TICK, NOOP_ECHO_KIND, NoopEcho, QUEUES_ENV,
-    QueueHandle, QueueRuntime, REAPER_TICK, REBALANCE_TICK, RateLimiter, Router, WORKER_ID_ENV,
-    WORKER_PREFIX_ENV, WORKER_VERSION_ENV, WorkerPoolConfig, WorkerPoolHandler, cleanup_once,
-    cron_tick_once, ensure_default_rate_limits, ensure_schedules, metrics_roll_once,
-    queues_from_env, reap_stale_jobs, rebalance_once, worker_id_from_env, worker_prefix_from_env,
-    worker_version_from_env,
+    AGGREGATE_FLUSH_TICK, AcquireOutcome, AggregateFlush, CLEANUP_TICK, CMD_EXEC_KIND, CRON_TICK,
+    CleanupReport, CmdExecHandler, CmdExecPayload, CronTickReport, DEFAULT_QUEUE_WORKERS,
+    DEFAULT_RATE_LIMIT_SCOPES, DEFAULT_SHUTDOWN_TIMEOUT, DefaultRouter, HandlerRegistry, JobCtx,
+    JobHandler, JobOutcome, KindPrefixRouter, METRICS_BUCKET_SECS, METRICS_TICK, NOOP_ECHO_KIND,
+    NoopEcho, QUEUES_ENV, QueueHandle, QueueRuntime, REAPER_TICK, REBALANCE_TICK, RateLimiter,
+    Router, WORKER_ID_ENV, WORKER_PREFIX_ENV, WORKER_VERSION_ENV, WorkerPoolConfig,
+    WorkerPoolHandler, cleanup_once, cron_tick_once, ensure_default_rate_limits, ensure_schedules,
+    flush_aggregate_metrics, metrics_roll_once, queues_from_env, reap_stale_jobs, rebalance_once,
+    spawn_aggregate_flush, worker_id_from_env, worker_prefix_from_env, worker_version_from_env,
 };
 #[cfg(feature = "postgres")]
 pub use storage::PostgresStorage;
 pub use storage::{
-    CronScheduleRecord, CronStorage, DeleteOutcome, DrainedSamples, EnqueueOutcome, EnqueueRequest,
-    FinalizeOutcome, HeartbeatStatus, JobId, JobLatency, JobQueue, JobRecord, JobStatus,
-    MetricBucket, NewCronSchedule, NewJob, PROCESS_WIDE_QUEUE, PodRecord, ProcessRecord,
-    ProcessRegistry, QueueConfig, QueueConfigRow, QueueCounts, RateLimitOutcome, RateLimitStorage,
-    SlotAssignment, Storage, StorageError, StorageInfo, TimelineEvent, TimelineEventType, metric,
+    AGGREGATE_LATENCY_MIN_SAMPLES, ClaimPosition, CronScheduleRecord, CronStorage, DeleteOutcome,
+    DrainedSamples, EnqueueOutcome, EnqueueRequest, FinalizeOutcome, HeartbeatStatus, JobId,
+    JobLatency, JobQueue, JobRecord, JobStatus, MetricBucket, NewCronSchedule, NewJob,
+    PROCESS_WIDE_QUEUE, PodRecord, ProcessRecord, ProcessRegistry, QueueConfig, QueueConfigRow,
+    QueueCounts, QueuePolicy, RateLimitOutcome, RateLimitStorage, SlotAssignment, Storage,
+    StorageError, StorageInfo, TimelineEvent, TimelineEventType, merge_metric_bucket, metric,
 };
 #[cfg(feature = "sqlite")]
 pub use storage::{SqliteConfig, SqliteStorage};

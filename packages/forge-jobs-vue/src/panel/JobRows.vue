@@ -7,6 +7,7 @@
  * render the same shape over different queries.
  */
 import type { JobRowDto } from '../api/generated'
+import { attemptsLabel, useAccess } from './access'
 import { heartbeatCell } from './jobs'
 
 const props = defineProps<{
@@ -24,6 +25,9 @@ const emit = defineEmits<{
   toggle: [id: string]
   toggleAll: [on: boolean]
 }>()
+
+/** A read-only server mounts no bulk action, so there is nothing to select for. */
+const { readOnly, policy } = useAccess()
 
 /** True when every row on this page is ticked — and there is at least one. */
 function allTicked(): boolean {
@@ -44,7 +48,7 @@ function localTime(at: string): string {
   <table class="queue-jobs-table">
     <thead>
       <tr>
-        <th class="queue-jobs-checkcol">
+        <th v-if="!readOnly" class="queue-jobs-checkcol">
           <input
             type="checkbox"
             title="Toggle all on this page"
@@ -69,7 +73,7 @@ function localTime(at: string): string {
         @click="emit('inspect', row.id)"
       >
         <!-- The checkbox cell swallows the click: ticking a row is not opening it. -->
-        <td class="queue-jobs-checkcol" @click.stop>
+        <td v-if="!readOnly" class="queue-jobs-checkcol" @click.stop>
           <input
             type="checkbox"
             :checked="selected.has(row.id)"
@@ -83,7 +87,7 @@ function localTime(at: string): string {
         <td>
           <span :class="`queue-badge is-${row.status}`">{{ row.status }}</span>
         </td>
-        <td>{{ row.attempts }}/{{ row.max_attempts }}</td>
+        <td>{{ attemptsLabel(row, policy(row.queue_name)) }}</td>
         <td>
           <span :class="heartbeatCell(row, now).className">{{
             heartbeatCell(row, now).label
@@ -92,7 +96,7 @@ function localTime(at: string): string {
         <td>{{ localTime(row.enqueued_at) }}</td>
       </tr>
       <tr v-if="rows.length === 0">
-        <td class="queue-empty" colspan="7">{{ emptyText }}</td>
+        <td class="queue-empty" :colspan="readOnly ? 6 : 7">{{ emptyText }}</td>
       </tr>
     </tbody>
   </table>

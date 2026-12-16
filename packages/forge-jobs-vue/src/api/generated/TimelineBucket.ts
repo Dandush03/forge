@@ -3,4 +3,12 @@
 /**
  * One bucket of the workload timeline (counts + latency percentiles).
  */
-export type TimelineBucket = { at: string, enqueued: number, started: number, retried: number, completed: number, failed: number, processing_p50_ms: number, processing_p95_ms: number, processing_p99_ms: number, total_p50_ms: number, total_p95_ms: number, total_p99_ms: number, };
+export type TimelineBucket = { at: string, enqueued: number, started: number, retried: number, completed: number, failed: number, processing_p50_ms: number, processing_p95_ms: number, processing_p99_ms: number, total_p50_ms: number, total_p95_ms: number, total_p99_ms: number, 
+/**
+ * Set on every bucket of a response finer than a minute that folds in
+ * the per-minute aggregate metrics of delete-on-success queues: those
+ * queues keep no per-job events, so a minute's counts and latency sit
+ * whole in the bucket holding the minute's start instead of being
+ * spread over the finer buckets.
+ */
+aggregate_minute_resolution: boolean, };

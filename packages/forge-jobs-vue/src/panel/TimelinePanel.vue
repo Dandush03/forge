@@ -17,7 +17,14 @@ import { bucketLabel, formatBucketSize, formatMs } from './format'
 import MetricTooltip from './MetricTooltip.vue'
 import type { TipRow } from './MetricTooltip.vue'
 import type { ViewSpec } from './timeline'
-import { DEFAULT_PRESET_IDX, PRESETS, composeZoom, resolveSpec, totals } from './timeline'
+import {
+  DEFAULT_PRESET_IDX,
+  PRESETS,
+  composeZoom,
+  minuteResolution,
+  resolveSpec,
+  totals,
+} from './timeline'
 import { usePoll } from './usePoll'
 
 /** The timeline polls on its own cadence; it is a chart, not a table. */
@@ -51,6 +58,7 @@ watch(spec, () => void refresh())
 
 const buckets = computed<TimelineBucket[]>(() => data.value ?? [])
 const summary = computed(() => totals(buckets.value))
+const perMinute = computed(() => minuteResolution(buckets.value))
 const activePreset = computed(() => (spec.value.kind === 'preset' ? spec.value.index : null))
 
 /**
@@ -148,6 +156,13 @@ function resetZoom(): void {
         · {{ summary.enqueued }} enqueued · {{ summary.retried }} retried ·
         {{ summary.completed }} completed · {{ summary.failed }} failed ·
         {{ formatBucketSize(shownBucketSecs) }}/bucket
+        <span
+          v-if="perMinute"
+          class="queue-metrics-sub"
+          title="Delete-on-success queues keep no per-job events: their counts and latency are per-minute totals, each shown in the bucket where its minute starts."
+        >
+          · delete-on-success queues at 1-minute resolution
+        </span>
       </div>
       <TimeRange
         :presets="PRESETS"

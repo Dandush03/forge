@@ -12,7 +12,10 @@
 //!   directly against an in-memory `SQLite`, no router or container
 //!   needed.
 //! - [`build_router`] — Axum router that exposes the handlers as JSON
-//!   endpoints. Mount via `Router::merge(forge_jobs_api::build_router(storage))`.
+//!   endpoints. Mount via `Router::nest("/jobs", forge_jobs_api::build_router(storage))`.
+//! - [`build_router_with`] and [`RouterOptions`] — the same router,
+//!   read-only ([`MutationAccess::ReadOnly`]) and/or with payloads withheld
+//!   ([`PayloadAccess`]); `GET /capabilities` reports the choice.
 //! - [`metrics_render`] — Prometheus text rendering helper.
 //! - [`Error`] — handler errors that map to HTTP status codes via
 //!   [`axum::response::IntoResponse`].
@@ -34,3 +37,5 @@ pub(crate) mod series;
 pub use error::Error;
 pub use metrics::render as metrics_render;
 pub use router::build as build_router;
+pub use router::build_with as build_router_with;
+pub use router::{MutationAccess, PayloadAccess, RouterOptions};

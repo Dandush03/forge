@@ -6,8 +6,8 @@
  * real stylesheet. The unit suite stubs all three, which is exactly why this one
  * exists rather than duplicating it.
  */
-import { expect, test } from '@playwright/test'
-import type { Locator, Page } from '@playwright/test'
+import { expect, test } from './fixtures'
+import type { Locator, Page } from './fixtures'
 
 /**
  * Which section each of the four chart plots lives in.

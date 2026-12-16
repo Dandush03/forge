@@ -21,7 +21,7 @@ use tokio_util::sync::CancellationToken;
 use super::routing::Router;
 use crate::storage::Storage;
 use crate::storage::error::Result;
-use crate::storage::types::{EnqueueOutcome, EnqueueRequest, JobId};
+use crate::storage::types::{EnqueueOutcome, EnqueueRequest, JobId, JobRecord};
 
 /// Implementations are registered in a [`HandlerRegistry`] keyed by
 /// their [`JobHandler::kind`].
@@ -34,6 +34,15 @@ pub trait JobHandler: Send + Sync + 'static {
     /// the row terminal-success; the other variants are described in
     /// the enum doc-comments.
     async fn run(&self, ctx: JobCtx<'_>, payload: serde_json::Value) -> JobOutcome;
+
+    /// What the runtime calls for each claimed job, with the row as the
+    /// claim returned it (queue, `attempts` already counting this attempt,
+    /// payload, …). The default runs [`Self::run`] with a copy of the
+    /// payload; override it to read the row's other fields without a
+    /// [`crate::JobQueue::get_job`] round trip.
+    async fn run_claimed(&self, ctx: JobCtx<'_>, job: &JobRecord) -> JobOutcome {
+        self.run(ctx, job.payload.clone()).await
+    }
 }
 
 /// What happened when a handler ran. The runtime maps this to a
@@ -42,14 +51,20 @@ pub trait JobHandler: Send + Sync + 'static {
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum JobOutcome {
-    /// Success. Row → `done`.
+    /// Success. Row → `done`, or deleted on a
+    /// [`crate::QueuePolicy::delete_on_success`] queue.
     Done,
     /// Rate-limited (e.g. HTTP 429). The runtime pushes
     /// `scheduled_at` forward by `retry_after` and returns the row to
     /// `pending` without burning an attempt.
     Throttled { retry_after: Duration },
     /// Application failure. The runtime applies exponential backoff
-    /// against `max_attempts` and lands the row in `failed`/`dead`.
+    /// against `max_attempts` and lands the row in `failed`/`dead`. On a
+    /// [`crate::QueuePolicy::never_dead`] queue it always lands in
+    /// `failed`, on the queue's bounded backoff curve.
+    ///
+    /// The message is stored on the job (`last_error`, `error_history`):
+    /// never put the payload or a raw upstream body in it.
     Failed(String),
     /// Permanent application failure — retrying won't help (deleted
     /// upstream resource, 404 / `thread_not_found` / `channel_not_found`,
@@ -57,7 +72,30 @@ pub enum JobOutcome {
     /// lands the row in `dead` directly, skipping the retry budget.
     /// Use `Failed` for transient or maybe-transient errors and `Dead`
     /// only when the handler can prove a retry would also fail.
+    ///
+    /// On a [`crate::QueuePolicy::never_dead`] queue the row still lands
+    /// in `dead`, but is kept (exempt from retention) until an operator
+    /// requeues or deletes it.
     Dead(String),
+    /// Retry this one job no sooner than `after` — e.g. an upstream
+    /// `Retry-After`. Unlike [`Self::Throttled`], it does not cool down the
+    /// rest of the queue and the handler's delay is used as given, not the
+    /// queue's backoff curve.
+    ///
+    /// The row goes to `failed` with `scheduled_at = now + after` and
+    /// `reason` as its error. It counts as an attempt: on a default queue
+    /// an exhausted `max_attempts` lands it in `dead` exactly like
+    /// [`Self::Failed`]; on a [`crate::QueuePolicy::never_dead`] queue it
+    /// is always retried.
+    ///
+    /// Keep `reason` short and free of payload or raw upstream bodies —
+    /// it is stored on the job.
+    Retry {
+        /// How long to wait before the job becomes claimable again.
+        after: Duration,
+        /// Short classifying reason, stored as the job's last error.
+        reason: String,
+    },
 }
 
 /// Per-invocation context passed to a handler's `run`.

@@ -177,6 +177,7 @@ fn CronRow(
     // Flashes briefly after a successful Run-now so the user has a
     // visible "yes, it fired" beat before the row state refreshes.
     let run_flash = RwSignal::new(false);
+    let access = crate::access::use_access();
 
     let on_toggle = move |_| {
         if pending_toggle.get_untracked() {
@@ -284,10 +285,11 @@ fn CronRow(
                 <span class="queue-cron-meta">
                     { format!("kind: {kind_label} · queue: {queue_label}") }
                 </span>
+                <Show when=move || !access.read_only()>
                 <button
                     class="queue-cron-toggle"
                     class:is-paused=move || !enabled.get()
-                    on:click=on_toggle
+                    on:click=on_toggle.clone()
                     disabled=move || pending_toggle.get()
                     title=move || if enabled.get() {
                         "Pause this schedule"
@@ -308,7 +310,7 @@ fn CronRow(
                 </button>
                 <button
                     class="queue-cron-run"
-                    on:click=on_run_now
+                    on:click=on_run_now.clone()
                     disabled=move || pending_run.get()
                     title="Fire one job now and advance next_fire_at"
                 >
@@ -320,8 +322,21 @@ fn CronRow(
                         "Run now"
                     } }
                 </button>
+                </Show>
             </header>
 
+            <Show
+                when=move || !access.read_only()
+                fallback=move || view! {
+                    <div class="queue-cron-expr">
+                        <span class="queue-cron-expr-label">"cron expr"</span>
+                        <code>{ move || live_expr.get() }</code>
+                        <span class="queue-cron-dedupe">
+                            { move || format!("skip if running: {}", if dedup_on.get() { "yes" } else { "no" }) }
+                        </span>
+                    </div>
+                }
+            >
             <div class="queue-cron-expr">
                 <label class="queue-cron-expr-label">"cron expr"</label>
                 <input
@@ -333,7 +348,7 @@ fn CronRow(
                 />
                 <button
                     class="queue-cron-save"
-                    on:click=on_save
+                    on:click=on_save.clone()
                     disabled=move || pending_save.get()
                 >
                     { move || if pending_save.get() { "Saving…" } else { "Save" } }
@@ -345,12 +360,14 @@ fn CronRow(
                     <input
                         type="checkbox"
                         prop:checked=move || dedup_on.get()
-                        on:change=on_dedupe
+                        on:change=on_dedupe.clone()
                         disabled=move || pending_dedupe.get()
                     />
                     "skip if running"
                 </label>
             </div>
+
+            </Show>
 
             { move || save_err.get().map(|e| view! {
                 <div class="queue-cron-save-err">{ "Save failed: " }{ e }</div>

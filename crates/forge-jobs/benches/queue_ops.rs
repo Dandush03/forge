@@ -49,7 +49,7 @@ fn setup(rt: &Runtime, label: &str) -> Option<(Arc<PostgresStorage>, String)> {
     let url = database_url()?;
     let queue = format!(
         "bench_{label}_{}",
-        ulid::Ulid::new().to_string().to_lowercase()
+        ulid::Ulid::generate().to_string().to_lowercase()
     );
     let storage = rt
         .block_on(PostgresStorage::open(&url, 16))

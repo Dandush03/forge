@@ -1946,3 +1946,102 @@ html.overlay-open body {
     transition-duration: 0.01ms !important;
   }
 }
+
+/* ── capabilities, queue policies and regions ─────────────────────
+ *
+ * What a server lets the panel do (`GET /capabilities`) and what a queue's
+ * lifecycle policy changes about its numbers. Both are labels, never
+ * controls: a read-only server mounts no mutating route, so the panel
+ * hides the buttons rather than greying them out.
+ */
+
+/* "read-only" / "payloads hidden" chips beside the refresh control. */
+.queue-panel-modes {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.queue-panel-mode {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 8px;
+  border: 1px solid var(--border, #e5e7eb);
+  border-radius: 999px;
+  background: var(--bg-muted, #f9fafb);
+  color: var(--fg-muted, #4b5563);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+/* A queue's policy, next to its name: "deletes on delivery", "never dead". */
+.queue-policy-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 8px;
+  border: 1px solid rgba(74, 58, 167, 0.3);
+  border-radius: 999px;
+  background: rgba(74, 58, 167, 0.08);
+  color: var(--violet-text, #3f2f96);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+/* A setting another service rewrites at its start: shown, not editable. */
+.queue-card-owned {
+  color: var(--fg-muted, #4b5563);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* The inspector's stand-in when the server withheld the payload. */
+.queue-drawer-payload-hidden {
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px dashed var(--border, #e5e7eb);
+  border-radius: var(--radius-sm, 6px);
+  color: var(--fg-muted, #4b5563);
+  font-size: 12.5px;
+}
+
+/* Which queue the Retries / Dead bulk actions apply to. */
+.queue-failed-scope {
+  background: var(--bg, #ffffff);
+  border: 1px solid var(--border, #e5e7eb);
+  border-radius: var(--radius-sm, 6px);
+  color: var(--fg, #111827);
+  font: inherit;
+  font-size: 12.5px;
+  padding: 3px 6px;
+}
+
+/* A host's region switcher above the panel: one tab per server. */
+.queue-region-switcher {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 12px;
+  color: var(--fg-muted, #4b5563);
+  font-size: 12px;
+}
+.queue-region-tab {
+  padding: 4px 12px;
+  border: 1px solid var(--border, #e5e7eb);
+  border-radius: 999px;
+  background: var(--bg, #ffffff);
+  color: var(--fg, #111827);
+  font: inherit;
+  cursor: pointer;
+}
+.queue-region-tab:hover {
+  border-color: var(--accent, #2a78d6);
+}
+.queue-region-tab.is-active {
+  border-color: var(--accent-solid, #1f66bd);
+  background: var(--accent-solid, #1f66bd);
+  color: #ffffff;
+}
+.queue-region-tab:focus-visible {
+  outline: 2px solid var(--accent, #2a78d6);
+  outline-offset: 2px;
+}

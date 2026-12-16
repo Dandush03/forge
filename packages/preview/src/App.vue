@@ -17,12 +17,27 @@ import {
   seekZoom,
   sharedIndex,
 } from '@dandush03/charts-vue'
-import { QueuePanel, bucketLabel, tabFromSlug, tabSlug } from '@dandush03/jobs-vue'
-import type { TabName } from '@dandush03/jobs-vue'
+import { QueuePanel, RegionSwitcher, bucketLabel, tabFromSlug, tabSlug } from '@dandush03/jobs-vue'
+import type { QueueRegion, TabName } from '@dandush03/jobs-vue'
 import { computed, inject, ref, watch } from 'vue'
 
 import type { Point } from './data'
 import { bucketFor, series } from './data'
+import { fakeQueue } from './queue'
+
+/**
+ * Two in-memory regions for the switcher: an ordinary queue server, and one that
+ * imitates a `forge-relay` management mount (read-only, payloads hidden, relay
+ * policies). Each is its own world, as two regions' databases are.
+ *
+ * `?region=eu-west` opens on the relay, so a link (or a screenshot) can land there.
+ */
+const regionsNow = Date.now()
+const REGIONS: QueueRegion[] = [
+  { id: 'us-east', label: 'us-east', client: fakeQueue(regionsNow) },
+  { id: 'eu-west', label: 'eu-west · relay', client: fakeQueue(regionsNow, { relay: true }) },
+]
+const region = ref(new URLSearchParams(location.search).get('region') ?? 'us-east')
 
 /**
  * Slots, not invented names.
@@ -261,6 +276,18 @@ const canStep = computed(() => ({
         purge a status, pause a queue, edit a cron expression.
       </p>
       <QueuePanel v-model:tab="tab" />
+    </section>
+
+    <section id="regions" data-testid="regions">
+      <h2>Regions</h2>
+      <p>
+        One panel per server, switched in place. Each region is its own queue database, so
+        picking one <em>remounts</em> the panel against that region's client rather than mixing
+        two servers' numbers. <strong>eu-west</strong> imitates a <code>forge-relay</code>
+        management mount: read-only, payloads hidden, every queue deleting on delivery and never
+        going dead.
+      </p>
+      <RegionSwitcher v-model="region" :regions="REGIONS" />
     </section>
 
     <section data-testid="basic">

@@ -214,6 +214,10 @@ impl DatabaseConfig {
     /// Backend-specific connect / migrate failures, plus a config
     /// error when `adapter = "postgres"` is selected on a host built
     /// without the `postgres` feature.
+    #[cfg_attr(
+        not(feature = "sqlite"),
+        allow(unused_variables, reason = "only the sqlite arm reads `paths`")
+    )]
     pub async fn open_storage(&self, paths: &dyn QueuePaths) -> Result<Storage> {
         match self {
             #[cfg(feature = "sqlite")]
@@ -251,6 +255,10 @@ impl DatabaseConfig {
     /// errors on Postgres. Identifier validation: the configured
     /// `database` name must match `[A-Za-z_][A-Za-z0-9_]{0,62}` so
     /// it's safe to interpolate into DDL (which can't parameterize).
+    #[cfg_attr(
+        not(feature = "sqlite"),
+        allow(unused_variables, reason = "only the sqlite arm reads `paths`")
+    )]
     pub async fn create_database(&self, paths: &dyn QueuePaths) -> Result<()> {
         match self {
             #[cfg(feature = "sqlite")]
@@ -272,6 +280,10 @@ impl DatabaseConfig {
     ///
     /// Filesystem permissions on `SQLite`; auth / privilege / "other
     /// session connected" on Postgres.
+    #[cfg_attr(
+        not(feature = "sqlite"),
+        allow(unused_variables, reason = "only the sqlite arm reads `paths`")
+    )]
     pub async fn drop_database(&self, paths: &dyn QueuePaths) -> Result<()> {
         match self {
             #[cfg(feature = "sqlite")]
@@ -313,6 +325,7 @@ impl DatabaseConfig {
 /// Default on-disk path for the embedded `SQLite` queue. Used by both
 /// the host's open path and the CLI's create / drop verbs so the
 /// "no `path` set" code path resolves to one place.
+#[cfg(feature = "sqlite")]
 fn default_sqlite_path(paths: &dyn QueuePaths) -> Result<PathBuf> {
     Ok(paths.data_dir()?.join("queue.sqlite"))
 }
@@ -383,7 +396,7 @@ async fn create_postgres(cfg: &PostgresConfig) -> Result<()> {
     // makes interpolation safe here — DDL can't bind a parameter for
     // the database name.
     let sql = format!("CREATE DATABASE \"{}\"", cfg.database);
-    sqlx::query(&sql)
+    sqlx::query(sqlx::AssertSqlSafe(sql))
         .execute(&pool)
         .await
         .map_err(|e| StorageError::Backend(format!("CREATE DATABASE: {e}")))?;
@@ -405,7 +418,7 @@ async fn drop_postgres(cfg: &PostgresConfig) -> Result<()> {
     // failing with "database is being accessed by other users".
     // Matches Rails' `db:drop` behavior under load.
     let sql = format!("DROP DATABASE IF EXISTS \"{}\" WITH (FORCE)", cfg.database);
-    sqlx::query(&sql)
+    sqlx::query(sqlx::AssertSqlSafe(sql))
         .execute(&pool)
         .await
         .map_err(|e| StorageError::Backend(format!("DROP DATABASE: {e}")))?;

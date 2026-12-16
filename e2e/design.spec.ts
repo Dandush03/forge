@@ -18,8 +18,8 @@
  *   table tints its section and the badge inside it tinted again; only the stacked result is what a
  *   reader sees.
  */
-import { expect, test } from '@playwright/test'
-import type { Page } from '@playwright/test'
+import { expect, test } from './fixtures'
+import type { Page } from './fixtures'
 
 /** Held to AAA: small text whose exact characters matter. */
 const DECODED = ['charts-x-tick', 'charts-y-tick']

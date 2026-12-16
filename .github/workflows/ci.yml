@@ -32,6 +32,7 @@ jobs:
       forge-jobs: ${{ steps.filter.outputs.forge-jobs }}
       forge-jobs-api: ${{ steps.filter.outputs.forge-jobs-api }}
       forge-jobs-ui: ${{ steps.filter.outputs.forge-jobs-ui }}
+      forge-relay: ${{ steps.filter.outputs.forge-relay }}
     steps:
       - uses: actions/checkout@v7
       - uses: dorny/paths-filter@v4
@@ -60,6 +61,11 @@ jobs:
               - *workspace
               - 'crates/forge-charts/**'
               - 'crates/forge-jobs-ui/**'
+            forge-relay:
+              - *workspace
+              - 'crates/forge-jobs/**'
+              - 'crates/forge-jobs-api/**'
+              - 'crates/forge-relay/**'
 
   # ── Global: formatting (cheap, whole-workspace) ──────────────────────
   fmt:
@@ -67,7 +73,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.98.0
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: rustfmt
       - run: cargo fmt --all -- --check
@@ -82,7 +88,7 @@ jobs:
       RUSTDOCFLAGS: -D warnings
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.98.0
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: clippy
           targets: wasm32-unknown-unknown
@@ -102,13 +108,18 @@ jobs:
 
   # ── forge-jobs (incl. Postgres adapter against a service container) ──
   forge-jobs:
-    name: forge-jobs
+    name: forge-jobs (Postgres ${{ matrix.postgres }})
     needs: changes
     if: needs.changes.outputs.forge-jobs == 'true'
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # The oldest server we test against, and the newest.
+        postgres: ['16', '19']
     services:
       postgres:
-        image: postgres:16
+        image: postgres:${{ matrix.postgres }}
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres
@@ -129,7 +140,7 @@ jobs:
       TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.98.0
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
@@ -137,6 +148,8 @@ jobs:
         run: cargo clippy -p forge-jobs --all-targets -- -D warnings
       - name: clippy (--features postgres)
         run: cargo clippy -p forge-jobs --features postgres --all-targets -- -D warnings
+      - name: check (postgres only, ring instead of aws-lc-rs)
+        run: cargo check -p forge-jobs --no-default-features --features postgres,tls-rustls-ring
       - name: test (default / sqlite)
         run: cargo test -p forge-jobs
       - name: test (--features postgres, against service)
@@ -156,7 +169,7 @@ jobs:
       RUSTDOCFLAGS: -D warnings
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.98.0
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
@@ -179,7 +192,7 @@ jobs:
       RUSTDOCFLAGS: -D warnings
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.98.0
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: clippy
           targets: wasm32-unknown-unknown
@@ -195,6 +208,50 @@ jobs:
       - name: rustdoc
         run: cargo doc -p forge-jobs-ui --no-deps
 
+  # ── forge-relay (Postgres-only service on forge-jobs) ────────────────
+  # Built on its own so forge-jobs compiles exactly as the relay ships it:
+  # without the `sqlite` feature. Its integration tests run against the
+  # service container, one database per test.
+  forge-relay:
+    name: forge-relay (Postgres ${{ matrix.postgres }})
+    needs: changes
+    if: needs.changes.outputs.forge-relay == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # The oldest server we test against, and the newest.
+        postgres: ['16', '19']
+    services:
+      postgres:
+        image: postgres:${{ matrix.postgres }}
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d postgres"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 15
+    env:
+      RUSTDOCFLAGS: -D warnings
+      TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: clippy
+        run: cargo clippy -p forge-relay --all-targets -- -D warnings
+      - name: test
+        run: cargo test -p forge-relay
+      - name: rustdoc
+        run: cargo doc -p forge-relay --no-deps
+
   # ── Single required status check ─────────────────────────────────────
   # Branch protection can require just `ci-ok`: it passes when every
   # crate job either succeeded or was skipped (its crate didn't change),
@@ -202,7 +259,7 @@ jobs:
   ci-ok:
     name: CI passed
     if: always()
-    needs: [fmt, forge-charts, forge-jobs, forge-jobs-api, forge-jobs-ui]
+    needs: [fmt, forge-charts, forge-jobs, forge-jobs-api, forge-jobs-ui, forge-relay]
     runs-on: ubuntu-latest
     steps:
       - name: Check job results

@@ -32,6 +32,8 @@
 // as module-local API documentation instead of forcing every item to
 // be `pub(crate)`. Same pattern as `forge_charts` / `forge_jobs_ui`.
 #[allow(unreachable_pub)]
+pub(crate) mod aggregate;
+#[allow(unreachable_pub)]
 pub(crate) mod database_config;
 #[allow(unreachable_pub)]
 pub(crate) mod db_timing;
@@ -40,6 +42,8 @@ pub(crate) mod error;
 mod event_buffer;
 #[allow(unreachable_pub)]
 pub(crate) mod paths;
+#[allow(unreachable_pub)]
+pub(crate) mod policy;
 #[cfg(feature = "postgres")]
 #[allow(unreachable_pub)]
 pub(crate) mod postgres;
@@ -50,7 +54,9 @@ pub(crate) mod sqlite;
 #[allow(unreachable_pub)]
 pub(crate) mod types;
 
+pub use aggregate::{AGGREGATE_LATENCY_MIN_SAMPLES, merge_metric_bucket};
 pub use paths::{PathsError, QueuePaths};
+pub use policy::QueuePolicy;
 pub(crate) use retry::with_transient_retry;
 
 #[cfg(feature = "sqlite")]
@@ -63,10 +69,10 @@ pub use postgres::PostgresStorage;
 #[cfg(feature = "sqlite")]
 pub use sqlite::SqliteStorage;
 pub use types::{
-    CronScheduleRecord, EnqueueOutcome, EnqueueRequest, FinalizeOutcome, JobId, JobLatency,
-    JobRecord, JobStatus, MetricBucket, NewCronSchedule, NewJob, PROCESS_WIDE_QUEUE, PodRecord,
-    ProcessRecord, QueueConfigRow, QueueCounts, SlotAssignment, TimelineEvent, TimelineEventType,
-    metric,
+    ClaimPosition, CronScheduleRecord, EnqueueOutcome, EnqueueRequest, FinalizeOutcome, JobId,
+    JobLatency, JobRecord, JobStatus, MetricBucket, NewCronSchedule, NewJob, PROCESS_WIDE_QUEUE,
+    PodRecord, ProcessRecord, QueueConfigRow, QueueCounts, SlotAssignment, TimelineEvent,
+    TimelineEventType, metric,
 };
 
 use std::sync::Arc;
@@ -199,13 +205,123 @@ pub trait JobQueue: Send + Sync + std::fmt::Debug {
     ///   owner holds it now.
     async fn heartbeat_job(&self, job_id: &JobId, process_id: &str) -> Result<HeartbeatStatus>;
 
+    // -------- batched claim / heartbeat / finalize (opt-in) --------
+
+    /// Claim up to `max` eligible jobs on `queue` for `process_id` at once.
+    ///
+    /// Same eligibility, ordering, ownership and attempt counting as
+    /// [`Self::claim_next`], applied to every returned row: each one is
+    /// now `in_progress`, owned by `process_id`, with `attempts`
+    /// incremented and a fresh `heartbeat_at`. Rows come back in claim
+    /// order (`priority`, `scheduled_at`, `id`). Rows sharing an active
+    /// `dedupe_key` are never claimed together. An empty vector means
+    /// nothing was eligible; `max == 0` claims nothing.
+    ///
+    /// The caller must heartbeat every returned row
+    /// ([`Self::heartbeat_jobs`]) and finalize each one. A crash holding
+    /// them leaves them `in_progress` until their heartbeats go stale and
+    /// [`Self::revive_stale`] revives every one.
+    ///
+    /// The default implementation calls [`Self::claim_next`] in a loop;
+    /// backends override it with a single statement.
+    #[must_use = "claim_batch has already transitioned the rows to in_progress; dropping the result strands the claims until the reaper revives them"]
+    async fn claim_batch(
+        &self,
+        queue: &str,
+        process_id: &str,
+        max: usize,
+    ) -> Result<Vec<JobRecord>> {
+        let mut out = Vec::new();
+        while out.len() < max {
+            match self.claim_next(queue, process_id).await? {
+                Some(job) => out.push(job),
+                None => break,
+            }
+        }
+        Ok(out)
+    }
+
+    /// [`Self::claim_batch`] that only looks at rows after `after` in claim
+    /// order, so the scan skips the head of the queue's claim index.
+    ///
+    /// Under steady claim and delete churn that head is mostly index
+    /// entries of rows already claimed or deleted (they stay until vacuum),
+    /// and walking them dominates the claim. A row ahead of `after` (one
+    /// committed late with an earlier `scheduled_at`, a higher priority, or
+    /// one skipped while another claim held its lock) is not returned: a
+    /// caller using this must also claim with [`Self::claim_batch`]
+    /// regularly, which sees every eligible row.
+    ///
+    /// The default implementation ignores `after` and calls
+    /// [`Self::claim_batch`].
+    #[must_use = "claim_batch_after has already transitioned the rows to in_progress; dropping the result strands the claims until the reaper revives them"]
+    async fn claim_batch_after(
+        &self,
+        queue: &str,
+        process_id: &str,
+        max: usize,
+        after: &ClaimPosition,
+    ) -> Result<Vec<JobRecord>> {
+        let _ = after;
+        self.claim_batch(queue, process_id, max).await
+    }
+
+    /// Refresh the planner's statistics for the queue table, so that plans
+    /// follow how many rows it holds now. Batched workers call it when a
+    /// claim from a backlog runs slow (see the batched worker's
+    /// `StatsRefresh`). It must not block on, or cancel, a vacuum of the
+    /// table; skipping the refresh then is fine. The default does nothing,
+    /// for backends without such statistics.
+    async fn refresh_statistics(&self) -> Result<()> {
+        Ok(())
+    }
+
+    /// [`Self::heartbeat_job`] for many rows owned by `process_id`: one
+    /// status per id, in the order given.
+    ///
+    /// The default implementation calls [`Self::heartbeat_job`] in a loop;
+    /// backends override it with a single statement.
+    async fn heartbeat_jobs(
+        &self,
+        job_ids: &[JobId],
+        process_id: &str,
+    ) -> Result<Vec<HeartbeatStatus>> {
+        let mut out = Vec::with_capacity(job_ids.len());
+        for id in job_ids {
+            out.push(self.heartbeat_job(id, process_id).await?);
+        }
+        Ok(out)
+    }
+
+    /// Finalize many succeeded jobs of a delete-on-success queue
+    /// ([`QueuePolicy::delete_on_success`]) at once: exactly
+    /// [`FinalizeOutcome::DoneAndDelete`] for each id under the ownership
+    /// guard of `owner`. A row no longer `in_progress` or no longer owned
+    /// by `owner` is left untouched, as in [`Self::finalize`].
+    ///
+    /// The default implementation calls [`Self::finalize`] in a loop;
+    /// backends override it with a single statement.
+    async fn finalize_delete_batch(&self, job_ids: &[JobId], owner: &str) -> Result<()> {
+        for id in job_ids {
+            self.finalize(id, Some(owner), FinalizeOutcome::DoneAndDelete)
+                .await?;
+        }
+        Ok(())
+    }
+
     /// Find `in_progress` rows whose `heartbeat_at` is older than
     /// `stale_before` and revive them as a `Failed` outcome (so
     /// backoff still applies). Returns the count of revived rows.
+    ///
+    /// A row on a [`QueuePolicy::never_dead`] queue is always revived to
+    /// `failed` on the queue's backoff curve, never to `dead`.
     async fn revive_stale(&self, stale_before: DateTime<Utc>) -> Result<u64>;
 
     /// Delete aged `done` / `dead` rows on `queue` whose
     /// `completed_at < threshold`. Returns the count of removed rows.
+    ///
+    /// On a [`QueuePolicy::never_dead`] queue only `done` rows are ever
+    /// removed; any other `status` deletes nothing and returns 0.
     async fn cleanup_aged(
         &self,
         queue: &str,
@@ -217,7 +333,6 @@ pub trait JobQueue: Send + Sync + std::fmt::Debug {
 
     /// Fetch a single job by id. Read-only; `None` means the row was
     /// never inserted, or was deleted by `delete` / `cleanup_aged`.
-    #[must_use]
     async fn get_job(&self, job_id: &JobId) -> Result<Option<JobRecord>>;
 
     /// Most recent rows with `status = status` on `queue` (or any
@@ -283,6 +398,60 @@ pub trait JobQueue: Send + Sync + std::fmt::Debug {
     /// a re-run overwrites rather than double-counts. No-op on an empty
     /// slice. See `docs/adr/0009-metrics-rollup.md`.
     async fn upsert_metric_buckets(&self, rows: &[MetricBucket]) -> Result<()>;
+
+    /// Merge rollup rows into `metric_bucket` (keyed on `(queue, metric,
+    /// bucket_start)`), adding to what is there rather than overwriting it:
+    /// `count` and `sum` add up, `max`, `p95` and `p99` keep the larger,
+    /// and `p50` becomes the count-weighted mean of the two
+    /// ([`merge_metric_bucket`]; the same conventions the readers use to
+    /// coarsen buckets). Rows repeating a key within `rows` are merged
+    /// first. No-op on an empty slice.
+    ///
+    /// Written by the aggregate flush of delete-on-success queues, where
+    /// every process contributes its own share of a minute. Never use it
+    /// for the roller's names: a re-roll would then double-count.
+    ///
+    /// The default implementation reads each row back and upserts the
+    /// merge ([`Self::metric_buckets`] + [`Self::upsert_metric_buckets`]),
+    /// which is not atomic against a concurrent writer; the bundled
+    /// adapters override it with one atomic statement.
+    async fn add_metric_buckets(&self, rows: &[MetricBucket]) -> Result<()> {
+        let mut merged = aggregate::coalesce(rows);
+        for row in &mut merged {
+            let existing = self
+                .metric_buckets(
+                    Some(&row.queue),
+                    &[row.metric.as_str()],
+                    row.bucket_start,
+                    row.bucket_start,
+                )
+                .await?;
+            if let Some(old) = existing
+                .into_iter()
+                .find(|r| r.bucket_start == row.bucket_start)
+            {
+                let mut sum = old;
+                merge_metric_bucket(&mut sum, row);
+                *row = sum;
+            }
+        }
+        self.upsert_metric_buckets(&merged).await
+    }
+
+    /// Take this process's aggregate metrics of delete-on-success queues
+    /// (the `agg_*` names of [`metric`]) for every minute that ended at or
+    /// before `closed_before`, or for every minute when `None` (the final
+    /// flush on shutdown), as rows for [`Self::add_metric_buckets`]. Counts
+    /// are always included; latency rows only from a minute holding at
+    /// least [`AGGREGATE_LATENCY_MIN_SAMPLES`] deliveries.
+    ///
+    /// Taken rows are gone from the process: a failed write loses them, as
+    /// a failed event flush loses timeline rows. Default: nothing (a
+    /// backend without delete-on-success policies accumulates nothing).
+    fn drain_aggregate_metrics(&self, closed_before: Option<DateTime<Utc>>) -> Vec<MetricBucket> {
+        let _ = closed_before;
+        Vec::new()
+    }
 
     /// Read rollup rows for the given `metrics` (and optional `queue`)
     /// with `bucket_start` in `[from, to]`, ascending by `bucket_start`.
@@ -350,6 +519,10 @@ pub trait JobQueue: Send + Sync + std::fmt::Debug {
     /// worker into a 1-second-backoff loop on the same row. Host code
     /// calls this once at boot to unstick any queue that landed in
     /// that state before the claim-time pre-filter was deployed.
+    ///
+    /// Rows on [`QueuePolicy::never_dead`] queues are left `failed`: the
+    /// claim pre-filter already skips them while the sibling is active,
+    /// and they become claimable again once it finishes.
     async fn cleanup_superseded_retries(&self) -> Result<u64>;
 
     /// Pending rows scheduled to run strictly after `now` (i.e. the
@@ -382,6 +555,31 @@ pub trait JobQueue: Send + Sync + std::fmt::Debug {
     /// backend with BLPOP-style blocking doesn't need explicit notify).
     async fn notify(&self, _queue: &str) -> Result<()> {
         Ok(())
+    }
+
+    /// Register `policy` as `queue`'s lifecycle policy in this process
+    /// (see [`QueuePolicy`]). Passing the default policy resets the queue
+    /// to legacy behaviour. Policies are process-local and not persisted:
+    /// every process sharing the database must register the same ones.
+    ///
+    /// The default implementation accepts only the default policy and
+    /// returns [`StorageError::Config`] for anything else, so a backend
+    /// that does not implement the policies can never silently ignore
+    /// one.
+    fn set_queue_policy(&self, queue: &str, policy: QueuePolicy) -> Result<()> {
+        if policy.is_default() {
+            Ok(())
+        } else {
+            Err(StorageError::Config(format!(
+                "queue {queue:?}: this storage backend does not support queue lifecycle policies"
+            )))
+        }
+    }
+
+    /// `queue`'s registered lifecycle policy, or [`QueuePolicy::default`]
+    /// when none was set in this process.
+    fn queue_policy(&self, _queue: &str) -> QueuePolicy {
+        QueuePolicy::default()
     }
 
     /// Snapshot of static facts about this storage backend, surfaced
@@ -499,7 +697,6 @@ pub trait QueueConfig: Send + Sync + std::fmt::Debug {
     /// tuned it).
     async fn ensure_queue(&self, name: &str, default_max_workers: i32) -> Result<()>;
 
-    #[must_use]
     async fn get_queue(&self, name: &str) -> Result<Option<QueueConfigRow>>;
 
     async fn list_queues(&self) -> Result<Vec<QueueConfigRow>>;
@@ -582,7 +779,6 @@ pub trait CronStorage: Send + Sync + std::fmt::Debug {
     /// in the Cron tab).
     async fn delete_schedule(&self, name: &str) -> Result<()>;
 
-    #[must_use]
     async fn get_schedule(&self, name: &str) -> Result<Option<CronScheduleRecord>>;
 
     /// Try to hold the cluster-wide cron lease for `ttl`. Returns

@@ -178,17 +178,53 @@ describe('the Queues tab pauses its poll while an input has focus', () => {
     await settle(wrapper)
     await wrapper.findAll('.queue-tab').at(6)!.trigger('click')
     await settle(wrapper)
-    await wrapper.find('.queue-cards').trigger('focusin')
+    await wrapper.find('.queue-card-workers input').trigger('focusin')
     const before = client.queueOverview.mock.calls.length
     tick.value += 1
     await settle(wrapper)
     expect(client.queueOverview.mock.calls.length, 'frozen while editing').toBe(before)
-    await wrapper.find('.queue-cards').trigger('focusout')
+    await wrapper.find('.queue-card-workers input').trigger('focusout')
     await settle(wrapper)
     expect(
       client.queueOverview.mock.calls.length,
       'and it catches up on blur',
     ).toBeGreaterThan(before)
+  })
+
+  it('does not freeze on a focused button or checkbox, so pause then resume sends both', async () => {
+    let paused = false
+    const { wrapper, client } = mountPanel(
+      QueuePanel,
+      {},
+      stubClient({
+        // A fresh row each time, as a server answers: the card may only learn of
+        // the pause from the next poll.
+        queueOverview: () => Promise.resolve([queueRow({ paused })]),
+        setPaused: (_name: string, body: { paused: boolean }) => {
+          paused = body.paused
+          return Promise.resolve()
+        },
+      }),
+    )
+    await settle(wrapper)
+    await wrapper.findAll('.queue-tab').at(6)!.trigger('click')
+    await settle(wrapper)
+    for (const label of ['Resume', 'Pause']) {
+      // A real click focuses the button first.
+      await wrapper.find('.queue-card-pause').trigger('focusin')
+      await wrapper.find('.queue-card-pause').trigger('click')
+      await settle(wrapper)
+      expect(wrapper.find('.queue-card-pause').text()).toBe(label)
+    }
+    expect(client.setPaused.mock.calls.map(([, body]) => body)).toEqual([
+      { paused: true },
+      { paused: false },
+    ])
+    const before = client.queueOverview.mock.calls.length
+    await wrapper.find('.queue-card input[type=checkbox]').trigger('focusin')
+    await wrapper.find('.queue-card-pause').trigger('click')
+    await settle(wrapper)
+    expect(client.queueOverview.mock.calls.length).toBeGreaterThan(before)
   })
 })
 

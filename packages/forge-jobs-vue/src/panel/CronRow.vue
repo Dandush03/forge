@@ -9,6 +9,7 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 
 import type { CronScheduleDto } from '../api/generated'
+import { useAccess } from './access'
 import { useQueueClient } from './context'
 import { absoluteBoth, relativeLabel, toggleLabel } from './cron'
 import { truncate } from './jobs'
@@ -25,6 +26,7 @@ const props = defineProps<{
 const emit = defineEmits<{ change: [] }>()
 
 const client = useQueueClient()
+const { readOnly } = useAccess()
 const expr = ref(props.row.cron_expr)
 const saveError = ref<string | null>(null)
 const busy = ref({ toggle: false, save: false, dedupe: false, run: false })
@@ -140,6 +142,7 @@ onBeforeUnmount(() => {
       <span class="queue-cron-meta">
         kind: {{ row.kind }} · queue: {{ row.queue_name ?? '(router)' }}
       </span>
+      <template v-if="!readOnly">
       <button
         class="queue-cron-toggle"
         type="button"
@@ -159,9 +162,15 @@ onBeforeUnmount(() => {
       >
         {{ flash ? 'Queued ✓' : busy.run ? 'Running…' : 'Run now' }}
       </button>
+      </template>
     </header>
 
-    <div class="queue-cron-expr">
+    <div v-if="readOnly" class="queue-cron-expr">
+      <span class="queue-cron-expr-label">cron expr</span>
+      <code>{{ row.cron_expr }}</code>
+      <span class="queue-cron-dedupe">skip if running: {{ dedupeOn ? 'yes' : 'no' }}</span>
+    </div>
+    <div v-else class="queue-cron-expr">
       <label class="queue-cron-expr-label">cron expr</label>
       <input v-model="expr" class="queue-cron-expr-input" type="text" spellcheck="false" />
       <button class="queue-cron-save" type="button" :disabled="busy.save" @click="save">

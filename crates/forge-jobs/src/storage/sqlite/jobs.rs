@@ -30,7 +30,7 @@ use crate::storage::types::{
     EnqueueOutcome, EnqueueRequest, ErrorHistoryEntry, FinalizeOutcome, JobId, JobLatency,
     JobRecord, JobStatus, MetricBucket, QueueCounts, TimelineEvent, TimelineEventType, metric,
 };
-use crate::storage::{DeleteOutcome, HeartbeatStatus, JobQueue};
+use crate::storage::{DeleteOutcome, HeartbeatStatus, JobQueue, QueuePolicy};
 
 use crate::storage::ERROR_HISTORY_CAP;
 
@@ -72,7 +72,7 @@ impl JobQueue for SqliteStorage {
                 .map(|_| {
                     generator
                         .generate()
-                        .unwrap_or_else(|_| ulid::Ulid::new())
+                        .unwrap_or_else(|_| ulid::Ulid::generate())
                         .to_string()
                 })
                 .collect()
@@ -240,7 +240,7 @@ impl JobQueue for SqliteStorage {
         // / 1800 (same legacy defaults `map_outcome` uses when the
         // queue config read fails).
         let rows = sqlx::query(
-            r"SELECT j.id, j.attempts, j.max_attempts,
+            r"SELECT j.id, j.queue_name, j.attempts, j.max_attempts,
                      COALESCE(q.backoff_enabled, 0)         AS backoff_enabled,
                      COALESCE(q.backoff_base_seconds, 60)   AS backoff_base_seconds,
                      COALESCE(q.backoff_max_seconds, 1800)  AS backoff_max_seconds
@@ -257,13 +257,17 @@ impl JobQueue for SqliteStorage {
         let mut revived = 0u64;
         for r in rows {
             let id: String = r.try_get("id").map_err(map_sqlx_err)?;
+            let queue_name: String = r.try_get("queue_name").map_err(map_sqlx_err)?;
             let attempts: i64 = r.try_get("attempts").map_err(map_sqlx_err)?;
             let max_attempts: i64 = r.try_get("max_attempts").map_err(map_sqlx_err)?;
             let backoff_enabled: i64 = r.try_get("backoff_enabled").map_err(map_sqlx_err)?;
             let backoff_base: i64 = r.try_get("backoff_base_seconds").map_err(map_sqlx_err)?;
             let backoff_max: i64 = r.try_get("backoff_max_seconds").map_err(map_sqlx_err)?;
             let job_id = JobId::new(id);
-            let terminal = attempts >= max_attempts;
+            // A never-dead queue is never reaped to `dead`, and always
+            // backs off (no hot revive loop during a long outage).
+            let never_dead = self.policies.get(&queue_name).is_never_dead();
+            let terminal = !never_dead && attempts >= max_attempts;
             let now = iso(Utc::now());
             if terminal {
                 append_error_and_update(
@@ -281,7 +285,7 @@ impl JobQueue for SqliteStorage {
             } else {
                 let delay = crate::runtime::failed_delay(
                     i32::try_from(attempts).unwrap_or(0),
-                    backoff_enabled != 0,
+                    never_dead || backoff_enabled != 0,
                     i32::try_from(backoff_base).unwrap_or(60),
                     i32::try_from(backoff_max).unwrap_or(1800),
                 );
@@ -310,6 +314,9 @@ impl JobQueue for SqliteStorage {
         status: JobStatus,
         threshold: DateTime<Utc>,
     ) -> Result<u64> {
+        if !self.policies.get(queue).allows_cleanup(status) {
+            return Ok(0);
+        }
         let _t = OpTimer::write(&self.db_recorder);
         // Cascade-delete events of the rows we're about to drop so
         // the chart's running gauge doesn't carry ghost `started`s.
@@ -470,9 +477,9 @@ impl JobQueue for SqliteStorage {
                        AND started_at IS NOT NULL
                        AND completed_at >= ?1 AND completed_at <= ?2";
         let rows = if let Some(q) = queue {
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "{base} AND queue_name = ?3 ORDER BY completed_at DESC LIMIT ?4"
-            ))
+            )))
             .bind(&from_iso)
             .bind(&to_iso)
             .bind(q)
@@ -480,12 +487,14 @@ impl JobQueue for SqliteStorage {
             .fetch_all(&self.read_pool)
             .await
         } else {
-            sqlx::query(&format!("{base} ORDER BY completed_at DESC LIMIT ?3"))
-                .bind(&from_iso)
-                .bind(&to_iso)
-                .bind(limit)
-                .fetch_all(&self.read_pool)
-                .await
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "{base} ORDER BY completed_at DESC LIMIT ?3"
+            )))
+            .bind(&from_iso)
+            .bind(&to_iso)
+            .bind(limit)
+            .fetch_all(&self.read_pool)
+            .await
         }
         .map_err(map_sqlx_err)?;
         rows.iter().map(row_to_latency).collect()
@@ -527,6 +536,61 @@ impl JobQueue for SqliteStorage {
         Ok(())
     }
 
+    async fn add_metric_buckets(&self, rows: &[MetricBucket]) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let _t = OpTimer::write(&self.db_recorder);
+        // One transaction; `coalesce` merges repeated keys first. The SET
+        // expressions read the stored row as `metric_bucket` (pre-update
+        // values) and the new contribution as `excluded`. SQLite's
+        // two-argument max() returns NULL on a NULL, hence the COALESCEs.
+        let rows = super::super::aggregate::coalesce(rows);
+        let mut tx = self.write_pool.begin().await.map_err(map_sqlx_err)?;
+        for row in &rows {
+            sqlx::query(
+                "INSERT INTO metric_bucket
+                     (queue, metric, bucket_start, count, sum, p50, p95, p99, max)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 ON CONFLICT(queue, metric, bucket_start) DO UPDATE SET
+                     count = metric_bucket.count + excluded.count,
+                     sum   = metric_bucket.sum + excluded.sum,
+                     p50   = CASE
+                                 WHEN metric_bucket.p50 IS NULL THEN excluded.p50
+                                 WHEN excluded.p50 IS NULL THEN metric_bucket.p50
+                                 WHEN metric_bucket.count + excluded.count <= 0
+                                     THEN metric_bucket.p50
+                                 ELSE (metric_bucket.p50 * metric_bucket.count
+                                       + excluded.p50 * excluded.count)
+                                      / (metric_bucket.count + excluded.count)
+                             END,
+                     p95   = max(COALESCE(metric_bucket.p95, excluded.p95),
+                                 COALESCE(excluded.p95, metric_bucket.p95)),
+                     p99   = max(COALESCE(metric_bucket.p99, excluded.p99),
+                                 COALESCE(excluded.p99, metric_bucket.p99)),
+                     max   = max(metric_bucket.max, excluded.max)",
+            )
+            .bind(&row.queue)
+            .bind(&row.metric)
+            .bind(iso(row.bucket_start))
+            .bind(row.count)
+            .bind(row.sum)
+            .bind(row.p50)
+            .bind(row.p95)
+            .bind(row.p99)
+            .bind(row.max)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+        }
+        tx.commit().await.map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
+    fn drain_aggregate_metrics(&self, closed_before: Option<DateTime<Utc>>) -> Vec<MetricBucket> {
+        self.events.aggregate().drain(closed_before)
+    }
+
     async fn metric_buckets(
         &self,
         queue: Option<&str>,
@@ -557,7 +621,9 @@ impl JobQueue for SqliteStorage {
               ORDER BY bucket_start ASC"
         );
 
-        let mut q = sqlx::query(&sql).bind(iso(from)).bind(iso(to));
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(iso(from))
+            .bind(iso(to));
         for m in metrics {
             q = q.bind(*m);
         }
@@ -795,8 +861,11 @@ impl JobQueue for SqliteStorage {
         // redundant — the sibling does the work — and would otherwise trip
         // the `jq_dedupe` UNIQUE index on every claim, looping the worker.
         // Mark them dead with a reason so they surface in the Dead tab.
+        // Never-dead queues are exempt; with none registered the
+        // statement is exactly the legacy one.
         let now = iso(Utc::now());
-        let res = sqlx::query(
+        let exempt = self.policies.never_dead_queues();
+        let mut sql = String::from(
             r"UPDATE sync_queue
                  SET status       = 'dead',
                      completed_at = ?1,
@@ -809,11 +878,19 @@ impl JobQueue for SqliteStorage {
                         AND dup.id != sync_queue.id
                         AND dup.status IN ('pending', 'in_progress')
                  )",
-        )
-        .bind(&now)
-        .execute(&self.write_pool)
-        .await
-        .map_err(map_sqlx_err)?;
+        );
+        if !exempt.is_empty() {
+            let placeholders: Vec<String> =
+                (2..exempt.len() + 2).map(|i| format!("?{i}")).collect();
+            sql.push_str(" AND queue_name NOT IN (");
+            sql.push_str(&placeholders.join(", "));
+            sql.push(')');
+        }
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(&now);
+        for queue in &exempt {
+            q = q.bind(queue);
+        }
+        let res = q.execute(&self.write_pool).await.map_err(map_sqlx_err)?;
         Ok(res.rows_affected())
     }
 
@@ -886,6 +963,16 @@ impl JobQueue for SqliteStorage {
     async fn notify(&self, queue: &str) -> Result<()> {
         self.notify.for_queue(queue).await.notify_one();
         Ok(())
+    }
+
+    fn set_queue_policy(&self, queue: &str, policy: QueuePolicy) -> Result<()> {
+        crate::storage::types::validate_queue_name(queue)?;
+        self.policies.set(queue, policy);
+        Ok(())
+    }
+
+    fn queue_policy(&self, queue: &str) -> QueuePolicy {
+        self.policies.get(queue)
     }
 
     async fn describe(&self) -> Result<crate::storage::StorageInfo> {
@@ -1008,6 +1095,7 @@ impl SqliteStorage {
         let now = iso(Utc::now());
         match outcome {
             FinalizeOutcome::Done => self.finalize_done(job_id, owner, &now).await,
+            FinalizeOutcome::DoneAndDelete => self.finalize_delete(job_id, owner, &now).await,
             FinalizeOutcome::Throttled {
                 retry_after,
                 cool_down_queue,
@@ -1073,7 +1161,9 @@ impl SqliteStorage {
                WHERE id = ?2{guard}
                RETURNING kind, queue_name"
         );
-        let mut q = sqlx::query(&sql).bind(now).bind(job_id.as_str());
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(now)
+            .bind(job_id.as_str());
         if let Some(pid) = owner {
             q = q.bind(pid);
         }
@@ -1098,6 +1188,56 @@ impl SqliteStorage {
         tx.commit().await.map_err(map_sqlx_err)?;
         if let Some(ev) = pending {
             self.events.push(ev);
+        }
+        Ok(())
+    }
+
+    /// `DoneAndDelete` finalize: delete the row under the same ownership
+    /// guard as `finalize_done`, together with its `queue_event` rows, and
+    /// clear the queue's throttle cool-down as a success does. One tx, so
+    /// the row and its history go together. A guard miss (reaped +
+    /// re-claimed by another worker) deletes nothing.
+    async fn finalize_delete(&self, job_id: &JobId, owner: Option<&str>, now: &str) -> Result<()> {
+        let mut tx = self.write_pool.begin().await.map_err(map_sqlx_err)?;
+        let guard = owner.map_or("", |_| " AND process_id = ?2 AND status = 'in_progress'");
+        let sql = format!(
+            "DELETE FROM sync_queue WHERE id = ?1{guard} \
+             RETURNING queue_name, enqueued_at, started_at"
+        );
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(job_id.as_str());
+        if let Some(pid) = owner {
+            q = q.bind(pid);
+        }
+        let row = q.fetch_optional(&mut *tx).await.map_err(map_sqlx_err)?;
+        let deleted = if let Some(r) = row {
+            let queue_name: String = r.try_get("queue_name").map_err(map_sqlx_err)?;
+            let enqueued_at: String = r.try_get("enqueued_at").map_err(map_sqlx_err)?;
+            let started_at: Option<String> = r.try_get("started_at").map_err(map_sqlx_err)?;
+            sqlx::query("DELETE FROM queue_event WHERE job_id = ?1")
+                .bind(job_id.as_str())
+                .execute(&mut *tx)
+                .await
+                .map_err(map_sqlx_err)?;
+            clear_queue_cooldown(&mut *tx, &queue_name, now).await?;
+            Some((
+                queue_name,
+                parse_dt(&enqueued_at)?,
+                started_at.as_deref().map(parse_dt).transpose()?,
+            ))
+        } else {
+            None
+        };
+        tx.commit().await.map_err(map_sqlx_err)?;
+        if let Some((queue, enqueued_at, started_at)) = deleted {
+            self.events.discard_job(job_id.as_str());
+            if self.policies.get(&queue).deletes_on_success() {
+                self.events.aggregate().record_delivered([(
+                    queue.as_str(),
+                    parse_dt(now)?,
+                    enqueued_at,
+                    started_at,
+                )]);
+            }
         }
         Ok(())
     }
@@ -1133,7 +1273,9 @@ impl SqliteStorage {
                WHERE id = ?2{guard}
                RETURNING kind, queue_name"
         );
-        let mut q = sqlx::query(&sql).bind(&next).bind(job_id.as_str());
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(&next)
+            .bind(job_id.as_str());
         if let Some(pid) = owner {
             q = q.bind(pid);
         }
@@ -1296,7 +1438,7 @@ async fn active_dedupe_id(tx: &mut Transaction<'_, Sqlite>, key: &str) -> Result
     let query = format!(
         "SELECT id FROM sync_queue WHERE dedupe_key = ? AND status IN ({active_placeholders}) LIMIT 1"
     );
-    let mut q = sqlx::query(&query).bind(key);
+    let mut q = sqlx::query(sqlx::AssertSqlSafe(query)).bind(key);
     for s in ACTIVE_STATUSES {
         q = q.bind(*s);
     }
@@ -1554,7 +1696,7 @@ async fn append_error_and_update(
                WHERE id = ?4{guard}
                RETURNING kind, queue_name"
         );
-        let mut q = sqlx::query(&sql)
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(now_iso)
             .bind(message)
             .bind(&history_s)
@@ -1590,7 +1732,7 @@ async fn append_error_and_update(
                WHERE id = ?4{guard}
                RETURNING kind, queue_name"
         );
-        let mut q = sqlx::query(&sql)
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(next_scheduled_at.unwrap_or(now_iso))
             .bind(message)
             .bind(&history_s)

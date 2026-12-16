@@ -128,8 +128,7 @@ fn queue_row(
             series.with(|all| {
                 all.iter()
                     .find(|(n, _)| *n == name)
-                    .map(|(_, b)| b.clone())
-                    .unwrap_or_default()
+                    .map_or_default(|(_, b)| b.clone())
             })
         })
     };

@@ -15,10 +15,10 @@ on Postgres (deployed service).** Battle-tested against ~2K tickets +
 
 ```toml
 [dependencies]
-forge-jobs = "0.1"
+forge-jobs = "0.4"
 
 # Enable the optional Postgres adapter for deployed multi-replica use:
-forge-jobs = { version = "0.1", features = ["postgres"] }
+forge-jobs = { version = "0.4", features = ["postgres"] }
 ```
 
 Pre-publish (using the workspace directly):
@@ -28,9 +28,12 @@ Pre-publish (using the workspace directly):
 forge-jobs = { git = "https://github.com/dandush03/forge" }
 ```
 
+Upgrading from 0.3.x: see the
+[0.4 upgrade guide](https://github.com/dandush03/forge/blob/main/docs/upgrading-to-0.4.md).
+
 ## Status
 
-`0.1` — internal API mostly stable. A few naming passes may happen
+`0.4` — internal API mostly stable. A few naming passes may happen
 pre-`1.0`. Pin a specific version if you want byte-for-byte
 reproducibility during this window.
 
@@ -62,6 +65,43 @@ reproducibility during this window.
   prove a retry would also fail (`thread_not_found`, 404, deleted
   upstream resource) skip the retry budget entirely. No more burning
   five attempts × backoff curve for a permanently-gone resource.
+- **Opt-in queue policies** (`QueuePolicy`, registered per queue with
+  `QueueRuntime::with_queue_policy`): `delete_on_success()` deletes a job
+  row the moment its handler succeeds, and `never_dead()` never moves a job
+  to `dead` or expires one that has not succeeded. Policies live in code,
+  not in the database: every process sharing the queue must register them.
+- **`JobOutcome::Retry { after, reason }`**: retry one job no sooner than
+  `after` (an upstream `Retry-After`) without cooling down the whole queue,
+  unlike `Throttled`.
+- **Opt-in batched queues** for high-volume, short jobs:
+  `QueueRuntime::with_claim_batch(queue, n)` runs one worker per process
+  that keeps the queue's share of `max_workers` jobs in flight, claims up
+  to `n` at a time in one statement (`JobQueue::claim_batch`, only for free
+  slots), heartbeats every held job in one statement
+  (`JobQueue::heartbeat_jobs`) and, on a `delete_on_success` queue, deletes
+  successes together under the ownership guard
+  (`JobQueue::finalize_delete_batch`). A crash leaves the held rows to the
+  reaper, as for per-slot workers. Handlers can override
+  `JobHandler::run_claimed` to read the claimed row without a `get_job`.
+  `SQLite` implements the batch calls as loops over the single-job ones.
+- **Aggregate metrics for delete-on-success queues.** Such a queue keeps no
+  `done` rows and no timeline events, so the metrics roller has nothing to
+  roll. Each process instead counts, per queue and minute in memory, jobs
+  enqueued, completed (deleted on success), failed (`dead`) and retried,
+  plus the processing and total latency of the completed ones, and merges
+  every closed minute into `metric_bucket` under `metric::AGG_*`
+  (`JobQueue::add_metric_buckets`: counts and sums add up, p50 is
+  count-weighted, p95/p99/max keep the worst). `QueueRuntime` does this
+  every `AGGREGATE_FLUSH_TICK` and on shutdown; a storage handle used
+  without a runtime (an ingress that only enqueues) runs
+  `spawn_aggregate_flush(storage)` and calls `shutdown()` on it at the
+  end. Counts are always written; latency only from a contribution (one
+  process, one queue, one minute) of at least `AGGREGATE_LATENCY_MIN_SAMPLES`
+  (5) completed jobs, so a stored latency is always made of contributions
+  of five or more (two processes completing 3 + 3 in a minute write a count
+  of 6 and no latency). Rows carry no job id, kind or payload, and are
+  swept with the rest of the rollup after 30 days. Default queues are
+  untouched: they accumulate nothing and the roller is unchanged.
 
 ## What it doesn't give you
 
@@ -157,6 +197,15 @@ claims, `LISTEN/NOTIFY` for instant wake-up on enqueue, and per-host
 process registry rows with heartbeat-based liveness. The cron / cleanup
 / metrics loops gate their work behind a `cron_leader` lease so N pods
 don't each redundantly run them.
+
+An enqueue without a dedupe key (single or bulk) is one statement: a
+multi-row `INSERT` that also sends the wake. Postgres serializes the commits
+of notifying transactions (a database-wide lock is held through the WAL
+flush), so a producer that commits from many connections at once can call
+`PostgresStorage::defer_wakes()`: its inserts then commit without `NOTIFY`
+and a background task sends the wake right after, in a statement of its
+own, coalescing concurrent ones. `enqueue` then returns before the wake is
+sent; idle workers still poll if a wake is lost.
 
 ## Configuration
 

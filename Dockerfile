@@ -15,8 +15,8 @@
 # Both stages are pinned to the same Debian. A binary built on trixie will not start on
 # bookworm — the glibc is older — and the failure is at container start, not at build.
 
-# syntax=docker/dockerfile:1.7
-FROM rust:1.97-slim-trixie AS builder
+# syntax=docker/dockerfile:1
+FROM rust:1.100-slim-trixie AS builder
 
 WORKDIR /src
 COPY . .

@@ -70,6 +70,119 @@ pub struct QueueOverview {
     pub counts: StatusCounts,
     #[serde(default)]
     pub processes: Vec<QueueProcess>,
+    /// The queue's lifecycle policy, as the serving process registered it.
+    /// All `false` from a server that predates the field.
+    #[serde(default)]
+    pub policy: QueuePolicy,
+    /// Jobs delivered in the last hour, from the aggregate metrics, on a
+    /// delete-on-success queue (which keeps no `done` rows). `None` on any
+    /// other queue, and from a server that predates the field.
+    #[serde(default)]
+    pub delivered_last_hour: Option<u64>,
+}
+
+/// A queue's lifecycle policy (mirror of the API's `QueuePolicyDto`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct QueuePolicy {
+    /// A job that succeeds is deleted: `done` stays at zero and the queue
+    /// leaves no timeline or latency samples.
+    #[serde(default)]
+    pub delete_on_success: bool,
+    /// A job never becomes `dead` on its own: `failed` means "waiting for
+    /// its next attempt" and `max_attempts` is ignored.
+    #[serde(default)]
+    pub never_dead: bool,
+}
+
+impl QueuePolicy {
+    /// The badges a queue card shows for this policy.
+    #[must_use]
+    pub fn badges(self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        if self.delete_on_success {
+            out.push("deletes on delivery");
+        }
+        if self.never_dead {
+            out.push("never dead");
+        }
+        out
+    }
+
+    /// A row's attempts: `N/max` normally, just `N` on a never-dead queue,
+    /// where `max_attempts` is ignored and "37/5" would read as a bug.
+    #[must_use]
+    pub fn attempts_label(self, attempts: i32, max_attempts: i32) -> String {
+        if self.never_dead {
+            attempts.to_string()
+        } else {
+            format!("{attempts}/{max_attempts}")
+        }
+    }
+}
+
+/// Whether the server returns payloads (mirror of the API's
+/// `PayloadVisibility`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PayloadVisibility {
+    /// Every payload is returned.
+    #[default]
+    Full,
+    /// No payload is returned and payload search is refused.
+    Hidden,
+    /// The queues in [`Capabilities::payload_hidden_queues`] are hidden.
+    Partial,
+}
+
+/// What a server lets the panel do and show (`GET /capabilities`).
+///
+/// [`Capabilities::default`] is full access — what a server that predates
+/// the route offers, and what [`QueueIpc::capabilities`] answers unless a
+/// host overrides it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct Capabilities {
+    /// No mutating route is mounted: the panel hides every action.
+    #[serde(default)]
+    pub read_only: bool,
+    #[serde(default)]
+    pub payloads: PayloadVisibility,
+    #[serde(default)]
+    pub payload_hidden_queues: Vec<String>,
+    /// Whether each queue's [`QueueOverview::policy`] is authoritative.
+    #[serde(default)]
+    pub policies_known: bool,
+    /// A service that rewrites the queues' worker count and backoff at its
+    /// start: the panel shows those read-only.
+    #[serde(default)]
+    pub config_owner: Option<String>,
+}
+
+impl Capabilities {
+    /// Whether `queue`'s payloads are withheld.
+    #[must_use]
+    pub fn payload_hidden(&self, queue: &str) -> bool {
+        match self.payloads {
+            PayloadVisibility::Full => false,
+            PayloadVisibility::Hidden => true,
+            PayloadVisibility::Partial => self.payload_hidden_queues.iter().any(|q| q == queue),
+        }
+    }
+
+    /// Whether the payload search box is offered for a filter on `queue`
+    /// (`""` = every queue). The server refuses a search over hidden
+    /// payloads — it would be a content oracle — so the panel does not
+    /// offer one.
+    #[must_use]
+    pub fn search_hidden(&self, queue: &str) -> bool {
+        match self.payloads {
+            PayloadVisibility::Full => false,
+            PayloadVisibility::Hidden => true,
+            PayloadVisibility::Partial if queue.is_empty() => {
+                !self.payload_hidden_queues.is_empty()
+            }
+            PayloadVisibility::Partial => self.payload_hidden_queues.iter().any(|q| q == queue),
+        }
+    }
 }
 
 const fn default_backoff_base() -> i32 {
@@ -158,6 +271,9 @@ pub struct JobInspect {
     pub payload: serde_json::Value,
     #[serde(default)]
     pub error_history: Vec<serde_json::Value>,
+    /// The server withheld the payload (`payload` is `null`).
+    #[serde(default)]
+    pub payload_redacted: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -214,6 +330,11 @@ pub struct TimelineBucket {
     pub total_p95_ms: u64,
     #[serde(default)]
     pub total_p99_ms: u64,
+    /// The response is finer than a minute and folds in the per-minute
+    /// aggregates of delete-on-success queues: each such minute sits whole
+    /// in the bucket holding its start.
+    #[serde(default)]
+    pub aggregate_minute_resolution: bool,
 }
 
 /// One bucket of a per-queue metric series (mirror of the plugin's
@@ -376,6 +497,9 @@ pub struct CronSchedule {
     pub last_error: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    /// The server withheld the payload (`payload` is `null`).
+    #[serde(default)]
+    pub payload_redacted: bool,
 }
 
 /// Args for [`QueueIpc::jobs_enqueue`] — the Rails `perform_later`
@@ -467,6 +591,11 @@ impl std::fmt::Display for IpcError {
 #[async_trait(?Send)]
 pub trait QueueIpc: Send + Sync + 'static {
     // ── reads
+    /// What the server lets the panel do and show. The default is full
+    /// access, so a host written before this method keeps the panel it had.
+    async fn capabilities(&self) -> Result<Capabilities, IpcError> {
+        Ok(Capabilities::default())
+    }
     async fn queue_overview(&self) -> Result<Vec<QueueOverview>, IpcError>;
     async fn queue_processes(
         &self,
@@ -563,6 +692,22 @@ pub trait QueueIpc: Send + Sync + 'static {
     /// Requeue every job currently in `status` (`failed` or `dead`).
     /// Backs the per-tab "Retry all" buttons on the Retries / Dead panels.
     async fn jobs_retry_all_by_status(&self, status: &str) -> Result<u64, IpcError>;
+    /// [`Self::jobs_retry_all_by_status`] on one queue (`None` = every
+    /// queue). The default handles `None` and refuses a scope it cannot
+    /// honour rather than widening it to every queue.
+    async fn jobs_retry_all_by_status_in(
+        &self,
+        status: &str,
+        queue_name: Option<&str>,
+    ) -> Result<u64, IpcError> {
+        match queue_name {
+            None => self.jobs_retry_all_by_status(status).await,
+            Some(_) => Err(IpcError::Validation {
+                field: "queue_name".to_owned(),
+                msg: "this host cannot scope retry-all to one queue".to_owned(),
+            }),
+        }
+    }
     async fn jobs_delete(&self, ids: &[String]) -> Result<u64, IpcError>;
     async fn jobs_requeue(&self, ids: &[String]) -> Result<u64, IpcError>;
     async fn jobs_delete_done_older_than(

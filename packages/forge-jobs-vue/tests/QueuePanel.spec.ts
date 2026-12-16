@@ -1,7 +1,7 @@
 /**
  * The root panel, the queue cards, the drawer and the modal.
  */
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 
 import ConfirmModal from '../src/panel/ConfirmModal.vue'
 import JobInspector from '../src/panel/JobInspector.vue'
@@ -136,7 +136,7 @@ describe('QueueCard', () => {
     const { wrapper } = await card({
       processes: [processRow(), processRow({ process_id: 'p2', current_job_id: 'j9' })],
     })
-    expect(wrapper.find('.queue-card-meta').text()).toBe('workers 2/4 · in-flight 1')
+    expect(wrapper.find('.queue-card-meta').text()).toBe('processes 2 · slots 4 · in-flight 1')
   })
 
   it('shows the dot state', async () => {
@@ -171,17 +171,34 @@ describe('QueueCard', () => {
     expect(client.setMaxWorkers).not.toHaveBeenCalled()
   })
 
-  it('sends both retention fields, changing only the one edited', async () => {
+  // `card()` never re-renders with a new row, which is what a focused field does to
+  // the panel's poll: each save must still carry the one before it.
+  it('sends both retention fields, keeping an edit the row does not show yet', async () => {
     const { wrapper, client } = await card()
     await wrapper.findAll('.queue-card-retain input').at(0)!.setValue('14')
-    await settle(wrapper)
-    expect(client.setRetention).toHaveBeenCalledWith('default', { done_days: 14, dead_days: 30 })
     await wrapper.findAll('.queue-card-retain input').at(1)!.setValue('90')
     await settle(wrapper)
-    expect(client.setRetention).toHaveBeenLastCalledWith('default', {
-      done_days: 7,
-      dead_days: 90,
-    })
+    expect(client.setRetention.mock.calls).toEqual([
+      ['default', { done_days: 14, dead_days: 30 }],
+      ['default', { done_days: 14, dead_days: 90 }],
+    ])
+  })
+
+  it('forgets an edit once a fresh row arrives, or when it was refused', async () => {
+    const { wrapper, client } = await card()
+    const [done, dead] = wrapper.findAll('.queue-card-retain input')
+    await done!.setValue('14')
+    await settle(wrapper)
+    await wrapper.setProps({ queue: queueRow({ retain_done_days: 5 }) })
+    await dead!.setValue('90')
+    await settle(wrapper)
+    expect(client.setRetention).toHaveBeenLastCalledWith('default', { done_days: 5, dead_days: 90 })
+    client.setRetention.mockRejectedValueOnce(new Error('locked'))
+    await done!.setValue('21')
+    await settle(wrapper)
+    await dead!.setValue('60')
+    await settle(wrapper)
+    expect(client.setRetention).toHaveBeenLastCalledWith('default', { done_days: 5, dead_days: 60 })
   })
 
   it('ignores a retention value that is not a number', async () => {
@@ -191,29 +208,17 @@ describe('QueueCard', () => {
     expect(client.setRetention).not.toHaveBeenCalled()
   })
 
-  it('sends the whole backoff triple whichever field moved', async () => {
+  it('sends the whole backoff triple, keeping edits the row does not show yet', async () => {
     const { wrapper, client } = await card()
+    await wrapper.findAll('.queue-card-retain input').at(2)!.setValue('30')
+    await wrapper.findAll('.queue-card-retain input').at(3)!.setValue('7200')
     await wrapper.find('.queue-card-backoff-toggle input').setValue(false)
     await settle(wrapper)
-    expect(client.setBackoff).toHaveBeenCalledWith('default', {
-      enabled: false,
-      base_seconds: 60,
-      max_seconds: 3600,
-    })
-    await wrapper.findAll('.queue-card-retain input').at(2)!.setValue('30')
-    await settle(wrapper)
-    expect(client.setBackoff).toHaveBeenLastCalledWith('default', {
-      enabled: true,
-      base_seconds: 30,
-      max_seconds: 3600,
-    })
-    await wrapper.findAll('.queue-card-retain input').at(3)!.setValue('7200')
-    await settle(wrapper)
-    expect(client.setBackoff).toHaveBeenLastCalledWith('default', {
-      enabled: true,
-      base_seconds: 60,
-      max_seconds: 7200,
-    })
+    expect(client.setBackoff.mock.calls.map(([, body]) => body)).toEqual([
+      { enabled: true, base_seconds: 30, max_seconds: 3600 },
+      { enabled: true, base_seconds: 30, max_seconds: 7200 },
+      { enabled: false, base_seconds: 30, max_seconds: 7200 },
+    ])
   })
 
   it('ignores a backoff value that is not a number', async () => {
@@ -238,11 +243,20 @@ describe('QueueCard', () => {
   })
 
   it('counts down a throttle, and drops the badge once it elapses', async () => {
-    const soon = new Date(Date.now() + 8000).toISOString()
-    const live = await card({ throttled_until: soon })
-    expect(live.wrapper.find('.queue-card-throttle').text()).toContain('resuming in')
-    const past = await card({ throttled_until: new Date(Date.now() - 1000).toISOString() })
-    expect(past.wrapper.find('.queue-card-throttle').exists()).toBe(false)
+    vi.useFakeTimers()
+    try {
+      const { wrapper } = await card({ throttled_until: new Date(Date.now() + 8000).toISOString() })
+      const badge = () => wrapper.find('.queue-card-throttle')
+      expect(badge().text()).toContain('resuming in 8s')
+      vi.advanceTimersByTime(3000)
+      await settle(wrapper)
+      expect(badge().text()).toContain('resuming in 5s')
+      vi.advanceTimersByTime(5000)
+      await settle(wrapper)
+      expect(badge().exists()).toBe(false)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('greys a zero count', async () => {

@@ -197,7 +197,7 @@ mod tests {
 
     #[test]
     fn fair_shares_zero_pods_is_empty() {
-        assert!(fair_shares(10, 0).is_empty());
+        assert_eq!(fair_shares(10, 0), [] as [usize; 0]);
     }
 
     #[test]

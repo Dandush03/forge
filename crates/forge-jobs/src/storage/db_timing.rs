@@ -98,13 +98,11 @@ impl DbRecorder {
         let read = self
             .read_samples
             .lock()
-            .map(|mut g| std::mem::take(&mut *g))
-            .unwrap_or_default();
+            .map_or_default(|mut g| std::mem::take(&mut *g));
         let write = self
             .write_samples
             .lock()
-            .map(|mut g| std::mem::take(&mut *g))
-            .unwrap_or_default();
+            .map_or_default(|mut g| std::mem::take(&mut *g));
         let dropped = self.dropped_since_drain.swap(0, Ordering::Relaxed);
         DrainedSamples {
             read,

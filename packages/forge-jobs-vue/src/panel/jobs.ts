@@ -251,3 +251,35 @@ export function readHistory(entries: readonly unknown[]): HistoryEntry[] {
     }
   })
 }
+
+/**
+ * The queues a status-wide action would touch, for its confirmation: each queue
+ * with rows in `status`, and how many — `alpha (3), beta (1)`. "every queue" when
+ * the overview has no count to show (it lags the table by a poll).
+ */
+export function affectedQueues(
+  queues: readonly { name: string; counts: Record<string, number> }[],
+  status: string,
+): string {
+  const hit = queues
+    .filter((q) => (q.counts[status] ?? 0) > 0)
+    .map((q) => `${q.name} (${q.counts[status]})`)
+  return hit.length === 0 ? 'every queue' : hit.join(', ')
+}
+
+/**
+ * The confirmation for a Retries / Dead bulk action. Scoped to `queue`, or — when
+ * `queue` is `''` — listing every queue it reaches, because "all" on this tab used
+ * to mean every queue on the server without saying so.
+ */
+export function failedBulkPrompt(
+  action: 'retry' | 'purge',
+  status: string,
+  queue: string,
+  affected: string,
+): string {
+  const where = queue === '' ? `in: ${affected}` : `in \`${queue}\``
+  return action === 'retry'
+    ? `Retry every \`${status}\` job ${where}?`
+    : `Delete every \`${status}\` job ${where}?\n\nThis cannot be undone.`
+}

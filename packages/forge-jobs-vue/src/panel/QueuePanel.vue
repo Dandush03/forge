@@ -17,8 +17,10 @@
  * Mount it under {@link provideQueuePanel}, and import `@dandush03/jobs-vue/panel.css`
  * once at the app root.
  */
-import { computed, provide, ref } from 'vue'
+import { computed, provide, ref, shallowRef } from 'vue'
 
+import type { CapabilitiesDto } from '../api/generated'
+import { PANEL_STATE } from './access'
 import ConfirmModal from './ConfirmModal.vue'
 import { POLL_INTERVAL, REFRESH_TICK, useQueueClient } from './context'
 import CronTab from './CronTab.vue'
@@ -92,7 +94,7 @@ const ownSelection = ref<string | null>(null)
 const selected = computed(() => props.selected ?? ownSelection.value)
 
 /**
- * True while a card input is focused.
+ * True while a card field the operator types into is focused.
  *
  * Applying fresh rows rebuilds the cards and resets every input, so a two-second
  * tick would wipe a value the operator is halfway through typing. The counts freeze
@@ -100,8 +102,34 @@ const selected = computed(() => props.selected ?? ownSelection.value)
  */
 const editing = ref(false)
 
+/**
+ * Buttons and checkboxes hold no half-typed value, and a click leaves them focused.
+ * Freezing on one would leave Pause reading "Pause" after it worked, so the next
+ * click would pause the queue again instead of resuming it.
+ */
+function focused(event: FocusEvent): void {
+  editing.value = (event.target as Element).matches('input:not([type=checkbox]), select, textarea')
+}
+
 const { data, error, refresh } = usePoll(() => client.queueOverview(), { paused: editing })
 const queues = computed(() => data.value ?? [])
+
+/**
+ * What this server lets the panel do. Fetched once: a server does not change its
+ * mounted routes while it runs. `null` until it answers, and the panel stays
+ * read-only until then — see {@link PANEL_STATE}.
+ */
+const capabilities = shallowRef<CapabilitiesDto | null>(null)
+const capabilitiesError = ref<string | null>(null)
+client.capabilities().then(
+  (caps) => (capabilities.value = caps),
+  (cause: unknown) =>
+    (capabilitiesError.value = `Could not load the server's capabilities: ${cause instanceof Error ? cause.message : String(cause)}`),
+)
+provide(PANEL_STATE, { capabilities, queues })
+// The panel derives its own view rather than injecting: `inject` reads the parent's provides.
+const readOnly = computed(() => capabilities.value?.read_only ?? true)
+const payloadsHidden = computed(() => (capabilities.value?.payloads ?? 'hidden') !== 'full')
 
 const demoError = ref<string | null>(null)
 
@@ -162,7 +190,12 @@ async function enqueueDemo(): Promise<void> {
             </option>
           </select>
         </label>
+        <span v-if="readOnly || payloadsHidden" class="queue-panel-modes">
+          <span v-if="readOnly" class="queue-panel-mode">read-only</span>
+          <span v-if="payloadsHidden" class="queue-panel-mode">payloads hidden</span>
+        </span>
         <button
+          v-if="!readOnly"
           class="queue-demo-btn"
           type="button"
           title="Enqueue a no-op demo job onto the `default` queue"
@@ -175,6 +208,7 @@ async function enqueueDemo(): Promise<void> {
 
     <div v-if="error" class="queue-panel-err">Could not load queue overview: {{ error }}</div>
     <div v-if="demoError" class="queue-panel-err">{{ demoError }}</div>
+    <div v-if="capabilitiesError" class="queue-panel-err">{{ capabilitiesError }}</div>
 
     <nav class="queue-tabs">
       <button
@@ -208,7 +242,7 @@ async function enqueueDemo(): Promise<void> {
       <div
         v-else-if="tab === 'Queues'"
         class="queue-cards"
-        @focusin="editing = true"
+        @focusin="focused"
         @focusout="editing = false"
       >
         <div v-if="queues.length === 0" class="queue-empty">

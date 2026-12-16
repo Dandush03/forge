@@ -33,9 +33,9 @@ use serde::de::DeserializeOwned;
 use serde_json::json;
 
 use crate::ipc::{
-    CleanupReport, CronSchedule, DbHealthHostSeries, IpcError, JobInspect, JobRow, JobsEnqueueReq,
-    JobsFilter, JobsPage, MetricSeriesBucket, QueueIpc, QueueOverview, QueueProcess,
-    ResourceHostSeries, TimelineBucket, WorkersOverview,
+    Capabilities, CleanupReport, CronSchedule, DbHealthHostSeries, IpcError, JobInspect, JobRow,
+    JobsEnqueueReq, JobsFilter, JobsPage, MetricSeriesBucket, QueueIpc, QueueOverview,
+    QueueProcess, ResourceHostSeries, TimelineBucket, WorkersOverview,
 };
 
 /// Reads the current bearer token (e.g. from `localStorage`) fresh on
@@ -184,6 +184,20 @@ fn window_query(
 #[async_trait(?Send)]
 impl QueueIpc for HttpQueueIpc {
     // ── reads ──
+    /// `GET /capabilities`. A server older than the route answers `404`,
+    /// and it offers full access, so that is what a 404 means here.
+    async fn capabilities(&self) -> Result<Capabilities, IpcError> {
+        let mut req = Request::get(&self.url("/capabilities"));
+        if let Some(tok) = self.bearer() {
+            req = req.header("Authorization", &format!("Bearer {tok}"));
+        }
+        let resp = req.send().await.map_err(net_err)?;
+        if resp.status() == 404 {
+            return Ok(Capabilities::default());
+        }
+        decode(resp).await
+    }
+
     async fn queue_overview(&self) -> Result<Vec<QueueOverview>, IpcError> {
         self.get("/queue/overview", &[]).await
     }
@@ -192,9 +206,8 @@ impl QueueIpc for HttpQueueIpc {
         &self,
         queue_name: Option<&str>,
     ) -> Result<Vec<QueueProcess>, IpcError> {
-        let q: Vec<(&str, String)> = queue_name
-            .map(|n| vec![("queue_name", n.to_owned())])
-            .unwrap_or_default();
+        let q: Vec<(&str, String)> =
+            queue_name.map_or_default(|n| vec![("queue_name", n.to_owned())]);
         self.get("/queue/processes", &q).await
     }
 
@@ -266,9 +279,8 @@ impl QueueIpc for HttpQueueIpc {
     }
 
     async fn jobs_kinds(&self, queue_name: Option<&str>) -> Result<Vec<String>, IpcError> {
-        let q: Vec<(&str, String)> = queue_name
-            .map(|n| vec![("queue_name", n.to_owned())])
-            .unwrap_or_default();
+        let q: Vec<(&str, String)> =
+            queue_name.map_or_default(|n| vec![("queue_name", n.to_owned())]);
         self.get("/jobs/kinds", &q).await
     }
 
@@ -338,9 +350,8 @@ impl QueueIpc for HttpQueueIpc {
     }
 
     async fn jobs_scheduled(&self, queue_name: Option<&str>) -> Result<Vec<JobRow>, IpcError> {
-        let q: Vec<(&str, String)> = queue_name
-            .map(|n| vec![("queue_name", n.to_owned())])
-            .unwrap_or_default();
+        let q: Vec<(&str, String)> =
+            queue_name.map_or_default(|n| vec![("queue_name", n.to_owned())]);
         self.get("/jobs/scheduled", &q).await
     }
 
@@ -359,6 +370,18 @@ impl QueueIpc for HttpQueueIpc {
     async fn jobs_retry_all_by_status(&self, status: &str) -> Result<u64, IpcError> {
         self.post("/jobs/retry-all-by-status", &json!({ "status": status }))
             .await
+    }
+
+    async fn jobs_retry_all_by_status_in(
+        &self,
+        status: &str,
+        queue_name: Option<&str>,
+    ) -> Result<u64, IpcError> {
+        self.post(
+            "/jobs/retry-all-by-status",
+            &json!({ "status": status, "queue_name": queue_name }),
+        )
+        .await
     }
 
     async fn jobs_delete(&self, ids: &[String]) -> Result<u64, IpcError> {

@@ -14,6 +14,7 @@ import { defineComponent, h, provide, ref } from 'vue'
 
 import type { QueueClient } from '../src/api/client'
 import type {
+  CapabilitiesDto,
   CronScheduleDto,
   JobRowDto,
   QueueOverviewDto,
@@ -21,6 +22,7 @@ import type {
   TimelineBucket,
   WorkerDto,
 } from '../src/api/generated'
+import { PANEL_STATE } from '../src/panel/access'
 import type { Confirmer } from '../src/panel/context'
 import { CONFIRMER, POLL_INTERVAL, QUEUE_CLIENT, REFRESH_TICK, createConfirmer } from '../src/panel/context'
 
@@ -32,6 +34,13 @@ export function stubClient(over: Partial<Record<keyof QueueClient, unknown>> = {
   const base: Record<string, unknown> = {
     health: 'ok',
     storageInfo: { backend: 'sqlite' },
+    capabilities: {
+      read_only: false,
+      payloads: 'full',
+      payload_hidden_queues: [],
+      policies_known: false,
+      config_owner: null,
+    },
     queueOverview: [],
     processes: [],
     workers: { workers: [], unassigned_queues: [] },
@@ -72,6 +81,24 @@ export function stubClient(over: Partial<Record<keyof QueueClient, unknown>> = {
   return client as unknown as StubClient
 }
 
+/** Full access, as an old server's 404 resolves to. */
+export const FULL: CapabilitiesDto = {
+  read_only: false,
+  payloads: 'full',
+  payload_hidden_queues: [],
+  policies_known: false,
+  config_owner: null,
+}
+
+/** What a `forge-relay` management mount reports. */
+export const RELAY: CapabilitiesDto = {
+  read_only: true,
+  payloads: 'hidden',
+  payload_hidden_queues: [],
+  policies_known: true,
+  config_owner: 'forge-relay',
+}
+
 /** What {@link mountPanel} hands back. */
 export interface Mounted {
   wrapper: VueWrapper
@@ -91,6 +118,7 @@ export function mountPanel(
   component: Component,
   props: Record<string, unknown> = {},
   client: StubClient = stubClient(),
+  state?: { capabilities?: CapabilitiesDto | null; queues?: QueueOverviewDto[] },
 ): Mounted {
   const confirmer = createConfirmer()
   const tick = ref(0)
@@ -103,6 +131,12 @@ export function mountPanel(
         // in a test is a race waiting to be reported as a flake.
         provide(POLL_INTERVAL, ref(0))
         provide(REFRESH_TICK, tick)
+        if (state !== undefined) {
+          provide(PANEL_STATE, {
+            capabilities: ref(state.capabilities === undefined ? FULL : state.capabilities),
+            queues: ref(state.queues ?? []),
+          })
+        }
         return () => h(component, props)
       },
     }),
@@ -170,6 +204,8 @@ export function queueRow(over: Partial<QueueOverviewDto> = {}): QueueOverviewDto
     backoff_max_seconds: 3600,
     throttled_until: null,
     oldest_pending_age_seconds: 0,
+    policy: { delete_on_success: false, never_dead: false },
+    delivered_last_hour: null,
     ...over,
   }
 }
@@ -190,6 +226,7 @@ export function cronRow(over: Partial<CronScheduleDto> = {}): CronScheduleDto {
     last_error: null,
     created_at: '2026-08-01T00:00:00Z',
     updated_at: '2026-08-01T00:00:00Z',
+    payload_redacted: false,
     ...over,
   }
 }
@@ -224,6 +261,7 @@ export function timelineBucket(over: Partial<TimelineBucket> = {}): TimelineBuck
     total_p50_ms: 0,
     total_p95_ms: 0,
     total_p99_ms: 0,
+    aggregate_minute_resolution: false,
     ...over,
   }
 }

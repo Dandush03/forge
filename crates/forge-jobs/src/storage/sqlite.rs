@@ -39,6 +39,7 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePo
 use super::db_timing::DbRecorder;
 use super::error::{Result, StorageError};
 use super::event_buffer::EventBuffer;
+use super::policy::QueuePolicies;
 
 /// Single-connection write pool — see the `finish` doc comment for why
 /// `SQLite` caps writers at 1.
@@ -63,7 +64,7 @@ pub struct SqliteStorage {
     /// lets these run without ever blocking on the writer.
     read_pool: SqlitePool,
     notify: Arc<notify::NotifyHub>,
-    /// Process-wide monotonic ULID generator. `ulid::Ulid::new()`
+    /// Process-wide monotonic ULID generator. `ulid::Ulid::generate()`
     /// alone isn't FIFO-safe — back-to-back ULIDs minted in the same
     /// millisecond have *random* tails, so `id ASC` can disagree
     /// with insertion order at sub-ms resolution. The `Generator`
@@ -82,6 +83,10 @@ pub struct SqliteStorage {
     /// `Arc` so every clone of this storage (one per background loop)
     /// shares the buffer the workers push into.
     pub(super) events: Arc<EventBuffer>,
+    /// Per-queue lifecycle policies registered in this process (see
+    /// [`crate::QueuePolicy`]). Shared with `events`, which skips the
+    /// timeline rows of delete-on-success queues.
+    pub(super) policies: Arc<QueuePolicies>,
     /// Path the on-disk database was opened from, used by the
     /// DB-health snapshot to stat the `-wal` sidecar. `None` for
     /// in-memory storages (tests) — they have no file to stat.
@@ -162,13 +167,15 @@ impl SqliteStorage {
                 message: e.to_string(),
             })?;
 
+        let policies = Arc::new(QueuePolicies::default());
         Ok(Self {
             write_pool: pool.clone(),
             read_pool: pool,
             notify: Arc::new(notify::NotifyHub::default()),
             ulid_gen: Arc::new(tokio::sync::Mutex::new(ulid::Generator::new())),
             db_recorder: Arc::new(DbRecorder::default()),
-            events: Arc::new(EventBuffer::default()),
+            events: Arc::new(EventBuffer::new(policies.clone())),
+            policies,
             db_path: None,
         })
     }
@@ -209,25 +216,29 @@ impl SqliteStorage {
             .await
             .map_err(map_sqlx_err)?;
 
+        let policies = Arc::new(QueuePolicies::default());
         Ok(Self {
             write_pool,
             read_pool,
             notify: Arc::new(notify::NotifyHub::default()),
             ulid_gen: Arc::new(tokio::sync::Mutex::new(ulid::Generator::new())),
             db_recorder: Arc::new(DbRecorder::default()),
-            events: Arc::new(EventBuffer::default()),
+            events: Arc::new(EventBuffer::new(policies.clone())),
+            policies,
             db_path,
         })
     }
 
     /// Generate the next monotonic ULID for an enqueue. Locks the
     /// generator just long enough to mint one ULID — microseconds —
-    /// then drops. The fallback to `Ulid::new()` only fires if the
+    /// then drops. The fallback to `Ulid::generate()` only fires if the
     /// generator's random-tail budget overflows (you'd need >2^80
     /// ULIDs in one millisecond, which is not a thing).
     pub(crate) async fn next_ulid(&self) -> ulid::Ulid {
         let mut generator = self.ulid_gen.lock().await;
-        generator.generate().unwrap_or_else(|_| ulid::Ulid::new())
+        generator
+            .generate()
+            .unwrap_or_else(|_| ulid::Ulid::generate())
     }
 
     /// Single-writer pool. Backend-specific — *not* on the storage

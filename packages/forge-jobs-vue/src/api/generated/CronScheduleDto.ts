@@ -9,4 +9,8 @@ export type CronScheduleDto = { name: string, kind: string, payload: JsonValue, 
  * When set, each firing dedupes against it (skip-if-in-flight). The
  * panel surfaces this as a checkbox; the key is the schedule name.
  */
-dedupe_key: string | null, last_fired_at: string | null, next_fire_at: string | null, last_error: string | null, created_at: string, updated_at: string, };
+dedupe_key: string | null, last_fired_at: string | null, next_fire_at: string | null, last_error: string | null, created_at: string, updated_at: string, 
+/**
+ * The server withheld the payload (`payload` is `null`).
+ */
+payload_redacted: boolean, };

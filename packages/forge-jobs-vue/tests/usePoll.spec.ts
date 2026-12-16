@@ -195,6 +195,20 @@ describe('usePoll', () => {
     expect(poll.data.value, 'the stale answer must not win').toBe('newer')
   })
 
+  it('drops a slow failure a newer answer has overtaken', async () => {
+    let rejectSlow: (cause: Error) => void = () => {}
+    const fetcher = vi
+      .fn()
+      .mockImplementationOnce(() => new Promise<string>((_, reject) => (rejectSlow = reject)))
+      .mockResolvedValue('newer')
+    const { poll } = harness(fetcher, { intervalMs: 1000 })
+    await vi.advanceTimersByTimeAsync(1000)
+    rejectSlow(new Error('stale'))
+    await settle()
+    expect(poll.error.value, 'the stale failure must not show').toBeNull()
+    expect(poll.data.value).toBe('newer')
+  })
+
   it('refreshes on demand', async () => {
     const fetcher = vi.fn().mockResolvedValue(1)
     const { poll } = harness(fetcher, { intervalMs: 0 })

@@ -1561,3 +1561,254 @@ async fn claim_next_clears_stale_cancel_flag_from_previous_attempt() {
         "claim_next must clear cancel_requested_at from previous attempts"
     );
 }
+
+#[tokio::test]
+async fn batched_claim_heartbeat_and_delete_default_to_the_single_row_calls() {
+    let s = fresh().await;
+    let mut ids = Vec::new();
+    for n in 0..4 {
+        let req = EnqueueRequest::new("k", json!({ "n": n })).on_queue("gh");
+        ids.push(s.enqueue(req).await.unwrap().id().clone());
+    }
+    let held = s.claim_batch("gh", "w-0", 3).await.unwrap();
+    assert_eq!(
+        held.iter().map(|j| j.id.clone()).collect::<Vec<_>>(),
+        ids[..3]
+    );
+    assert!(held.iter().all(|j| j.attempts == 1
+        && j.status == JobStatus::InProgress
+        && j.process_id.as_deref() == Some("w-0")));
+    let statuses = s
+        .heartbeat_jobs(&[ids[0].clone(), ids[3].clone()], "w-0")
+        .await
+        .unwrap();
+    assert_eq!(statuses, [HeartbeatStatus::Active, HeartbeatStatus::Lost]);
+
+    s.finalize_delete_batch(&ids[..3], "w-9").await.unwrap();
+    assert!(s.get_job(&ids[0]).await.unwrap().is_some(), "owner-guarded");
+    s.finalize_delete_batch(&ids[..3], "w-0").await.unwrap();
+    for id in &ids[..3] {
+        assert!(s.get_job(id).await.unwrap().is_none());
+    }
+    assert_eq!(s.claim_batch("gh", "w-1", 10).await.unwrap().len(), 1);
+}
+
+// ── Aggregate metrics of delete-on-success queues ─────────────────────
+
+#[allow(
+    clippy::float_cmp,
+    clippy::cast_precision_loss,
+    reason = "the compared f64 values are exact small integers"
+)]
+mod aggregate {
+    use super::*;
+
+    /// Wait (at most ~6 s) until a minute boundary is not about to fall in the
+    /// middle of the next few operations, so "one minute's contribution" holds.
+    async fn away_from_minute_edge() {
+        for _ in 0..12 {
+            if Utc::now().timestamp().rem_euclid(60) < 55 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+
+    /// Enqueue, claim and delete-on-success `n` jobs on `queue`.
+    async fn deliver_n(s: &SqliteStorage, queue: &'static str, n: usize) {
+        for _ in 0..n {
+            let id = s
+                .enqueue(EnqueueRequest::new("k", json!({ "secret": "x" })).on_queue(queue))
+                .await
+                .unwrap()
+                .id()
+                .clone();
+            let claimed = s.claim_next(queue, "w-0").await.unwrap().expect("claim");
+            assert_eq!(claimed.id, id);
+            s.finalize(&id, Some("w-0"), FinalizeOutcome::DoneAndDelete)
+                .await
+                .unwrap();
+        }
+    }
+
+    async fn agg_rows(s: &SqliteStorage, queue: &str) -> Vec<forge_jobs::MetricBucket> {
+        let now = Utc::now();
+        s.metric_buckets(
+            Some(queue),
+            forge_jobs::metric::AGGREGATE,
+            now - chrono::Duration::hours(1),
+            now + chrono::Duration::hours(1),
+        )
+        .await
+        .unwrap()
+    }
+
+    fn total(rows: &[forge_jobs::MetricBucket], name: &str) -> i64 {
+        rows.iter()
+            .filter(|r| r.metric == name)
+            .map(|r| r.count)
+            .sum()
+    }
+
+    fn latency_row(
+        metric: &str,
+        at: chrono::DateTime<Utc>,
+        count: i64,
+        p50: f64,
+        p99: f64,
+    ) -> forge_jobs::MetricBucket {
+        forge_jobs::MetricBucket {
+            queue: "relay".into(),
+            metric: metric.into(),
+            bucket_start: at,
+            count,
+            sum: p50 * 2.0,
+            p50: Some(p50),
+            p95: Some(p99),
+            p99: Some(p99),
+            max: p99,
+        }
+    }
+
+    #[tokio::test]
+    async fn add_metric_buckets_merges_instead_of_overwriting() {
+        use forge_jobs::metric;
+        let s = fresh().await;
+        let at =
+            chrono::DateTime::from_timestamp(Utc::now().timestamp() / 60 * 60 - 300, 0).unwrap();
+        let count = |n: i64| forge_jobs::MetricBucket {
+            queue: "relay".into(),
+            metric: metric::AGG_COMPLETED.into(),
+            bucket_start: at,
+            count: n,
+            sum: n as f64,
+            p50: None,
+            p95: None,
+            p99: None,
+            max: n as f64,
+        };
+        s.add_metric_buckets(&[
+            count(3),
+            latency_row(metric::AGG_TOTAL_MS, at, 5, 100.0, 200.0),
+        ])
+        .await
+        .unwrap();
+        // A second process's contribution, with a repeated key in one call.
+        s.add_metric_buckets(&[
+            count(2),
+            count(1),
+            latency_row(metric::AGG_TOTAL_MS, at, 15, 200.0, 150.0),
+        ])
+        .await
+        .unwrap();
+        let rows = agg_rows(&s, "relay").await;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(total(&rows, metric::AGG_COMPLETED), 6, "3 + 2 + 1");
+        let lat = rows
+            .iter()
+            .find(|r| r.metric == metric::AGG_TOTAL_MS)
+            .unwrap();
+        assert_eq!(lat.count, 20);
+        assert_eq!(lat.p50, Some(175.0), "count-weighted p50");
+        assert_eq!(lat.p99, Some(200.0), "worst p99");
+        assert_eq!(lat.max, 200.0, "greatest max");
+        assert_eq!(lat.sum, 600.0, "sums add");
+    }
+
+    #[tokio::test]
+    async fn delete_on_success_records_counts_and_thresholded_latency() {
+        use forge_jobs::{AGGREGATE_LATENCY_MIN_SAMPLES, QueuePolicy, Storage, metric};
+        let s = fresh().await;
+        let below = usize::try_from(AGGREGATE_LATENCY_MIN_SAMPLES - 1).unwrap();
+        let at = usize::try_from(AGGREGATE_LATENCY_MIN_SAMPLES).unwrap();
+        for q in ["r4", "r5"] {
+            s.set_queue_policy(q, QueuePolicy::new().delete_on_success().never_dead())
+                .unwrap();
+        }
+        away_from_minute_edge().await;
+        deliver_n(&s, "r4", below).await;
+        deliver_n(&s, "r5", at).await;
+        s.flush_event_buffer().await.unwrap();
+        let storage = Storage::from_one(s.clone());
+        // The final flush writes the open minute too.
+        forge_jobs::flush_aggregate_metrics(&storage, true)
+            .await
+            .unwrap();
+
+        let r4 = agg_rows(&s, "r4").await;
+        assert_eq!(total(&r4, metric::AGG_ENQUEUED), 4);
+        assert_eq!(total(&r4, metric::AGG_COMPLETED), 4);
+        assert!(
+            r4.iter()
+                .all(|r| r.metric != metric::AGG_PROC_MS && r.metric != metric::AGG_TOTAL_MS),
+            "four deliveries: counts only, no latency rows"
+        );
+        let r5 = agg_rows(&s, "r5").await;
+        assert_eq!(total(&r5, metric::AGG_COMPLETED), 5);
+        assert_eq!(
+            total(&r5, metric::AGG_PROC_MS),
+            5,
+            "five deliveries: latency"
+        );
+        assert_eq!(total(&r5, metric::AGG_TOTAL_MS), 5);
+        assert!(
+            r5.iter()
+                .filter(|r| r.metric == metric::AGG_TOTAL_MS)
+                .all(|r| r.p50.is_some() && r.p99.is_some())
+        );
+        // No per-job trace: no rows, no events.
+        assert_eq!(s.count_by_status("r5").await.unwrap().done, 0);
+        let now = Utc::now();
+        let events = s
+            .list_for_timeline(
+                now - chrono::Duration::hours(1),
+                now + chrono::Duration::hours(1),
+            )
+            .await
+            .unwrap();
+        assert!(events.is_empty(), "no queue_event rows for policy queues");
+    }
+
+    #[tokio::test]
+    async fn default_queues_get_no_aggregate_rows() {
+        use forge_jobs::{Storage, metric, metrics_roll_once};
+        let s = fresh().await;
+        s.ensure_queue("gh", 1).await.unwrap();
+        let id = s
+            .enqueue(EnqueueRequest::new("k", json!({})).on_queue("gh"))
+            .await
+            .unwrap()
+            .id()
+            .clone();
+        let _ = s.claim_next("gh", "w-0").await.unwrap().unwrap();
+        s.finalize(&id, Some("w-0"), FinalizeOutcome::Done)
+            .await
+            .unwrap();
+        s.flush_event_buffer().await.unwrap();
+        let storage = Storage::from_one(s.clone());
+        assert_eq!(
+            forge_jobs::flush_aggregate_metrics(&storage, true)
+                .await
+                .unwrap(),
+            0,
+            "a default queue accumulates nothing"
+        );
+        metrics_roll_once(&storage, Utc::now() + chrono::Duration::minutes(2))
+            .await
+            .unwrap();
+        assert!(agg_rows(&s, "gh").await.is_empty());
+        let now = Utc::now();
+        let rolled = s
+            .metric_buckets(
+                Some("gh"),
+                &[metric::COMPLETED, metric::ENQUEUED, metric::PROC_MS],
+                now - chrono::Duration::hours(1),
+                now + chrono::Duration::hours(1),
+            )
+            .await
+            .unwrap();
+        assert_eq!(total(&rolled, metric::COMPLETED), 1, "the roller as before");
+        assert_eq!(total(&rolled, metric::ENQUEUED), 1);
+        assert_eq!(total(&rolled, metric::PROC_MS), 1);
+    }
+}

@@ -34,11 +34,12 @@ use leptos::leptos_dom::helpers::set_interval_with_handle;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 
+use crate::access::PanelAccess;
 use crate::cron::CronTab;
 use crate::db_health::DbHealthPanel;
 use crate::failed::{FailedMode, FailedPanel};
 use crate::inspector::Inspector;
-use crate::ipc::{IpcCtx, QueueOverview, StatusCounts};
+use crate::ipc::{Capabilities, IpcCtx, QueueOverview, StatusCounts};
 use crate::job_table::JobTable;
 use crate::overview::QueueCard;
 use crate::per_queue::PerQueueMetrics;
@@ -126,10 +127,10 @@ pub fn QueueRoot(
 ) -> impl IntoView {
     let queues = RwSignal::new(Vec::<QueueOverview>::new());
     let load_err = RwSignal::new(Option::<String>::None);
-    // True while a card input/select is focused. The poll skips
-    // applying fresh rows during edits so a 2s tick doesn't rebuild the
-    // cards and wipe a value the operator is half-way through typing.
-    let editing = RwSignal::new(false);
+    // Set while something in a card is focused. The poll skips applying
+    // fresh rows during edits so a 2s tick doesn't rebuild the cards and
+    // wipe a value the operator is half-way through typing.
+    let editing = RwSignal::new(Option::<CardFocus>::None);
     let tab = RwSignal::new(Tab::Overview);
     let poll_ms = RwSignal::new(DEFAULT_POLL_INTERVAL_MS);
     let refresh_tick = RwSignal::new(0_u32);
@@ -147,6 +148,25 @@ pub fn QueueRoot(
     // panic every poll tick.
     let ipc = expect_context::<IpcCtx>();
 
+    // What this server lets the panel do. Fetched once: a server does not
+    // change its mounted routes while it runs. `None` until it answers, and
+    // the panel stays read-only until then — see `PanelAccess`.
+    let caps = RwSignal::new(Option::<Capabilities>::None);
+    let caps_err = RwSignal::new(Option::<String>::None);
+    let access = PanelAccess { caps, queues };
+    provide_context(access);
+    {
+        let ipc = ipc.clone();
+        spawn_local(async move {
+            match ipc.capabilities().await {
+                Ok(c) => caps.set(Some(c)),
+                Err(e) => caps_err.set(Some(format!(
+                    "Could not load the server's capabilities: {e}"
+                ))),
+            }
+        });
+    }
+
     let refresh = {
         let ipc = ipc.clone();
         move || {
@@ -158,7 +178,7 @@ pub fn QueueRoot(
                         // applying fresh rows rebuilds the cards and
                         // resets every `prop:value`. Counts freeze for
                         // the brief edit window, then catch up on blur.
-                        if !editing.get_untracked() {
+                        if editing.get_untracked().is_none() {
                             queues.set(rows);
                         }
                         load_err.set(None);
@@ -249,6 +269,11 @@ pub fn QueueRoot(
     // up here after the FailedPanel's own 5 s timer fires.
     let on_change = Callback::new(move |()| {
         refresh_tick.update(|n| *n = n.wrapping_add(1));
+        // A clicked button stays focused. Left frozen, Pause would still read
+        // "Pause" after it worked, and the next click would pause again.
+        if editing.get_untracked() == Some(CardFocus::Control) {
+            editing.set(None);
+        }
         refresh();
     });
 
@@ -286,18 +311,33 @@ pub fn QueueRoot(
                             }).collect_view() }
                         </select>
                     </label>
-                    <button
-                        class="queue-demo-btn"
-                        title="Enqueue a no-op demo job onto the `default` queue"
-                        on:click=on_enqueue_demo
-                    >
-                        "Enqueue demo job"
-                    </button>
+                    <Show when=move || access.read_only() || access.payloads_hidden()>
+                        <span class="queue-panel-modes">
+                            <Show when=move || access.read_only()>
+                                <span class="queue-panel-mode">"read-only"</span>
+                            </Show>
+                            <Show when=move || access.payloads_hidden()>
+                                <span class="queue-panel-mode">"payloads hidden"</span>
+                            </Show>
+                        </span>
+                    </Show>
+                    <Show when=move || !access.read_only()>
+                        <button
+                            class="queue-demo-btn"
+                            title="Enqueue a no-op demo job onto the `default` queue"
+                            on:click=on_enqueue_demo.clone()
+                        >
+                            "Enqueue demo job"
+                        </button>
+                    </Show>
                 </div>
             </header>
 
             { move || load_err.get().map(|e| view! {
                 <div class="queue-panel-err">{ "Could not load queue overview: " }{ e }</div>
+            }) }
+            { move || caps_err.get().map(|e| view! {
+                <div class="queue-panel-err">{ e }</div>
             }) }
 
             <nav class="queue-tabs">
@@ -326,7 +366,7 @@ pub fn QueueRoot(
                         <FailedPanel mode=FailedMode::Dead on_inspect=on_inspect on_change=on_change />
                     }.into_any(),
                     Tab::Cron      => view! { <CronTab /> }.into_any(),
-                    Tab::Queues    => queues_tab(queues, editing, on_change).into_any(),
+                    Tab::Queues    => queues_tab(queues, access, editing, on_change).into_any(),
                     Tab::Workers   => view! { <WorkersTab /> }.into_any(),
                 }}
             </div>
@@ -419,9 +459,28 @@ fn live_procs_view(queues: &[QueueOverview]) -> impl IntoView + use<> {
     .into_any()
 }
 
+/// What holds the focus inside the queue cards.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CardFocus {
+    /// A field that may hold a half-typed value.
+    Field,
+    /// A button or a checkbox: nothing to lose once its change is saved.
+    Control,
+}
+
+impl CardFocus {
+    fn of(ev: &leptos::ev::FocusEvent) -> Self {
+        let is_field = event_target::<leptos::web_sys::Element>(ev)
+            .matches("input:not([type=checkbox]), select, textarea")
+            .unwrap_or(true);
+        if is_field { Self::Field } else { Self::Control }
+    }
+}
+
 fn queues_tab(
     queues: RwSignal<Vec<QueueOverview>>,
-    editing: RwSignal<bool>,
+    access: PanelAccess,
+    editing: RwSignal<Option<CardFocus>>,
     on_change: Callback<()>,
 ) -> impl IntoView {
     // Rebuild cards from scratch on every refresh — Leptos's <For
@@ -437,11 +496,14 @@ fn queues_tab(
     view! {
         <div
             class="queue-cards"
-            on:focusin=move |_| editing.set(true)
-            on:focusout=move |_| editing.set(false)
+            on:focusin=move |ev| editing.set(Some(CardFocus::of(&ev)))
+            on:focusout=move |_| editing.set(None)
         >
             { move || {
                 let rows = queues.get();
+                // Rebuild when the capabilities land too: a card reads them
+                // once, at construction.
+                access.caps.track();
                 if rows.is_empty() {
                     return view! {
                         <div class="queue-empty">

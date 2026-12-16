@@ -164,6 +164,8 @@ pub fn Timeline() -> impl IntoView {
         })
     });
     let bucket_size_label = Memo::new(move |_| fmt_bucket_size(displayed_bucket_secs.get()));
+    let minute_resolution =
+        Memo::new(move |_| buckets.with(|bs| bs.iter().any(|b| b.aggregate_minute_resolution)));
 
     let active_preset_idx = Memo::new(move |_| match spec.get() {
         ViewSpec::Preset(idx) => Some(idx),
@@ -281,6 +283,13 @@ pub fn Timeline() -> impl IntoView {
                         let bs = bucket_size_label.get();
                         format!("· {enq} enqueued · {retried} retried · {done} completed · {failed} failed · {bs}/bucket")
                     } }
+                    { move || minute_resolution.get().then(|| view! {
+                        " "
+                        <span
+                            class="queue-metrics-sub"
+                            title="Delete-on-success queues keep no per-job events: their counts and latency are per-minute totals, each shown in the bucket where its minute starts."
+                        >"· delete-on-success queues at 1-minute resolution"</span>
+                    }) }
                 </div>
                 <div class="queue-timeline-window">
                     { PRESETS.iter().enumerate().map(|(idx, p)| {

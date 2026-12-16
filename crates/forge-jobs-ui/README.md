@@ -97,6 +97,59 @@ Axum routes and the [`tauri-plugin-queue`](https://github.com/dandush03/tech-adm
 All wired to the `QueueIpc` trait — you implement once, every screen
 works.
 
+## What the server allows
+
+`QueueRoot` asks `QueueIpc::capabilities()` once at mount and adapts:
+
+- **`read_only`** — every mutating control is hidden, not disabled (the
+  server has not mounted those routes): inspector actions, the bulk bar,
+  Retry-all / Purge, the queue knobs, Cleanup now, Run now, the cron
+  controls and "Enqueue demo job". The header shows a `read-only` chip.
+- **`payloads`** — `Full`, `Hidden` or `Partial` (with
+  `payload_hidden_queues`). The inspector shows "Payload hidden by the
+  server.", and payload search is not offered where the server would
+  refuse it.
+- **`config_owner`** — a service that rewrites the queues' worker count and
+  backoff at its start: those are shown as text with "set by {owner} at
+  start". Pause stays editable, because it persists.
+
+Until the answer arrives the panel **fails closed** (read-only, payloads
+hidden). `capabilities()` is a default trait method returning full
+access, so an existing `QueueIpc` keeps the panel it had; `HttpQueueIpc`
+treats a `404` from a server that predates the route the same way.
+
+A queue's `policy` changes what its numbers mean: `delete_on_success`
+shows a "deletes on delivery" badge and no `done` count; `never_dead`
+shows "never dead", labels failed jobs "awaiting retry", shows attempts as
+`N` rather than `N/max`, and hides the retention inputs. The in-flight
+count is the larger of the busy worker rows and the `in_progress` count,
+so a batched worker is not under-counted.
+
+The Retries and Dead tabs have a queue scope: Retry-all and Purge act on
+the selected queue (`jobs_retry_all_by_status_in`), and across every queue
+they first confirm, listing the queues they reach.
+
+## Several regions
+
+`RegionSwitcher` renders a tab per region above the panel. Each region is
+its own server with its own `IpcCtx`; switching **remounts** the panel
+under the new one (components capture the IPC at mount):
+
+```rust,ignore
+use std::sync::Arc;
+use forge_jobs_ui::{HttpQueueIpc, QueueRegion, RegionSwitcher};
+
+let regions = vec![
+    QueueRegion::new("us-east", "us-east", Arc::new(HttpQueueIpc::new("/us/forge"))),
+    QueueRegion::new("eu-west", "eu-west", Arc::new(HttpQueueIpc::new("/eu/forge"))),
+];
+view! { <RegionSwitcher regions=regions /> }
+```
+
+Pass `selected` (an `RwSignal<String>` of region ids) to own or deep-link
+the choice. Cross-region totals belong to your metrics pipeline, not the
+panel.
+
 ## Companion crates
 
 - [`forge-jobs`](../forge-jobs/) — the queue itself. You'll need

@@ -10,7 +10,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import PerQueueCard from '../src/panel/PerQueueCard.vue'
 import TimelinePanel from '../src/panel/TimelinePanel.vue'
-import { sharedIndex } from '@dandush03/charts-vue'
+import { AreaChart, sharedIndex } from '@dandush03/charts-vue'
 import { mountPanel, settle, stubClient, timelineBucket } from './harness'
 
 const RECT = { left: 100, top: 50, width: 400, height: 200, right: 500, bottom: 250, x: 100, y: 50 }
@@ -63,6 +63,17 @@ describe('the timeline’s tooltips', () => {
     await settle(mounted.wrapper)
     return mounted
   }
+
+  it('notes when relay queues are shown at a minute resolution', async () => {
+    const plain = await timeline()
+    expect(plain.wrapper.find('.queue-timeline-totals').text()).not.toContain('1-minute')
+    const fine = await timeline({
+      timeline: [timelineBucket({ completed: 9, aggregate_minute_resolution: true })],
+    })
+    const note = fine.wrapper.find('.queue-timeline-totals .queue-metrics-sub')
+    expect(note.text()).toBe('· delete-on-success queues at 1-minute resolution')
+    expect(note.attributes('title')).toContain('per-minute totals')
+  })
 
   it('names the four counts on the throughput chart', async () => {
     const { wrapper } = await timeline()
@@ -148,6 +159,19 @@ describe('the timeline’s drag-to-zoom', () => {
       to: '2026-08-22T11:06:00.000Z',
       bucket_secs: 5,
     })
+  })
+
+  it('keeps the window when the drag names buckets a refresh has removed', async () => {
+    const { wrapper, client } = await timeline()
+    const asked = client.timeline.mock.calls.length
+    // The generic component's props do not survive `findComponent`'s types.
+    const { onZoom } = wrapper.findComponent(AreaChart).props() as {
+      onZoom: (from: number, to: number) => void
+    }
+    onZoom(50, 60)
+    await settle(wrapper)
+    expect(client.timeline.mock.calls).toHaveLength(asked)
+    expect(wrapper.findAll('.charts-period').some((b) => b.text() === 'Reset')).toBe(false)
   })
 
   it('offers a Reset once zoomed, and returns to the default preset', async () => {

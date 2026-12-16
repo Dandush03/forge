@@ -12,6 +12,17 @@ import type { QueueClient } from '../api/client'
 import { CONFIRMER, POLL_INTERVAL, QUEUE_CLIENT, REFRESH_TICK, createConfirmer } from './context'
 
 export { default as QueuePanel } from './QueuePanel.vue'
+export { default as RegionSwitcher } from './RegionSwitcher.vue'
+export type { QueueRegion } from './RegionSwitcher.vue'
+export {
+  DEFAULT_POLICY,
+  PANEL_STATE,
+  attemptsLabel,
+  payloadHidden,
+  policyBadges,
+  searchHidden,
+} from './access'
+export type { PanelState } from './access'
 export { TABS, isTabName, tabFromSlug, tabSlug } from './tabs'
 export type { TabName } from './tabs'
 export { QUEUE_CLIENT, CONFIRMER, POLL_INTERVAL, REFRESH_TICK, createConfirmer } from './context'

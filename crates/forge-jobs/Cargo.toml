@@ -1,9 +1,9 @@
 [package]
 name = "forge-jobs"
-version = "0.3.7"
+version = "0.4.0"
 authors = ["Daniel Laloush <dandush03@users.noreply.github.com>"]
 edition = "2024"
-rust-version = "1.92"
+rust-version = "1.100"
 description = "Sidekiq-style job queue with embedded SQLite and pluggable Postgres. Per-queue workers + cron + cluster-wide rate-limit budget + cancellation that survives across replicas."
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/dandush03/forge"
@@ -23,7 +23,7 @@ serde       = { workspace = true }
 serde_json  = { workspace = true }
 # 6-field cron expressions (sec min hour dom mon dow). Validated +
 # evaluated server-side via `cron::Schedule::from_str(...)`.
-cron        = "0.16"
+cron        = "0.17"
 # SQL queue backend. Tokio runtime; TLS is chosen by feature (matches
 # the rest of the workspace via the host's TLS install in main.rs).
 # `chrono` + `json` give us DateTime<Utc> and serde_json::Value column
@@ -33,12 +33,12 @@ cron        = "0.16"
 # `runtime-tokio + tls-rustls-ring`, so every consumer inherited ring whether or
 # not it wanted it — and one already on rustls/aws-lc-rs ended up with two crypto
 # backends linked into the same binary, because sqlx's TLS features are additive
-# across the dependency graph. `default` keeps ring, so nothing changes for an
-# existing consumer; a consumer on aws-lc-rs turns defaults off and picks.
-sqlx        = { version = "0.8", default-features = false, features = ["runtime-tokio", "chrono", "json", "migrate", "macros"] }
+# across the dependency graph. `default` is aws-lc-rs; a consumer on ring turns
+# defaults off and picks.
+sqlx        = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "chrono", "json", "migrate", "macros"] }
 # Stable, sortable per-process identifier minted at boot; used to name
 # worker processes (`{queue}-{slot}-{ulid}`) and group them by host.
-ulid        = "1"
+ulid        = "3"
 # TypeScript bindings for the wire types, generated rather than hand-copied.
 # Optional and off by default: `cargo test --features ts` writes them, and a
 # consumer that never asks pays nothing. It exists because the contract was
@@ -50,7 +50,7 @@ ts-rs       = { version = "12", optional = true, features = ["chrono-impl", "ser
 # (incl. per-process disk I/O); `disk` = mounted-volume space. No
 # network/component/user collectors, no rayon. Portable — avoids reading
 # /proc directly (CLAUDE.md §8).
-sysinfo     = { version = "0.39", default-features = false, features = ["system", "disk"] }
+sysinfo     = { version = "0.40", default-features = false, features = ["system", "disk"] }
 uuid        = { version = "1", features = ["serde"], optional = true }
 # Rails-style `database.toml` (adapter, host/port/credentials). Same
 # crate `tech-admin-secrets` already uses for `secrets.toml`.
@@ -61,9 +61,8 @@ toml        = "1"
 tracing-subscriber = { workspace = true }
 
 [features]
-# `tls-rustls-ring` by default so this is not a breaking change: it is exactly what
-# `runtime-tokio-rustls` gave every consumer before.
-default = ["sqlite", "tls-rustls-ring"]
+# aws-lc-rs is rustls's own default backend. Until 0.4 the default here was ring.
+default = ["sqlite", "tls-rustls-aws-lc-rs"]
 # The embedded backend. On by default — it is what the Tauri host pins, and what
 # every consumer had before this was a feature. Off, `libsqlite3-sys` leaves the
 # tree with it: that crate builds C, so a Postgres-only service stopped needing a
@@ -96,21 +95,21 @@ tempfile = { workspace = true }
 # Listed here so the deps land in one place; the tests themselves
 # are `#[cfg(feature = "postgres")]`-gated so the default build
 # doesn't run them.
-testcontainers = "0.23"
-testcontainers-modules = { version = "0.11", features = ["postgres"] }
+testcontainers = { version = "0.29", default-features = false, features = ["aws-lc-rs"] }
+testcontainers-modules = { version = "0.16", default-features = false, features = ["aws-lc-rs", "postgres"] }
 # The postgres integration tests' external-DB mode (TEST_DATABASE_URL): a
 # raw admin connection to CREATE/DROP a unique per-test database (so a
 # shared compose / CI Postgres gives the same isolation testcontainers
 # does per-container), and `ulid` to name those databases uniquely. Both
 # are already in the tree as normal deps; listing them here just makes
 # them visible to the test target.
-sqlx     = { version = "0.8", default-features = false, features = ["runtime-tokio-rustls", "postgres"] }
-ulid     = "1"
+sqlx     = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls-aws-lc-rs", "postgres"] }
+ulid     = "3"
 # Microbenchmarks for the storage hot path (benches/queue_ops.rs). Async
 # claim/enqueue/finalize are driven on a tokio runtime via the
 # `async_tokio` feature. Postgres-only, so the bench target is gated with
 # `required-features = ["postgres"]` below.
-criterion = { version = "0.5", features = ["async_tokio"] }
+criterion = { version = "0.8", features = ["async_tokio"] }
 
 # `loadgen` — Postgres load / soak harness (src/bin/loadgen.rs). Gated so
 # the default (SQLite-only) build doesn't try to compile the PG-specific

@@ -54,19 +54,23 @@ describe('FailedPanel', () => {
   })
 
   it('retries all, and says how many were skipped', async () => {
-    const { wrapper, client } = await failed({ jobs: ROW, retryAllByStatus: 0 })
+    const { wrapper, client, confirmer } = await failed({ jobs: ROW, retryAllByStatus: 0 })
     await wrapper.find('.queue-failed-retry-all').trigger('click')
+    // Across every queue it asks first.
+    expect(client.retryAllByStatus).not.toHaveBeenCalled()
+    confirmer.pending.value!.onConfirm()
     await settle(wrapper)
-    expect(client.retryAllByStatus).toHaveBeenCalledWith({ status: 'failed' })
+    expect(client.retryAllByStatus).toHaveBeenCalledWith({ status: 'failed', queue_name: null })
     expect(wrapper.find('.queue-panel-note').text()).toContain('skipped 1')
   })
 
   it('reports a retry-all that failed', async () => {
-    const { wrapper } = await failed({
+    const { wrapper, confirmer } = await failed({
       jobs: ROW,
       retryAllByStatus: () => Promise.reject(new Error('nope')),
     })
     await wrapper.find('.queue-failed-retry-all').trigger('click')
+    confirmer.pending.value!.onConfirm()
     await settle(wrapper)
     expect(wrapper.find('.queue-panel-err').text()).toContain('Retry all failed: nope')
   })

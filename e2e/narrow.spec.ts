@@ -8,8 +8,8 @@
  *
  * Wide tables are allowed to scroll inside their own section. The page body is not.
  */
-import { expect, test } from '@playwright/test'
-import type { Page } from '@playwright/test'
+import { expect, test } from './fixtures'
+import type { Page } from './fixtures'
 
 /**
  * Widths worth holding the line on.
