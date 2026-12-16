@@ -43,10 +43,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 # crates.io order: dependencies before dependents.
-CRATES="forge-charts forge-jobs forge-jobs-ui forge-jobs-api"
-# Published in the same run, after the crates above that they depend on, but on
-# their own version line: whatever their Cargo.toml says, never bumped here.
-OWN_VERSION_CRATES="forge-relay"
+CRATES="forge-charts forge-jobs forge-jobs-ui forge-jobs-api forge-relay"
 # npm order: charts-vue before jobs-vue, which depends on it.
 PUBLISHED_PKGS="packages/forge-charts-vue packages/forge-jobs-vue"
 # preview is private, but it carries the number so the workspace stays coherent.
@@ -287,19 +284,11 @@ for p in $ALL_PKGS; do
   [ "$v" = "$current" ] || mismatch=yes
 done
 
-for c in $OWN_VERSION_CRATES; do
-  v=$(crate_version "$c")
-  latest=$(crate_latest "$c")
-  note="own version, not bumped here"
-  if [ "$v" = "$latest" ]; then note="already published, own version"; else all_published=no; fi
-  printf '  %-24s %-9s %-9s %s\n' "$c" "$v" "${latest:--}" "$note"
-done
-
 say ""
 
 if [ "$mismatch" = yes ]; then
   say "  the tree does not agree on one version — the numbers above differ."
-  say "  those four crates and both packages take the number together, so that a"
+  say "  those five crates and both packages take the number together, so that a"
   say "  reader can tell which Leptos crate a Vue package is the counterpart of."
   [ -n "$target" ] || die "pass the version to release explicitly to settle it"
   say ""
@@ -346,11 +335,11 @@ if [ "$target" = "$current" ] && [ "$mismatch" = no ]; then
   fi
 else
   bump=yes
-  say "releasing $target — bumping $current -> $target across 4 crates and 3 packages"
+  say "releasing $target — bumping $current -> $target across 5 crates and 3 packages"
 fi
 
 # ── local checks (before anything irreversible) ──────────────────────
-# CI has no JavaScript jobs at all — it builds and tests the four crates and
+# CI has no JavaScript jobs at all — it builds and tests the five crates and
 # stops. The npm half of the release is only ever verified here, so this gate
 # runs before the commit, where a failure still costs nothing.
 if [ "$run_checks" = yes ]; then
@@ -452,37 +441,30 @@ fi
 
 # ── crates.io, in dependency order ───────────────────────────────────
 step "publish to crates.io"
-total=$(set -- $CRATES $OWN_VERSION_CRATES; echo $#)
-say "  dependency order: $(echo $CRATES $OWN_VERSION_CRATES | sed 's/ / -> /g')"
+total=$(set -- $CRATES; echo $#)
+say "  dependency order: $(echo $CRATES | sed 's/ / -> /g')"
 say ""
-release_version() {
-  case " $OWN_VERSION_CRATES " in
-    *" $1 "*) crate_version "$1" ;;
-    *)        echo "$target" ;;
-  esac
-}
 n=0
 dry_crates=""
-for c in $CRATES $OWN_VERSION_CRATES; do
+for c in $CRATES; do
   n=$((n + 1))
-  cv=$(release_version "$c")
-  if crate_published "$c" "$cv"; then
-    say "[$n/$total] $c $cv is already on crates.io — skipping"
+  if crate_published "$c" "$target"; then
+    say "[$n/$total] $c $target is already on crates.io — skipping"
     continue
   fi
   if [ "$dry_run" = yes ]; then
     # --allow-dirty lives in this branch and only this branch: a dry run is
     # holding the version bump uncommitted on purpose (CI's `cargo package`
     # smoke test does the same). A real publish must refuse a dirty tree.
-    say "[$n/$total] $c $cv — dry run"
+    say "[$n/$total] $c $target — dry run"
     dry_crates="$dry_crates -p $c"
   else
-    say "[$n/$total] publishing $c $cv to crates.io"
+    say "[$n/$total] publishing $c $target to crates.io"
     say "+ cargo publish -p $c"
     # Blocks until the version is live on the index, which is what lets the next
     # crate in the list resolve it.
     cargo publish -p "$c"
-    say "[$n/$total] $c $cv is live"
+    say "[$n/$total] $c $target is live"
   fi
 done
 if [ -n "$dry_crates" ]; then
@@ -553,6 +535,6 @@ if [ "$dry_run" = yes ]; then
   say "dry run — nothing was committed, pushed, published or tagged"
 else
   say "forge $target is out:"
-  for c in $CRATES $OWN_VERSION_CRATES; do say "  https://crates.io/crates/$c/$(release_version "$c")"; done
+  for c in $CRATES; do say "  https://crates.io/crates/$c/$target"; done
   for p in $PUBLISHED_PKGS; do say "  https://www.npmjs.com/package/$(pkg_name "$p")/v/$target"; done
 fi

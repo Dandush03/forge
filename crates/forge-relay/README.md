@@ -951,10 +951,10 @@ BENCH_DATABASE_URL=postgres://postgres:postgres@127.0.0.1:55433/postgres \
   target/release/examples/relay-bench
 ```
 
-What the optimisation work before 0.1.0 bought, from the first internal
+What the optimisation work before 0.4.0 bought, from the first internal
 build (`51ba836`) to this release, same laptop and settings as [Sizing](#sizing):
 
-| measure | first build | 0.1.0 |
+| measure | first build | 0.4.0 |
 |---|---|---|
 | ingress, 1 KiB, 64 clients | 2,210 req/s | ~21,000 req/s |
 | drain, `concurrency = 32`, instant destination | 791 msg/s | ~11,500 msg/s |

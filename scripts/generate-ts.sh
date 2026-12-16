@@ -10,6 +10,8 @@
 # So the TypeScript is generated and committed, and `--check` fails when the
 # committed output no longer matches the Rust. Run it after touching any DTO.
 set -euo pipefail
+# The barrel lists files in glob order, which depends on the locale.
+export LC_ALL=C
 cd "$(dirname "$0")/.."
 
 out=packages/forge-jobs-vue/src/api/generated
@@ -20,6 +22,8 @@ before=""
 if [ "$check" = yes ]; then
   before=$(mktemp -d)
   cp -r "$out" "$before/generated" 2>/dev/null || true
+  # A check leaves the tree as it found it.
+  trap 'rm -rf "$out"; cp -r "$before/generated" "$out"; rm -rf "$before"' EXIT
 fi
 
 rm -rf "$out"
