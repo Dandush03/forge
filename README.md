@@ -261,7 +261,7 @@ nothing in the runtime moves.
 
 ## Status
 
-`forge-jobs` `0.4`, `forge-relay` `0.1` — internal API mostly stable, a few naming + restructure passes still
+`forge-jobs` and `forge-relay` `0.4` — internal API mostly stable, a few naming + restructure passes still
 likely before `1.0`. Pin a specific version if you want byte-for-byte
 reproducibility during this window.
 
