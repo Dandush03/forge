@@ -1953,3 +1953,68 @@ mod aggregate {
         assert_eq!(total(&rolled, metric::PROC_MS), 1);
     }
 }
+
+/// A claim that commits while `delete` waits on the row must not lose its
+/// running row: the delete turns into a cancel request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delete_racing_a_claim_requests_a_cancel() {
+    let b = bootstrap().await;
+    let pg = b.storage.clone();
+    let id = match pg
+        .enqueue(EnqueueRequest::new("k", json!({})).on_queue("q"))
+        .await
+        .unwrap()
+    {
+        EnqueueOutcome::Enqueued(id) => id,
+        other => panic!("{other:?}"),
+    };
+    // A worker's claim of the row, not yet committed.
+    let mut claim = pg.pool().begin().await.unwrap();
+    sqlx::query(
+        "UPDATE sync_queue SET status = 'in_progress', process_id = 'w1',
+                started_at = now(), heartbeat_at = now(), attempts = attempts + 1
+          WHERE id = $1",
+    )
+    .bind(id.as_str())
+    .execute(&mut *claim)
+    .await
+    .unwrap();
+    let pg2 = pg.clone();
+    let id2 = id.clone();
+    let del = tokio::spawn(async move { pg2.delete(&id2).await.unwrap() });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    claim.commit().await.unwrap();
+    let outcome = del.await.unwrap();
+    assert!(
+        matches!(outcome, DeleteOutcome::CancelRequested),
+        "{outcome:?}"
+    );
+    let row = pg
+        .get_job(&id)
+        .await
+        .unwrap()
+        .expect("the running row survives");
+    assert_eq!(row.status, JobStatus::InProgress);
+}
+
+#[tokio::test]
+async fn bulk_ops_refuse_in_progress_rows() {
+    let b = bootstrap().await;
+    let pg = b.storage.clone();
+    pg.enqueue(EnqueueRequest::new("k", json!({})).on_queue("q"))
+        .await
+        .unwrap();
+    let claimed = pg.claim_next("q", "w1").await.unwrap().unwrap();
+    assert!(
+        pg.requeue_batch_by_status(Some("q"), JobStatus::InProgress, 100)
+            .await
+            .is_err()
+    );
+    assert!(
+        pg.delete_batch_by_status(None, JobStatus::InProgress, 100)
+            .await
+            .is_err()
+    );
+    let row = pg.get_job(&claimed.id).await.unwrap().unwrap();
+    assert_eq!(row.status, JobStatus::InProgress);
+}

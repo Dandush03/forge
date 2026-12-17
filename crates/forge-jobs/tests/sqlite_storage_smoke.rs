@@ -1812,3 +1812,24 @@ mod aggregate {
         assert_eq!(total(&rolled, metric::PROC_MS), 1);
     }
 }
+
+#[tokio::test]
+async fn bulk_ops_refuse_in_progress_rows() {
+    let s = fresh().await;
+    s.enqueue(EnqueueRequest::new("k", json!({})).on_queue("default"))
+        .await
+        .unwrap();
+    let claimed = s.claim_next("default", "w1").await.unwrap().unwrap();
+    assert!(
+        s.requeue_batch_by_status(None, JobStatus::InProgress, 100)
+            .await
+            .is_err()
+    );
+    assert!(
+        s.delete_batch_by_status(Some("default"), JobStatus::InProgress, 100)
+            .await
+            .is_err()
+    );
+    let row = s.get_job(&claimed.id).await.unwrap().unwrap();
+    assert_eq!(row.status, JobStatus::InProgress);
+}

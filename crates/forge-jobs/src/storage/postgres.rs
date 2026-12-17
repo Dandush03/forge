@@ -1348,43 +1348,62 @@ impl JobQueue for PostgresStorage {
 
     async fn delete(&self, job_id: &JobId) -> Result<DeleteOutcome> {
         let _t = OpTimer::write(&self.db_recorder);
-        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
-        // Cancel path: in-progress rows have their cancel flag set
-        // instead of being removed. The worker's heartbeat picks it
-        // up, signals the in-process cancel token, the handler
-        // returns, finalize moves the row to its terminal state, and
-        // a follow-up delete (or cleanup retention) removes it.
-        let cancel_row = sqlx::query(
-            r"UPDATE sync_queue
-                 SET cancel_requested_at = $1
-               WHERE id = $2 AND status = 'in_progress'
-               RETURNING id",
-        )
-        .bind(Utc::now())
-        .bind(job_id.as_str())
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(map_sqlx_err)?;
-        if cancel_row.is_some() {
+        // A running row is never removed: its cancel flag is set instead.
+        // The worker's heartbeat picks it up, signals the in-process
+        // cancel token, the handler returns, finalize moves the row to its
+        // terminal state, and a follow-up delete (or cleanup retention)
+        // removes it.
+        //
+        // The DELETE itself is guarded by status: a claim that commits
+        // while the DELETE waits for the row lock makes Postgres re-check
+        // the row, which is then skipped, and the cancel path runs. A row
+        // that changes state between the two statements gets one more
+        // pass.
+        for _ in 0..3 {
+            let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+            let res =
+                sqlx::query("DELETE FROM sync_queue WHERE id = $1 AND status <> 'in_progress'")
+                    .bind(job_id.as_str())
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(map_sqlx_err)?;
+            if res.rows_affected() > 0 {
+                sqlx::query("DELETE FROM queue_event WHERE job_id = $1")
+                    .bind(job_id.as_str())
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(map_sqlx_err)?;
+                tx.commit().await.map_err(map_sqlx_err)?;
+                return Ok(DeleteOutcome::Deleted);
+            }
+            let cancel_row = sqlx::query(
+                r"UPDATE sync_queue
+                     SET cancel_requested_at = $1
+                   WHERE id = $2 AND status = 'in_progress'
+                   RETURNING id",
+            )
+            .bind(Utc::now())
+            .bind(job_id.as_str())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
             tx.commit().await.map_err(map_sqlx_err)?;
-            return Ok(DeleteOutcome::CancelRequested);
+            if cancel_row.is_some() {
+                return Ok(DeleteOutcome::CancelRequested);
+            }
+            let exists = sqlx::query("SELECT 1 FROM sync_queue WHERE id = $1")
+                .bind(job_id.as_str())
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(map_sqlx_err)?;
+            if exists.is_none() {
+                return Ok(DeleteOutcome::NotFound);
+            }
         }
-        sqlx::query("DELETE FROM queue_event WHERE job_id = $1")
-            .bind(job_id.as_str())
-            .execute(&mut *tx)
-            .await
-            .map_err(map_sqlx_err)?;
-        let res = sqlx::query("DELETE FROM sync_queue WHERE id = $1")
-            .bind(job_id.as_str())
-            .execute(&mut *tx)
-            .await
-            .map_err(map_sqlx_err)?;
-        tx.commit().await.map_err(map_sqlx_err)?;
-        Ok(if res.rows_affected() > 0 {
-            DeleteOutcome::Deleted
-        } else {
-            DeleteOutcome::NotFound
-        })
+        Err(StorageError::Conflict(format!(
+            "job {} kept changing state while being deleted",
+            job_id.as_str()
+        )))
     }
 
     async fn requeue(&self, job_id: &JobId) -> Result<bool> {
@@ -1426,6 +1445,11 @@ impl JobQueue for PostgresStorage {
         status: JobStatus,
         batch_size: usize,
     ) -> Result<u64> {
+        if status == JobStatus::InProgress {
+            return Err(StorageError::InvalidInput(
+                "bulk operations never touch in_progress jobs; delete one to cancel it".to_owned(),
+            ));
+        }
         let _t = OpTimer::write(&self.db_recorder);
         let batch_i = i64::try_from(batch_size).unwrap_or(i64::MAX);
         crate::storage::with_transient_retry("delete_batch_by_status", || async {
@@ -1467,6 +1491,11 @@ impl JobQueue for PostgresStorage {
         status: JobStatus,
         batch_size: usize,
     ) -> Result<u64> {
+        if status == JobStatus::InProgress {
+            return Err(StorageError::InvalidInput(
+                "bulk operations never touch in_progress jobs; delete one to cancel it".to_owned(),
+            ));
+        }
         let _t = OpTimer::write(&self.db_recorder);
         let batch_i = i64::try_from(batch_size).unwrap_or(i64::MAX);
         crate::storage::with_transient_retry("requeue_batch_by_status", || async {

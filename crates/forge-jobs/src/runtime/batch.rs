@@ -463,8 +463,8 @@ fn lock_cursor(env: &BatchEnv) -> std::sync::MutexGuard<'_, ClaimCursor> {
 }
 
 /// A finished job task: `Some(id)` is a success to delete in the next
-/// batch; a panicked task is logged (its row stays `in_progress` until the
-/// reaper revives it, as for a per-slot worker that panicked).
+/// batch. A handler's panic is caught inside the task and finalized as a
+/// failure, so a `JoinError` here means forge's own code panicked.
 fn collect(done: Result<Option<JobId>, JoinError>, delivered: &mut Vec<JobId>) {
     match done {
         Ok(Some(id)) => delivered.push(id),
@@ -543,7 +543,7 @@ async fn run_job(
                 host_id: &env.host_id,
                 cancel: job_cancel.clone(),
             };
-            handler.run_claimed(ctx, &job).await
+            super::guard::caught(handler.run_claimed(ctx, &job), &job).await
         }
         None => JobOutcome::Failed(format!("no handler registered for kind: {}", job.kind)),
     };
@@ -592,7 +592,7 @@ async fn heartbeat_loop(storage: Storage, process_id: String, held: Held, stop: 
             .map(|(id, token)| (id.clone(), token.clone()))
             .unzip();
         if !ids.is_empty() {
-            match storage.jobs.heartbeat_jobs(&ids, &process_id).await {
+            match super::guard::bounded(storage.jobs.heartbeat_jobs(&ids, &process_id)).await {
                 Ok(statuses) => {
                     for ((id, token), status) in ids.iter().zip(&tokens).zip(statuses) {
                         let why = match status {
@@ -620,10 +620,8 @@ async fn heartbeat_loop(storage: Storage, process_id: String, held: Held, stop: 
             let map = lock(&held);
             signalled.retain(|id| map.contains_key(id));
         }
-        if let Err(e) = storage
-            .procs
-            .heartbeat(&process_id, ids.first().cloned())
-            .await
+        if let Err(e) =
+            super::guard::bounded(storage.procs.heartbeat(&process_id, ids.first().cloned())).await
         {
             tracing::warn!(?e, %process_id, "heartbeat: process update failed");
         }
