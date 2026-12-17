@@ -335,7 +335,7 @@ dependency graph, so enabling both links two crypto backends into one binary. A
 service already on ring turns the defaults off:
 
 ```toml
-forge-jobs = { version = "0.4.0", default-features = false, features = ["postgres", "tls-rustls-ring"] }
+forge-jobs = { version = "0.4.1", default-features = false, features = ["postgres", "tls-rustls-ring"] }
 ```
 
 The default was `tls-rustls-ring` until 0.4.
