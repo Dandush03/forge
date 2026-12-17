@@ -1996,3 +1996,25 @@ async fn delete_racing_a_claim_requests_a_cancel() {
         .expect("the running row survives");
     assert_eq!(row.status, JobStatus::InProgress);
 }
+
+#[tokio::test]
+async fn bulk_ops_refuse_in_progress_rows() {
+    let b = bootstrap().await;
+    let pg = b.storage.clone();
+    pg.enqueue(EnqueueRequest::new("k", json!({})).on_queue("q"))
+        .await
+        .unwrap();
+    let claimed = pg.claim_next("q", "w1").await.unwrap().unwrap();
+    assert!(
+        pg.requeue_batch_by_status(Some("q"), JobStatus::InProgress, 100)
+            .await
+            .is_err()
+    );
+    assert!(
+        pg.delete_batch_by_status(None, JobStatus::InProgress, 100)
+            .await
+            .is_err()
+    );
+    let row = pg.get_job(&claimed.id).await.unwrap().unwrap();
+    assert_eq!(row.status, JobStatus::InProgress);
+}

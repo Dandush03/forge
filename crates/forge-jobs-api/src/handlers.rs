@@ -37,6 +37,19 @@ fn parse_status(s: &str) -> Result<JobStatus, Error> {
         .ok_or_else(|| Error::validation("status", format!("unknown status `{s}`")))
 }
 
+/// A status a bulk retry or delete may target: never `in_progress`, whose
+/// rows are owned by running workers.
+fn parse_bulk_status(s: &str) -> Result<JobStatus, Error> {
+    let status = parse_status(s)?;
+    if status == JobStatus::InProgress {
+        return Err(Error::validation(
+            "status",
+            "bulk retry and delete never touch in_progress jobs".to_owned(),
+        ));
+    }
+    Ok(status)
+}
+
 // ── overview / processes ─────────────────────────────────────────────
 
 /// `GET /queue/overview` — one DTO per registered queue with status
@@ -388,7 +401,7 @@ pub async fn jobs_retry_all_by_status_in(
     status: &str,
     queue_name: Option<&str>,
 ) -> Result<u64, Error> {
-    retry_all_in_status(storage, parse_status(status)?, queue_name).await
+    retry_all_in_status(storage, parse_bulk_status(status)?, queue_name).await
 }
 
 async fn retry_all_in_status(
@@ -462,7 +475,7 @@ pub async fn jobs_delete_by_status(
     status: &str,
     queue_name: Option<&str>,
 ) -> Result<u64, Error> {
-    let status = parse_status(status)?;
+    let status = parse_bulk_status(status)?;
     let mut total = 0u64;
     loop {
         let n = storage

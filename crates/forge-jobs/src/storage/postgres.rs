@@ -1445,6 +1445,11 @@ impl JobQueue for PostgresStorage {
         status: JobStatus,
         batch_size: usize,
     ) -> Result<u64> {
+        if status == JobStatus::InProgress {
+            return Err(StorageError::InvalidInput(
+                "bulk operations never touch in_progress jobs; delete one to cancel it".to_owned(),
+            ));
+        }
         let _t = OpTimer::write(&self.db_recorder);
         let batch_i = i64::try_from(batch_size).unwrap_or(i64::MAX);
         crate::storage::with_transient_retry("delete_batch_by_status", || async {
@@ -1486,6 +1491,11 @@ impl JobQueue for PostgresStorage {
         status: JobStatus,
         batch_size: usize,
     ) -> Result<u64> {
+        if status == JobStatus::InProgress {
+            return Err(StorageError::InvalidInput(
+                "bulk operations never touch in_progress jobs; delete one to cancel it".to_owned(),
+            ));
+        }
         let _t = OpTimer::write(&self.db_recorder);
         let batch_i = i64::try_from(batch_size).unwrap_or(i64::MAX);
         crate::storage::with_transient_retry("requeue_batch_by_status", || async {
