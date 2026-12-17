@@ -22,6 +22,7 @@ mod batch;
 mod cmd_exec;
 mod cron;
 mod demo;
+mod guard;
 mod handler;
 mod metrics;
 mod rate_limit;
@@ -1030,6 +1031,9 @@ async fn worker_loop(
         // the reaper. It also reads the row's `cancel_requested_at`
         // each tick and triggers `job_cancel` when set.
         let heartbeat_cancel = CancellationToken::new();
+        // Stops the heartbeat even if this task unwinds before the
+        // explicit cancel below.
+        let _heartbeat_stop = heartbeat_cancel.clone().drop_guard();
         let heartbeat_task = tokio::spawn(heartbeat_loop(
             storage.clone(),
             process_id.clone(),
@@ -1049,7 +1053,7 @@ async fn worker_loop(
                     host_id: &host_id,
                     cancel: job_cancel.clone(),
                 };
-                handler.run_claimed(ctx, &job).await
+                guard::caught(handler.run_claimed(ctx, &job), &job).await
             }
             None => JobOutcome::Failed(format!("no handler registered for kind: {}", job.kind)),
         };
