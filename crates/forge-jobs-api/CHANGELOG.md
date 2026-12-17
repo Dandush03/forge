@@ -4,6 +4,14 @@ All notable changes to `forge-jobs-api` are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crate uses
 [Semantic Versioning](https://semver.org/). Entries start at 0.4.0.
 
+## [0.4.1] - 2026-12-16
+
+### Fixed
+
+- `POST /jobs/retry-all-by-status` and the delete-by-status route refuse
+  `in_progress` with a validation error. They used to accept it, which could
+  run a job twice or remove the row of a job that was still running.
+
 ## [0.4.0] - 2026-12-16
 
 ### Added

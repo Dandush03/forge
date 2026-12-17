@@ -4,6 +4,14 @@ All notable changes to `forge-relay` are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crate uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.4.1] - 2026-12-16
+
+### Fixed
+
+- Built on `forge-jobs` 0.4.1: a panic while delivering is retried like any
+  other failure instead of leaving the message in progress until a restart, and
+  a heartbeat query that never returns no longer stalls a delivery worker.
+
 ## [0.4.0] - 2026-12-16
 
 First release, numbered with the other forge crates: a durable public HTTP queue server on `forge-jobs` 0.4.
