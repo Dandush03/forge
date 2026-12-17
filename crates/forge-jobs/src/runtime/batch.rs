@@ -592,7 +592,7 @@ async fn heartbeat_loop(storage: Storage, process_id: String, held: Held, stop: 
             .map(|(id, token)| (id.clone(), token.clone()))
             .unzip();
         if !ids.is_empty() {
-            match storage.jobs.heartbeat_jobs(&ids, &process_id).await {
+            match super::guard::bounded(storage.jobs.heartbeat_jobs(&ids, &process_id)).await {
                 Ok(statuses) => {
                     for ((id, token), status) in ids.iter().zip(&tokens).zip(statuses) {
                         let why = match status {
@@ -620,10 +620,8 @@ async fn heartbeat_loop(storage: Storage, process_id: String, held: Held, stop: 
             let map = lock(&held);
             signalled.retain(|id| map.contains_key(id));
         }
-        if let Err(e) = storage
-            .procs
-            .heartbeat(&process_id, ids.first().cloned())
-            .await
+        if let Err(e) =
+            super::guard::bounded(storage.procs.heartbeat(&process_id, ids.first().cloned())).await
         {
             tracing::warn!(?e, %process_id, "heartbeat: process update failed");
         }

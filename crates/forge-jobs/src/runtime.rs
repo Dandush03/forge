@@ -1342,7 +1342,7 @@ async fn heartbeat_loop(
             biased;
             () = stop.cancelled() => return,
             _ = tick.tick() => {
-                match storage.jobs.heartbeat_job(&job_id, &process_id).await {
+                match guard::bounded(storage.jobs.heartbeat_job(&job_id, &process_id)).await {
                     Ok(HeartbeatStatus::CancelRequested) if !cancel_signalled => {
                         // First observation of the DB cancel flag.
                         // Signal the handler; keep ticking so the
@@ -1374,7 +1374,7 @@ async fn heartbeat_loop(
                     Ok(_) => {}
                     Err(e) => tracing::warn!(?e, %process_id, "heartbeat: job update failed"),
                 }
-                if let Err(e) = storage.procs.heartbeat(&process_id, Some(job_id.clone())).await {
+                if let Err(e) = guard::bounded(storage.procs.heartbeat(&process_id, Some(job_id.clone()))).await {
                     tracing::warn!(?e, %process_id, "heartbeat: process update failed");
                 }
             }

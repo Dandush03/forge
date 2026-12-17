@@ -1,18 +1,25 @@
-//! A guard shared by the per-slot and batched workers.
+//! Two small guards shared by the per-slot and batched workers.
 //!
-//! [`caught`] runs a handler's future and turns a panic inside it into
-//! a `Failed` outcome, so the row is finalized (and retried) like any
-//! other failure instead of staying `in_progress` while its heartbeat
-//! keeps it fresh.
+//! - [`caught`] runs a handler's future and turns a panic inside it into
+//!   a `Failed` outcome, so the row is finalized (and retried) like any
+//!   other failure instead of staying `in_progress` while its heartbeat
+//!   keeps it fresh.
+//! - [`bounded`] caps one heartbeat statement, so a query that never
+//!   returns (a half-open connection) cannot stall the loop that runs it.
 
 use std::any::Any;
 use std::future::Future;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use super::JobOutcome;
+use crate::storage::error::{Result, StorageError};
 use crate::storage::types::JobRecord;
+
+/// The longest one heartbeat statement may take.
+const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Polls the inner future inside `catch_unwind`.
 struct CatchUnwind<F> {
@@ -55,4 +62,11 @@ where
             JobOutcome::Failed(message)
         }
     }
+}
+
+/// Run one heartbeat statement, giving up after [`HEARTBEAT_TIMEOUT`].
+pub(super) async fn bounded<T>(fut: impl Future<Output = Result<T>>) -> Result<T> {
+    tokio::time::timeout(HEARTBEAT_TIMEOUT, fut)
+        .await
+        .unwrap_or_else(|_| Err(StorageError::Backend("heartbeat timed out".to_owned())))
 }
